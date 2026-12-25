@@ -268,7 +268,7 @@ class _OfficialPoolTaskAdapter:
 def generate_paretoflow(model, data, config, opt_seed, output_size, task):
     import torch
 
-    from src.offline_moo_adapter import repair_offline_moo_decisions
+    from experiments.generative_baseline.common import decode_candidates
 
     set_seed(opt_seed)
     paretoflow_nets = _flow_classes()
@@ -292,11 +292,8 @@ def generate_paretoflow(model, data, config, opt_seed, output_size, task):
         adaptive=bool(config.get("adaptive", False)),
         gamma=float(config["guidance_scale"]),
     )
-    raw_lower = np.asarray(task.problem.xl, dtype=float)
-    raw_upper = np.asarray(task.problem.xu, dtype=float)
     raw = model.proxy.x_scaler.inverse(np.asarray(normalized, dtype=float))
-    raw = np.clip(raw, raw_lower, raw_upper)
-    raw = repair_offline_moo_decisions(task.problem, raw)
+    raw = decode_candidates(task.problem, raw)
     predicted = model.proxy.predict(raw)
     selected = rank_and_crowding_indices(predicted, output_size)
     return raw[selected], predicted[selected]

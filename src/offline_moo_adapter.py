@@ -1,11 +1,15 @@
 import contextlib
+import importlib
 import io
+import os
 import re
 import sys
 import warnings
 from pathlib import Path
 
 import numpy as np
+
+from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS, canonical_problem_name
 
 
 OFFLINE_MOO_OPTIONAL_MODULES = (
@@ -66,7 +70,9 @@ OFFLINE_MOO_PROBLEM_NAMES = {
 
 
 def canonical_offline_moo_problem_name(problem_name):
-    key = str(problem_name).strip().lower().replace("_", "-")
+    key = canonical_problem_name(problem_name)
+    if key in DISCRETE_BENCHMARK_PROBLEMS:
+        return key
     return OFFLINE_MOO_PROBLEM_NAMES.get(key)
 
 
@@ -86,18 +92,116 @@ def offline_moo_root():
     return root
 
 
+def evoxbench_directories():
+    """Database and model-data directories documented by the upstream README."""
+
+    mo_nas = offline_moo_root() / "off_moo_bench" / "problem" / "mo_nas"
+    return mo_nas / "database", mo_nas / "data"
+
+
 def ensure_offline_moo_on_path():
     suppress_offline_moo_optional_warnings()
     root = str(offline_moo_root())
     if root not in sys.path:
         sys.path.insert(0, root)
+    # EvoXBench reads these paths back from a per-user file that every importing
+    # process rewrites. Exporting them first keeps parallel workers independent
+    # of that file; values already set by the user are left alone.
+    database, model_data = evoxbench_directories()
+    os.environ.setdefault("EVOXBENCH_DATA", str(database))
+    os.environ.setdefault("EVOXBENCH_MODEL", str(model_data))
     return root
+
+
+@contextlib.contextmanager
+def _legacy_sklearn_forest_pickles():
+    """Let the Molecule oracle's scikit-learn 0.21 forests load under the pinned release.
+
+    Those pickles name modules that later releases made private, store tree
+    nodes without the missing-value field, and store leaf class counts where
+    current trees store class fractions.
+    """
+
+    import sklearn.ensemble._forest as forest_module
+    import sklearn.tree._classes as classes_module
+    import sklearn.tree._tree as tree_module
+
+    current_tree = tree_module.Tree
+    node_dtype = current_tree(1, np.array([2], dtype=np.intp), 1).__getstate__()["nodes"].dtype
+
+    class LegacyTree(current_tree):
+        def __setstate__(self, state):
+            nodes = state["nodes"]
+            if nodes.dtype != node_dtype:
+                upgraded = np.zeros(nodes.shape, dtype=node_dtype)
+                for field in nodes.dtype.names:
+                    upgraded[field] = nodes[field]
+                values = np.asarray(state["values"], dtype=np.float64)
+                totals = values.sum(axis=-1, keepdims=True)
+                state = {
+                    **state,
+                    "nodes": upgraded,
+                    "values": values / np.where(totals == 0.0, 1.0, totals),
+                }
+            super().__setstate__(state)
+
+    aliases = {
+        "sklearn.ensemble.forest": forest_module,
+        "sklearn.tree.tree": classes_module,
+    }
+    saved = {name: sys.modules.get(name) for name in aliases}
+    sys.modules.update(aliases)
+    tree_module.Tree = LegacyTree
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            yield
+    finally:
+        tree_module.Tree = current_tree
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+
+def load_molecule_oracle_module():
+    """Import the upstream Molecule module, which builds its oracle on import."""
+
+    ensure_offline_moo_on_path()
+    name = "off_moo_bench.problem.moo_molecule_funcs.molecule"
+    module = sys.modules.get(name)
+    if module is not None:
+        return module
+    try:
+        with _legacy_sklearn_forest_pickles():
+            module = importlib.import_module(name)
+    except AssertionError as error:
+        if "CUDA" not in str(error):
+            raise
+        raise RuntimeError(
+            "The upstream Molecule oracle moves its decoder to CUDA; run Molecule "
+            "on a machine with an NVIDIA GPU and a CUDA build of PyTorch."
+        ) from error
+    for function in module.f.prop_funcs:
+        forest = getattr(getattr(function, "func", None), "clf", None)
+        for estimator in getattr(forest, "estimators_", ()):
+            # Current forests read this attribute, which the saved trees predate.
+            if not hasattr(estimator, "monotonic_cst"):
+                estimator.monotonic_cst = None
+    return module
 
 
 def build_offline_moo_problem(problem_name):
     canonical_name = canonical_offline_moo_problem_name(problem_name)
     if canonical_name is None:
         raise ValueError(f"Unknown offline-moo problem: {problem_name}")
+    if canonical_name in DISCRETE_BENCHMARK_PROBLEMS:
+        from src.discrete_benchmark import build_discrete_problem
+
+        return build_discrete_problem(canonical_name)
+    if canonical_name == "molecule":
+        return configure_offline_moo_search_bounds(load_molecule_oracle_module().Molecule())
     ensure_offline_moo_on_path()
     try:
         with warnings.catch_warnings():
@@ -114,7 +218,18 @@ def build_offline_moo_problem(problem_name):
             "Could not import offline-moo problem code. Install the dependencies used "
             "by lamda-bbo/offline-moo, especially numpy, pandas, torch, and pymoo."
         ) from err
-    return get_problem(canonical_name)
+    return configure_offline_moo_search_bounds(get_problem(canonical_name))
+
+
+def configure_offline_moo_search_bounds(problem):
+    """Keep RE22 proposals away from its undefined x2=0 boundary."""
+
+    if str(getattr(problem, "name", "")).lower() == "re22":
+        problem.xl = np.asarray(problem.xl, dtype=float).copy()
+        problem.xl[1] = max(problem.xl[1], 1e-6)
+        problem.lbound = problem.lbound.clone()
+        problem.lbound[1] = problem.xl[1]
+    return problem
 
 
 def is_offline_moo_problem_object(problem):
@@ -138,6 +253,8 @@ def get_offline_moo_repair(problem):
 
 
 def repair_offline_moo_decisions(problem, X):
+    if str(getattr(problem, "name", "")).lower() == "re22":
+        return np.clip(X, problem.xl, problem.xu)
     repair = get_offline_moo_repair(problem)
     if repair is None:
         return X

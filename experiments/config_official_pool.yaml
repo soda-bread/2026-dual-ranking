@@ -40,6 +40,15 @@ pop_size: 100
 
 dr_quantile: 0.90
 
+bnn:
+  max_steps: 50000
+  cv_folds: 5
+  validation_interval: 100
+  validation_patience: 20
+  min_validation_steps: 2000
+  validation_samples: 32
+  final_step_rule: median
+
 ebu_dr:
   n_folds: 5
   tau2_rule: floor
@@ -61,5 +70,16 @@ sample_size_ablation:
   pop_size: 100
   max_workers: 1
   tabpfn_max_workers: 5
-  output_dir: results_official_pool
+  # QR treats max_workers as a total CPU budget. With the 288-GiB server used
+  # for the formal run, the conservative 160-GiB/group budget selects one
+  # AutoGluon group and up to 40 one-CPU optimizer children.
+  qr_max_workers: auto
+  qr_optimization_workers: auto
+  # RSS varies substantially with problem dimension and N; two simultaneous
+  # cells exhausted a 288-GiB allocation at DTLZ4, N=1000.
+  qr_memory_gb_per_group: 160
+  qr_memory_reserve_gb: 32
+  qr_max_group_cap: 2
+  qr_max_fit_cpus: 8
+  output_dir: ../output/standalone/official_pool
   subset_cache_dir: data_subsets

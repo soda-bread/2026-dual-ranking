@@ -336,6 +336,8 @@ def construct_surrogate_pool_with_gan(
     accumulate_synthetic=False,
     return_diagnostics=False,
     verbose=True,
+    *,
+    project_synthetic=None,
 ):
     X_init = np.asarray(X_init, dtype=float)
     F_init = np.asarray(F_init, dtype=float)
@@ -395,6 +397,8 @@ def construct_surrogate_pool_with_gan(
 
         top_n = max(1, int(select_ratio * n_samples))
         x_h = x_syn[np.argsort(-scores)[:top_n]]
+        if project_synthetic is not None:
+            x_h = project_synthetic(x_h)
         f_h = poly_predict(polys, regs, x_h, x_min, x_max)
         polynomial_values.append(f_h)
         if accumulate_synthetic:

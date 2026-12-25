@@ -24,13 +24,15 @@ from pymoo.operators.sampling.lhs import LHS
 from pymoo.optimize import minimize
 from pymoo.util.nds.non_dominated_sorting import NonDominatedSorting
 from pymoo.util.ref_dirs import get_reference_directions
-from sklearn.metrics import mean_squared_error
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.evolution import polynomial_mutation  # noqa: E402
+from src.metrics import candidate_metric_context as _metric_context  # noqa: E402
+from src.metrics import evaluate_final_candidates, mse_or_nan  # noqa: E402
+from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS  # noqa: E402
 
 
 BASELINE_ROOT = REPO_ROOT / "experiments" / "baseline"
@@ -189,6 +191,44 @@ def _install_exact_reference_vectors(evolver, n_objectives, population_size):
         )[:, :n_neighbors]
 
 
+def _apply_re24_prob_moead_reference_vector_fallback(evolver, problem_name):
+    """Keep RE24 reference vectors valid when one objective is degenerate.
+
+    DESDEO adapts its reference vectors to the initial objective ranges before
+    the first iteration.  RE24 can have an exactly constant second surrogate
+    objective, which turns the endpoint direction into a zero vector and makes
+    the PBI selection fail.  This compatibility fallback is deliberately
+    restricted to RE24 and only activates after observing a degenerate or
+    non-finite initial objective range.
+    """
+
+    canonical_name = str(problem_name).strip().lower().replace("_", "-")
+    if canonical_name != "re24":
+        return False
+
+    fitness = np.asarray(evolver.population.fitness, dtype=float)
+    if fitness.ndim != 2 or fitness.shape[0] == 0:
+        return False
+
+    objective_ranges = np.ptp(fitness, axis=0)
+    invalid_ranges = (~np.isfinite(objective_ranges)) | (
+        objective_ranges <= np.finfo(float).eps
+    )
+    if not np.any(invalid_ranges):
+        return False
+
+    # BaseDecompositionEA.manage_preferences() skips range adaptation when
+    # reference vectors are marked as focused.  No focusing is otherwise used
+    # in this non-interactive experiment, so this preserves the exact energy
+    # directions installed above without changing selection or PBI itself.
+    evolver._ref_vectors_are_focused = True
+    print(
+        "Prob-MOEA/D RE24: preserving fixed reference vectors because "
+        f"initial objective ranges are degenerate: {objective_ranges.tolist()}"
+    )
+    return True
+
+
 def _install_population_size_preserving_selection(evolver, population_size):
     """Preserve APD selections and deterministically fill empty vectors."""
 
@@ -316,6 +356,31 @@ def _install_problem_decision_repair(
             return original_add(repaired, use_surrogates)
 
         population.add = types.MethodType(add, population)
+
+
+def _install_discrete_desdeo_variation(population, problem, seed, *, neighborhood=False):
+    if getattr(problem, "name", None) not in DISCRETE_BENCHMARK_PROBLEMS:
+        return
+    from src.discrete_benchmark import DiscreteVariation
+
+    rng = np.random.default_rng(seed)
+    variation = DiscreteVariation(problem, rng)
+
+    def cross(individuals, parent_indices=None):
+        if parent_indices is None:
+            parent_indices = rng.permutation(len(individuals))
+        count = len(parent_indices)
+        pairs = np.resize(parent_indices, count + count % 2).reshape(-1, 2)
+        return variation.cross(individuals, pairs)[:count]
+
+    if neighborhood:
+        population.recombination = types.SimpleNamespace(do=cross)
+        population.mutation = types.SimpleNamespace(do=variation.mutate)
+    else:
+        def recombine(individuals, parent_indices=None):
+            return variation.mutate(cross(individuals, parent_indices))
+
+        population.recombination = types.SimpleNamespace(do=recombine)
 
 
 def _validate_official_desdeo_budget(evolver, n_gen, population_size):
@@ -684,31 +749,6 @@ def _build_kriging_surrogate(
     return surrogate_problem
 
 
-def _metric_context(
-    problem_name,
-    benchmark_problem,
-    objective_values=None,
-    fallback_reference_values=None,
-):
-    from src.metrics import get_igd_plus, get_metrics
-
-    hv, obj_min, obj_max, _ = get_metrics(
-        problem_name=problem_name,
-        problem=benchmark_problem,
-        n_var=benchmark_problem.n_var,
-        n_obj=benchmark_problem.n_obj,
-        objective_values=objective_values,
-    )
-    igd_plus, igd_plus_source = get_igd_plus(
-        benchmark_problem,
-        obj_min,
-        obj_max,
-        objective_values,
-        fallback_reference_values=fallback_reference_values,
-    )
-    return hv, igd_plus, igd_plus_source, obj_min, obj_max, obj_min
-
-
 def _evaluate_solution(
     benchmark_problem,
     solution,
@@ -720,8 +760,6 @@ def _evaluate_solution(
     obj_max,
     final_output_size=None,
 ):
-    n_var = int(getattr(benchmark_problem, "n_var", 0))
-    n_obj = int(getattr(benchmark_problem, "n_obj", 0))
     submitted_solution_count = 0
 
     def zero_result(reason, non_finite_candidate_count=0):
@@ -732,12 +770,9 @@ def _evaluate_solution(
             "final_output_target": final_output_size,
             "mse_sur_real": np.nan,
             "sur_real_mse": np.nan,
-            "hv_surrogate": np.nan,
             "hv_real": np.nan,
-            "igd_plus_surrogate": np.nan,
             "igd_plus_real": np.nan,
             "igd_plus_source": igd_plus_source,
-            "hv_sur_gap": np.nan,
             "non_finite_candidate_count": int(non_finite_candidate_count),
             "no_feasible_solution": True,
             "no_feasible_reason": str(reason),
@@ -767,71 +802,43 @@ def _evaluate_solution(
         )
 
     try:
-        from src.offline_moo_adapter import (
-            evaluate_offline_moo_objectives_and_feasibility,
+        evaluation = evaluate_final_candidates(
+            benchmark_problem, solution, (hv, igd_plus, igd_plus_source, obj_min, obj_max),
+            surrogate_y=obj,
         )
-
-        f_real, custom_feasible = evaluate_offline_moo_objectives_and_feasibility(
-            benchmark_problem,
-            solution,
-        )
-        f_real = np.asarray(f_real, dtype=float)
     except Exception as err:
-        return zero_result(f"real evaluation failed: {type(err).__name__}: {err}")
-    if f_real.ndim == 1:
-        f_real = f_real.reshape(1, -1)
-
-    finite_mask = (
-        np.all(np.isfinite(solution), axis=1)
-        & np.all(np.isfinite(obj), axis=1)
-        & np.all(np.isfinite(f_real), axis=1)
-    )
-    if custom_feasible is not None:
-        finite_mask &= np.asarray(custom_feasible, dtype=bool)
-    non_finite_candidate_count = int(np.count_nonzero(~finite_mask))
-    if non_finite_candidate_count:
-        solution = solution[finite_mask]
-        obj = obj[finite_mask]
-        f_real = f_real[finite_mask]
-    if solution.shape[0] == 0:
+        return zero_result(f"candidate evaluation failed: {type(err).__name__}: {err}")
+    count = len(evaluation["candidates"])
+    non_finite_candidate_count = submitted_solution_count - count
+    if not count:
         return zero_result(
             "all optimized candidates are non-finite or infeasible",
             non_finite_candidate_count,
         )
-    obj_normalized = (obj - obj_min) / (obj_max - obj_min)
-    f_real_normalized = (f_real - obj_min) / (obj_max - obj_min)
+    mse = evaluation["MSEsur_real"]
     result = {
-        "solution_count": int(solution.shape[0]),
+        "solution_count": count,
         "submitted_solution_count": submitted_solution_count,
         "final_output_target": final_output_size,
-        "mse_sur_real": _finite_mean_squared_error(f_real, obj),
-        "sur_real_mse": _finite_mean_squared_error(f_real, obj),
-        "hv_surrogate": float(hv.do(obj_normalized)),
-        "hv_real": float(hv.do(f_real_normalized)),
-        "igd_plus_surrogate": float(igd_plus.do(obj_normalized)),
-        "igd_plus_real": float(igd_plus.do(f_real_normalized)),
+        "mse_sur_real": mse,
+        "sur_real_mse": mse,
+        "hv_real": evaluation["HVreal"],
+        "igd_plus_real": evaluation["IGDplus"],
         "igd_plus_source": igd_plus_source,
         "non_finite_candidate_count": non_finite_candidate_count,
     }
-    result["hv_sur_gap"] = abs(result["hv_real"] - result["hv_surrogate"])
+    if getattr(benchmark_problem, "name", None) in DISCRETE_BENCHMARK_PROBLEMS:
+        result["candidate_arrays"] = {
+            "X": evaluation["candidates"],
+            "F_real": evaluation["real_y"],
+            "F_surrogate": evaluation["surrogate_y"],
+        }
     return result
 
 
 def _predict_desdeo_surrogate(surrogate_problem, x_data):
     evaluation = surrogate_problem.evaluate(x_data, use_surrogate=True)
     return np.asarray(evaluation.objectives, dtype=float)
-
-
-def _finite_mean_squared_error(y_true, y_pred):
-    y_true = np.asarray(y_true, dtype=float)
-    y_pred = np.asarray(y_pred, dtype=float)
-    finite_mask = np.all(np.isfinite(y_true), axis=1) & np.all(
-        np.isfinite(y_pred),
-        axis=1,
-    )
-    if not np.any(finite_mask):
-        return float("nan")
-    return float(mean_squared_error(y_true[finite_mask], y_pred[finite_mask]))
 
 
 def _format_result_value(value, digits=3):
@@ -855,7 +862,7 @@ def _compute_offline_test_mse(benchmark_problem, config, predict_fn, problem_nam
         problem_name=problem_name,
     )
     y_pred = np.asarray(predict_fn(x_test), dtype=float)
-    return _finite_mean_squared_error(y_test, y_pred)
+    return mse_or_nan(y_test, y_pred)
 
 
 def print_seed_result(result, seed, elapsed, problem_name, method_name):
@@ -864,9 +871,7 @@ def print_seed_result(result, seed, elapsed, problem_name, method_name):
         f"Time: {_format_result_value(elapsed)}s | "
         f"MSE_test: {_format_result_value(result.get('offline_test_mse', float('nan')))} | "
         f"MSE_sur_real: {_format_result_value(result.get('mse_sur_real', float('nan')))} | "
-        f"HV_sur: {_format_result_value(result.get('hv_surrogate', float('nan')))} | "
         f"HV_real: {_format_result_value(result.get('hv_real', float('nan')))} | "
-        f"IGD+_sur: {_format_result_value(result.get('igd_plus_surrogate', float('nan')))} | "
         f"IGD+_real: {_format_result_value(result.get('igd_plus_real', float('nan')))}"
     )
 
@@ -883,9 +888,7 @@ def _aggregate_seed_results(run_results):
                 "mse_test": item.get("mse_test", item.get("offline_test_mse")),
                 "mse_sur_real": item.get("mse_sur_real", item.get("sur_real_mse")),
                 "sur_real_mse": item.get("mse_sur_real", item.get("sur_real_mse")),
-                "hv_surrogate": item.get("hv_surrogate"),
                 "hv_real": item.get("hv_real"),
-                "igd_plus_surrogate": item.get("igd_plus_surrogate"),
                 "igd_plus_real": item.get("igd_plus_real"),
                 "igd_plus_source": item.get("igd_plus_source"),
                 "hv_bounds_check": item.get("hv_bounds_check"),
@@ -901,11 +904,7 @@ def _aggregate_seed_results(run_results):
             }
         )
     return {
-        "hv_surrogate_list": [item.get("hv_surrogate", float("nan")) for item in run_results],
         "hv_real_list": [item.get("hv_real", float("nan")) for item in run_results],
-        "igd_plus_surrogate_list": [
-            item.get("igd_plus_surrogate", float("nan")) for item in run_results
-        ],
         "igd_plus_real_list": [
             item.get("igd_plus_real", float("nan")) for item in run_results
         ],
@@ -982,7 +981,7 @@ def _run_suite(method_name, run_problem, config_path=None, max_workers=None):
     return all_results
 
 
-def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds):
+def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds, *, metrics=None):
     x_data, y_data = generate_offline_dataset(
         benchmark_problem,
         config,
@@ -1019,7 +1018,7 @@ def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds):
     use_truss2d_repair = str(problem_name).lower() == "truss2d"
     if use_truss2d_repair:
         _install_prob_population_numeric_compatibility()
-    hv, igd_plus, igd_plus_source, obj_min, obj_max, problem_y_min = _metric_context(
+    hv, igd_plus, igd_plus_source, obj_min, obj_max = metrics or _metric_context(
         problem_name,
         benchmark_problem,
         objective_values=config.get("metric_reference_values", y_data),
@@ -1065,6 +1064,7 @@ def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds):
                     benchmark_problem,
                     repair_population_add=True,
                 )
+                _install_discrete_desdeo_variation(evolver.population, benchmark_problem, seed)
             while evolver.continue_evolution():
                 evolver.iterate()
             elapsed = time.time() - start_time
@@ -1121,7 +1121,6 @@ def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds):
                 "offline_test_mse": float(offline_test_mse),
                 "mse_sur_real": np.nan,
                 "sur_real_mse": np.nan,
-                "hv_surrogate": np.nan,
                 "hv_real": np.nan,
                 "error_message": f"{type(error).__name__}: {error}",
             }
@@ -1130,7 +1129,7 @@ def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds):
     return run_results
 
 
-def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds):
+def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds, *, metrics=None):
     x_data, y_data = generate_offline_dataset(
         benchmark_problem,
         config,
@@ -1177,7 +1176,7 @@ def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds):
     )
     from desdeo_emo.EAs.ProbMOEAD import ProbMOEAD_v3
 
-    hv, igd_plus, igd_plus_source, obj_min, obj_max, problem_y_min = _metric_context(
+    hv, igd_plus, igd_plus_source, obj_min, obj_max = metrics or _metric_context(
         problem_name,
         benchmark_problem,
         objective_values=config.get("metric_reference_values", y_data),
@@ -1213,10 +1212,17 @@ def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds):
                     benchmark_problem.n_obj,
                     population_size,
                 )
+                _apply_re24_prob_moead_reference_vector_fallback(
+                    evolver,
+                    problem_name,
+                )
                 _install_problem_decision_repair(
                     evolver.population,
                     benchmark_problem,
                     repair_population_add=False,
+                )
+                _install_discrete_desdeo_variation(
+                    evolver.population, benchmark_problem, seed, neighborhood=True,
                 )
                 # The initial population is generation 1, not part of the
                 # adaptive PBI-theta schedule.  Advance theta over offspring
@@ -1275,7 +1281,6 @@ def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds):
                 "offline_test_mse": float(offline_test_mse),
                 "mse_sur_real": np.nan,
                 "sur_real_mse": np.nan,
-                "hv_surrogate": np.nan,
                 "hv_real": np.nan,
                 "error_message": f"{type(error).__name__}: {error}",
             }
@@ -1284,7 +1289,7 @@ def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds):
     return run_results
 
 
-def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds):
+def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds, *, metrics=None):
     _activate_vendor(TGPR_VENDOR_ROOT)
     _install_gpy_numpy_compatibility()
     _install_tgpr_numeric_compatibility()
@@ -1327,7 +1332,7 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds):
         lambda x_test: _predict_desdeo_surrogate(surrogate_problem, x_test),
         problem_name=problem_name,
     )
-    hv, igd_plus, igd_plus_source, obj_min, obj_max, problem_y_min = _metric_context(
+    hv, igd_plus, igd_plus_source, obj_min, obj_max = metrics or _metric_context(
         problem_name,
         benchmark_problem,
         objective_values=config.get("metric_reference_values", y_data),
@@ -1375,6 +1380,7 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds):
                     benchmark_problem,
                     repair_population_add=True,
                 )
+                _install_discrete_desdeo_variation(evolver.population, benchmark_problem, seed)
             while evolver.continue_evolution():
                 evolver.iterate()
             elapsed = time.time() - start_time
@@ -1426,7 +1432,6 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds):
                 "offline_test_mse": float(offline_test_mse),
                 "mse_sur_real": np.nan,
                 "sur_real_mse": np.nan,
-                "hv_surrogate": np.nan,
                 "hv_real": np.nan,
                 "error_message": f"{type(error).__name__}: {error}",
             }
@@ -1435,8 +1440,8 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds):
     return run_results
 
 
-def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds):
-    from ddmoea_gan import (
+def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, metrics=None):
+    from experiments.baseline.ddmoea_gan import (
         DDMOEAGANProblem,
         construct_surrogate_pool_with_gan,
         fit_discriminator_score_reference,
@@ -1451,6 +1456,14 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds):
         problem_name=problem_name,
     )
     official_pool_mode = config.get("dataset_source") == "official_pool"
+    discrete = problem_name in DISCRETE_BENCHMARK_PROBLEMS
+    project_synthetic = None
+    if discrete:
+        from functools import partial
+
+        from src.discrete_benchmark import project_discrete_decisions
+
+        project_synthetic = partial(project_discrete_decisions, benchmark_problem)
     population_size = int(config.get("pop_size", POPULATION_SIZE)) if official_pool_mode else POPULATION_SIZE
     n_generations = int(config.get("n_gen", DDMOEA_GAN_N_GEN)) if official_pool_mode else DDMOEA_GAN_N_GEN
     initial_population = (
@@ -1506,6 +1519,7 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds):
         accumulate_synthetic=bool(
             method_config.get("accumulate_synthetic", False)
         ),
+        project_synthetic=project_synthetic,
         verbose=False,
     )
     x_min, x_max, f_min, f_max = norm_bounds
@@ -1531,7 +1545,7 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds):
         lambda x_test: surrogate_predict_with_ensemble(x_test, surrogate_pools),
         problem_name=problem_name,
     )
-    hv, igd_plus, igd_plus_source, obj_min, obj_max, problem_y_min = _metric_context(
+    hv, igd_plus, igd_plus_source, obj_min, obj_max = metrics or _metric_context(
         problem_name,
         benchmark_problem,
         objective_values=config.get("metric_reference_values", f_init),
@@ -1575,6 +1589,12 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds):
             )
             if ddmoea_repair is not None:
                 algorithm_kwargs["repair"] = ddmoea_repair
+            if discrete:
+                from src.discrete_benchmark import discrete_nsga2_operators, integer_decisions
+
+                algorithm_kwargs.update(discrete_nsga2_operators(benchmark_problem))
+                algorithm_kwargs["sampling"] = integer_decisions(seed_initial_population)
+                algorithm_kwargs["eliminate_duplicates"] = False
             algorithm = NSGA2(**algorithm_kwargs)
             result_minimize = minimize(
                 dd_problem,
@@ -1642,7 +1662,6 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds):
                 "offline_test_mse": float(offline_test_mse),
                 "mse_sur_real": np.nan,
                 "sur_real_mse": np.nan,
-                "hv_surrogate": np.nan,
                 "hv_real": np.nan,
                 "error_message": f"{type(error).__name__}: {error}",
             }

@@ -3,20 +3,21 @@
 from __future__ import annotations
 
 import unittest
-import sys
 import csv
+import multiprocessing as mp
+import os
 import tempfile
+import time
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-EXPERIMENTS_DIR = Path(__file__).resolve().parent
-if str(EXPERIMENTS_DIR) not in sys.path:
-    sys.path.insert(0, str(EXPERIMENTS_DIR))
+import numpy as np
 
-from experiments import run_all
-import sample_size_common
-from sample_size_common import (
+from experiments import run_all, sample_size_common
+from experiments.sample_size_common import (
+    PRIMARY_RUN_PROTOCOL_VERSION,
     RESULT_FIELDS,
     append_rows,
     current_protocol_version,
@@ -24,7 +25,50 @@ from sample_size_common import (
 )
 
 
+def _fake_qr_method_run(
+    prepared,
+    output_dir,
+    problem,
+    size,
+    offline_seed,
+    spec,
+    seeds,
+    n_gen,
+    pop_size,
+    dataset_source="lhs",
+    survival_bundle=None,
+):
+    del (
+        prepared,
+        output_dir,
+        problem,
+        size,
+        offline_seed,
+        n_gen,
+        pop_size,
+        dataset_source,
+        survival_bundle,
+    )
+    return [
+        {"method": spec.name, "opt_seed": int(seed), "pid": os.getpid()}
+        for seed in seeds
+    ], ()
+
+
 class MainRunnerResumeTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.archive_dir = Path(directory.name)
+
+    def _attach_candidate(self, args, row):
+        args.output_dir = self.archive_dir
+        row.setdefault("offline_seed", row["lhs_seed"])
+        row["candidate_file"] = sample_size_common._save_candidate_archive(
+            args.output_dir, row,
+            {"X": np.zeros((1, 1)), "F_real": np.zeros((1, 2)), "F_surrogate": np.ones((1, 2))},
+        )
+
     @staticmethod
     def _args():
         return SimpleNamespace(
@@ -58,7 +102,9 @@ class MainRunnerResumeTests(unittest.TestCase):
             "MSEpre": 1.0,
             "MSEsur_real": 1.0,
             "HVreal": 1.0,
+            "hv_reference_point_normalized": "[1.1, 1.1]",
             "IGDplus": 1.0,
+            "igdplus_reference_source": "problem_pareto_front",
             "status": status,
         }
 
@@ -75,6 +121,225 @@ class MainRunnerResumeTests(unittest.TestCase):
 
         self.assertEqual(skipped, 1)
         self.assertEqual(groups, [])
+
+    def test_discrete_baseline_results_require_candidate_archive_for_resume(self):
+        args = self._args()
+        args.output_dir = self.archive_dir
+        args.problems = ["bitsp20"]
+        row = self._row("success")
+        row["problem"] = "bitsp20"
+        row["protocol_version"] = current_protocol_version("official_pool", "TGPR-MO", "bitsp20")
+        append_rows(args.output_dir, [row])
+        self.assertTrue((args.output_dir / "results_tgpr_mo.csv").is_file())
+        self.assertEqual(run_all.build_plan(args)[1], 0)
+
+        self._attach_candidate(args, row)
+        append_rows(args.output_dir, [row])
+        self.assertEqual(run_all.build_plan(args), ([], 1))
+
+    def test_legacy_baseline_csv_moves_to_the_shared_output_directory(self):
+        row = self._row("success")
+        csv_dir = self.archive_dir / "csv"
+        csv_dir.mkdir()
+        with (csv_dir / "exp1_results.csv").open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, RESULT_FIELDS)
+            writer.writeheader()
+            writer.writerow(row)
+        reconcile_result_csvs(self.archive_dir)
+        path = self.archive_dir / "results_tgpr_mo.csv"
+        self.assertTrue(path.is_file())
+        self.assertEqual(len(run_all.read_result_rows(self.archive_dir)), 1)
+        args = self._args()
+        args.output_dir = self.archive_dir
+        self.assertEqual(run_all.build_plan(args), ([], 1))
+
+    def test_main_returns_failure_when_a_saved_run_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            method = "GPR-RBF + NSGA-II"
+            success = dict(self._row("success"), method=method, protocol_version=current_protocol_version(
+                "official_pool", method, "zdt1",
+            ))
+            failed = dict(success, opt_seed=2, status="failed", error_message="example error")
+            with (
+                patch.object(run_all, "configure_method_settings"),
+                patch.object(run_all, "_execute_primary_family", return_value=([success, failed], ())),
+            ):
+                status = run_all.main([
+                    "--config", str(Path(run_all.__file__).with_name("config_official_pool.yaml")),
+                    "--problems", "zdt1", "--methods", method, "--train-sizes", "50",
+                    "--offline-seeds", "1", "--opt-seeds", "1,2", "--max-workers", "1",
+                    "--output-dir", str(root / "run"), "--subset-cache-dir", str(root / "subsets"),
+                ])
+            self.assertEqual(status, 1)
+            self.assertEqual([row["status"] for row in run_all.read_result_rows(root / "run")], ["success", "failed"])
+            self.assertEqual(
+                {path.name for path in (root / "run" / "csv").glob("*.csv")},
+                {
+                    "results_gpr_rbf_normal.csv",
+                    "protocol_inventory.csv",
+                    "failed_runs.csv",
+                    "stale_protocol_rows.csv",
+                },
+            )
+
+    def test_dr_resume_distinguishes_quantiles(self):
+        args = self._args()
+        method = "GPR-RBF + NSGA-II + DR"
+        args.methods = [method]
+        old = dict(self._row("success"), method=method, protocol_version=current_protocol_version(
+            "official_pool", method, "zdt1", method_settings={"dr_quantile": 0.80},
+        ))
+        self._attach_candidate(args, old)
+        with (
+            patch.object(run_all, "read_result_rows", return_value=[old]),
+            patch.object(sample_size_common, "_root_config", {"dr_quantile": 0.95}),
+        ):
+            self.assertEqual(run_all.build_plan(args), ([("zdt1", 50, 1, method, (1,))], 0))
+            old["protocol_version"] = current_protocol_version("official_pool", method, "zdt1")
+            self.assertEqual(run_all.build_plan(args), ([], 1))
+
+    def test_reference_update_can_replace_a_legacy_success(self):
+        from src.metrics import qi_igd_plus_source
+
+        with tempfile.TemporaryDirectory() as directory:
+            args = self._args()
+            args.output_dir = Path(directory)
+            args.problems = ["zdt3"]
+            old = dict(self._row("success"), problem="zdt3")
+            self.assertEqual(append_rows(args.output_dir, [old]), 1)
+            self.assertEqual(run_all.build_plan(args)[1], 0)
+
+            current = dict(old, IGDplus=0.5, igdplus_reference_source=qi_igd_plus_source("zdt3"))
+            self.assertEqual(append_rows(args.output_dir, [current]), 1)
+            self.assertEqual(append_rows(args.output_dir, [old, current]), 0)
+            self.assertEqual(run_all.build_plan(args), ([], 1))
+
+    def test_hv_reference_update_can_replace_a_legacy_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = self._args()
+            args.output_dir = Path(directory)
+            current = self._row("success")
+            old = dict(current, hv_reference_point_normalized="[1.0, 1.0]")
+            self.assertEqual(append_rows(args.output_dir, [old]), 1)
+            self.assertEqual(run_all.build_plan(args)[1], 0)
+            self.assertEqual(append_rows(args.output_dir, [current]), 1)
+            self.assertEqual(run_all.build_plan(args), ([], 1))
+
+    def test_resume_accepts_the_official_pool_fallback(self):
+        args = self._args()
+        args.problems = ["vlmop3"]
+        row = dict(self._row("success"), problem="vlmop3", hv_reference_point_normalized="[1.1, 1.1, 1.1]",
+                   igdplus_reference_source="official_training_pool_non_dominated_front")
+        with patch.object(run_all, "read_result_rows", return_value=[row]):
+            self.assertEqual(run_all.build_plan(args), ([], 1))
+
+    def test_ebu_only_supports_all_sizes_and_ten_optimization_seeds(self):
+        from experiments.method_registry import EBU_ONLY_METHODS
+
+        args = self._args()
+        args.methods = list(EBU_ONLY_METHODS)
+        args.train_sizes = [50, 100, 200, 400, 1000]
+        args.opt_seeds = list(range(1, 11))
+        with patch.object(run_all, "read_result_rows", return_value=[]):
+            groups, skipped = run_all.build_plan(args)
+        self.assertEqual(skipped, 0)
+        self.assertEqual(len(groups), 20)
+        self.assertEqual(sum(len(group[-1]) for group in groups), 200)
+        self.assertTrue(all(group[-1] == tuple(range(1, 11)) for group in groups))
+
+    def test_resume_preserves_existing_success_and_adds_only_new_ablation(self):
+        args = self._args()
+        args.methods = ["GPR-RBF + NSGA-II + EBU-DR", "GPR-RBF + NSGA-II + EBU-only"]
+        row = self._row("success")
+        row["method"] = args.methods[0]
+        row["protocol_version"] = current_protocol_version("official_pool", row["method"])
+        self._attach_candidate(args, row)
+        with patch.object(run_all, "read_result_rows", return_value=[row]):
+            groups, skipped = run_all.build_plan(args)
+        self.assertEqual(skipped, 1)
+        self.assertEqual(groups, [("zdt1", 50, 1, args.methods[1], (1,))])
+
+    def test_resume_backfills_missing_primary_archive(self):
+        args = self._args()
+        args.output_dir = self.archive_dir
+        method = "GPR-RBF + NSGA-II"
+        args.methods = [method]
+        old = dict(self._row("success"), method=method,
+                   protocol_version=current_protocol_version("official_pool", method))
+        old.pop("MSEpre")
+        self.assertEqual(append_rows(args.output_dir, [old]), 1)
+        self.assertNotIn("MSEpre", run_all.read_result_rows(args.output_dir)[0])
+        self.assertEqual(run_all.build_plan(args), ([("zdt1", 50, 1, method, (1,))], 0))
+        current = dict(old)
+        self._attach_candidate(args, current)
+        self.assertEqual(append_rows(args.output_dir, [current]), 1)
+        self.assertEqual(run_all.build_plan(args), ([], 1))
+        with np.load(args.output_dir / current["candidate_file"], allow_pickle=False) as saved:
+            self.assertEqual(set(saved.files), {"X", "F_real", "F_surrogate"})
+        (args.output_dir / current["candidate_file"]).unlink()
+        self.assertEqual(run_all.build_plan(args), ([("zdt1", 50, 1, method, (1,))], 0))
+
+    def test_resume_uses_only_current_primary_code_results(self):
+        args = self._args()
+        method = "GPR-RBF + NSGA-II"
+        args.methods = [method]
+        args.opt_seeds = [1, 2]
+        version = current_protocol_version("official_pool", method, "zdt1")
+        old = dict(self._row("success"), method=method,
+                   protocol_version=version.replace(f"+{PRIMARY_RUN_PROTOCOL_VERSION}", ""))
+        current = dict(old, opt_seed=2, protocol_version=version)
+        current.pop("MSEpre")
+        for row in (old, current):
+            self._attach_candidate(args, row)
+        self.assertEqual(append_rows(args.output_dir, [old, current]), 2)
+        self.assertEqual(run_all.build_plan(args), ([("zdt1", 50, 1, method, (1,))], 1))
+
+    def test_paired_resume_requires_one_fit_for_the_entire_family_cell(self):
+        args = self._args()
+        args.paired_resume = True
+        args.methods = ["GPR-RBF + NSGA-II + EBU-DR", "GPR-RBF + NSGA-II + EBU-only"]
+        rows = [
+            dict(self._row("success"), method=method, surrogate_fit_id=f"fit-{index}",
+                 protocol_version=current_protocol_version("official_pool", method))
+            for index, method in enumerate(args.methods)
+        ]
+        for row in rows:
+            self._attach_candidate(args, row)
+        with patch.object(run_all, "read_result_rows", return_value=rows):
+            groups, skipped = run_all.build_plan(args)
+            self.assertEqual((len(groups), skipped), (2, 0))
+            rows[1]["surrogate_fit_id"] = rows[0]["surrogate_fit_id"]
+            self.assertEqual(run_all.build_plan(args), ([], 2))
+
+    def test_paired_resume_replaces_the_previous_success(self):
+        method = "QR + NSGA-III + EBU-DR"
+        old = dict(
+            self._row("success"), method=method, surrogate_fit_id="old",
+            protocol_version=current_protocol_version("official_pool", method),
+        )
+        new = dict(old, surrogate_fit_id="new", HVreal=2)
+        failed = dict(old, surrogate_fit_id="failed-fit", status="failed")
+        self.assertEqual(append_rows(self.archive_dir, [old]), 1)
+        self.assertEqual(append_rows(self.archive_dir, [failed], replace_paired=True), 0)
+        self.assertEqual(append_rows(self.archive_dir, [new], replace_paired=True), 1)
+        self.assertEqual(append_rows(self.archive_dir, [new], replace_paired=True), 0)
+        rows = run_all.read_result_rows(self.archive_dir)
+        self.assertEqual([(row["surrogate_fit_id"], row["HVreal"]) for row in rows], [("new", "2")])
+
+    def test_reconcile_removes_historical_paired_duplicates(self):
+        method = "QR + NSGA-III + EBU-DR"
+        old = dict(
+            self._row("success"), method=method, surrogate_fit_id="old",
+            protocol_version=current_protocol_version("official_pool", method),
+        )
+        append_rows(self.archive_dir, [old])
+        path = self.archive_dir / "csv/results_qr_nsga_iii_ebu_dr.csv"
+        with path.open("a", newline="", encoding="utf-8") as handle:
+            csv.DictWriter(handle, fieldnames=RESULT_FIELDS).writerow(dict(old, surrogate_fit_id="new"))
+        reconcile_result_csvs(self.archive_dir)
+        rows = run_all.read_result_rows(self.archive_dir)
+        self.assertEqual([row["surrogate_fit_id"] for row in rows], ["new"])
 
     def test_reconcile_keeps_only_current_protocol_replacement(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -102,6 +367,7 @@ class MainRunnerResumeTests(unittest.TestCase):
             with split_path.open(newline="", encoding="utf-8") as handle:
                 rows = list(csv.DictReader(handle))
             self.assertEqual(len(rows), 1)
+            self.assertEqual(float(rows[0]["MSEpre"]), 1.0)
             self.assertEqual(
                 rows[0]["protocol_version"], current["protocol_version"]
             )
@@ -111,6 +377,7 @@ class MainRunnerResumeTests(unittest.TestCase):
             "GPR-RBF + NSGA-II",
             "GPR-RBF + NSGA-II + DR",
             "GPR-RBF + NSGA-II + EBU-DR",
+            "GPR-RBF + NSGA-II + EBU-only",
         )
         with tempfile.TemporaryDirectory() as directory:
             output_dir = Path(directory)
@@ -133,6 +400,7 @@ class MainRunnerResumeTests(unittest.TestCase):
                 "results_gpr_rbf_normal.csv",
                 "results_gpr_rbf_dr.csv",
                 "results_gpr_rbf_ebu_dr.csv",
+                "results_gpr_rbf_ebu_only.csv",
             }
             self.assertEqual(
                 {path.name for path in csv_dir.glob("results_*.csv")},
@@ -150,7 +418,101 @@ class SharedSurrogateSchedulingTests(unittest.TestCase):
         "GPR-RBF + NSGA-II",
         "GPR-RBF + NSGA-II + DR",
         "GPR-RBF + NSGA-II + EBU-DR",
+        "GPR-RBF + NSGA-II + EBU-only",
     )
+
+    def test_qr_auto_layout_uses_one_group_on_288_gib_server(self):
+        args = SimpleNamespace(
+            max_workers=70,
+            qr_max_workers=None,
+            qr_optimization_workers=None,
+        )
+        config = {
+            "qr_max_workers": "auto",
+            "qr_optimization_workers": "auto",
+            "qr_memory_gb_per_group": 160,
+            "qr_memory_reserve_gb": 32,
+            "qr_max_group_cap": 2,
+            "qr_max_fit_cpus": 8,
+        }
+        parser = SimpleNamespace(error=lambda message: self.fail(message))
+
+        with patch.object(
+            run_all, "_allocated_memory_gib", return_value=288.0
+        ):
+            run_all._resolve_qr_parallelism(args, config, parser)
+
+        self.assertEqual(args.qr_max_workers, 1)
+        self.assertEqual(args.qr_optimization_workers, 40)
+        self.assertEqual(args.qr_fit_cpus, 8)
+        self.assertEqual(config["qr_max_workers"], 1)
+        self.assertEqual(config["qr_optimization_workers"], 40)
+
+    def test_qr_auto_layout_uses_two_groups_when_memory_is_sufficient(self):
+        args = SimpleNamespace(
+            max_workers=70,
+            qr_max_workers=None,
+            qr_optimization_workers=None,
+        )
+        config = {
+            "qr_max_workers": "auto",
+            "qr_optimization_workers": "auto",
+            "qr_memory_gb_per_group": 160,
+            "qr_memory_reserve_gb": 32,
+            "qr_max_group_cap": 2,
+            "qr_max_fit_cpus": 8,
+        }
+        parser = SimpleNamespace(error=lambda message: self.fail(message))
+
+        with patch.object(
+            run_all, "_allocated_memory_gib", return_value=512.0
+        ):
+            run_all._resolve_qr_parallelism(args, config, parser)
+
+        self.assertEqual(args.qr_max_workers, 2)
+        self.assertEqual(args.qr_optimization_workers, 35)
+        self.assertEqual(args.qr_fit_cpus, 8)
+
+    def test_qr_oof_parallelism_respects_cpu_and_memory_budgets(self):
+        parser = SimpleNamespace(error=lambda message: self.fail(message))
+        for memory, cpus, expected in ((None, 60, 1), (288, 60, 1), (384, 60, 2), (384, 8, 1)):
+            with self.subTest(memory=memory, cpus=cpus):
+                args = SimpleNamespace(
+                    max_workers=cpus, qr_max_workers=1, qr_optimization_workers=None, qr_oof_workers=2,
+                )
+                config = {"qr_max_fit_cpus": 8}
+                with patch.object(run_all, "_allocated_memory_gib", return_value=memory):
+                    run_all._resolve_qr_parallelism(args, config, parser)
+                self.assertEqual(args.qr_oof_workers, expected)
+                self.assertEqual(config["qr_oof_workers"], expected)
+
+    def test_qr_pipeline_reserves_cpus_for_fitting_and_caps_optimization(self):
+        parser = SimpleNamespace(error=lambda message: self.fail(message))
+        for cpus, optimizers in ((60, 40), (40, 32)):
+            with self.subTest(cpus=cpus):
+                args = SimpleNamespace(
+                    max_workers=cpus, qr_max_workers=None, qr_optimization_workers=None, qr_pipeline=True,
+                )
+                with patch.object(run_all, "_allocated_memory_gib", return_value=384):
+                    run_all._resolve_qr_parallelism(args, {"qr_max_fit_cpus": 8}, parser)
+                self.assertEqual(args.qr_max_workers, 2)
+                self.assertEqual(args.qr_optimization_workers, optimizers)
+                self.assertEqual(args.qr_fit_cpus, 8)
+
+    def test_qr_pipeline_allows_low_or_unknown_memory(self):
+        parser = SimpleNamespace(error=lambda message: self.fail(message))
+        for memory in (288, None):
+            with self.subTest(memory=memory):
+                args = SimpleNamespace(
+                    max_workers=60, qr_max_workers=None, qr_optimization_workers=40,
+                    qr_oof_workers=2, qr_pipeline=True,
+                )
+                with patch.object(run_all, "_allocated_memory_gib", return_value=memory):
+                    run_all._resolve_qr_parallelism(args, {"qr_max_fit_cpus": 8}, parser)
+                self.assertEqual(args.qr_max_workers, 2)
+                self.assertEqual(args.qr_optimization_workers, 40)
+                self.assertEqual(args.qr_fit_cpus, 8)
+                self.assertEqual(args.qr_oof_workers, 1)
 
     @staticmethod
     def _payload(method, seeds):
@@ -169,11 +531,12 @@ class SharedSurrogateSchedulingTests(unittest.TestCase):
             {},
         )
 
-    def test_three_categories_become_one_family_worker_group(self):
+    def test_four_categories_become_one_family_worker_group(self):
         args = SimpleNamespace(
             methods=list(reversed(self.METHODS)),
             max_workers=72,
             tabpfn_max_workers=5,
+            qr_max_workers=2,
         )
         payloads = [
             self._payload(method, range(1, 11)) for method in self.METHODS
@@ -189,6 +552,28 @@ class SharedSurrogateSchedulingTests(unittest.TestCase):
             self.METHODS,
         )
         self.assertTrue(all(seeds == tuple(range(1, 11)) for _, seeds in method_opt_seeds))
+
+    def test_qr_family_caps_resident_groups_at_two(self):
+        methods = (
+            "QR + NSGA-II",
+            "QR + NSGA-II + DR",
+            "QR + NSGA-II + EBU-DR",
+        )
+        args = SimpleNamespace(
+            methods=list(methods),
+            max_workers=72,
+            tabpfn_max_workers=5,
+            qr_max_workers=2,
+        )
+        payloads = [
+            self._payload(method, range(1, 11)) for method in methods
+        ]
+
+        stages = run_all.build_execution_stages(args, payloads)
+
+        self.assertEqual(len(stages), 1)
+        self.assertEqual(stages[0]["name"], "qr")
+        self.assertEqual(stages[0]["worker_limit"], 2)
 
     def test_family_group_prepares_surrogate_once(self):
         prepared = {"pair": (object(), object())}
@@ -242,9 +627,109 @@ class SharedSurrogateSchedulingTests(unittest.TestCase):
             )
 
         prepare.assert_called_once()
-        self.assertEqual(run_method.call_count, 3)
+        self.assertEqual(run_method.call_count, 4)
         self.assertEqual([row["method"] for row in rows], list(self.METHODS))
         self.assertIs(pair, prepared["pair"])
+
+    @unittest.skipUnless(
+        "fork" in mp.get_all_start_methods(),
+        "QR shared-memory optimization requires fork",
+    )
+    def test_qr_fork_queue_writes_one_batch_per_method(self):
+        methods = (
+            "QR + NSGA-II",
+            "QR + NSGA-II + DR",
+            "QR + NSGA-II + EBU-DR",
+            "QR + NSGA-II + EBU-only",
+        )
+        method_opt_seeds = (
+            (methods[0], (1, 2)),
+            (methods[1], (3,)),
+            (methods[2], (1, 3, 5)),
+            (methods[3], (2, 4)),
+        )
+        prepared = {
+            "pair": (object(), object()),
+            "data": {},
+        }
+        with patch.object(
+            sample_size_common,
+            "_prepare_predictor_group",
+            return_value=prepared,
+        ), patch.object(
+            sample_size_common,
+            "_survival",
+            return_value=(object(), 0.0),
+        ), patch.object(
+            sample_size_common,
+            "_run_prepared_predictor_method",
+            new=_fake_qr_method_run,
+        ), patch.object(sample_size_common, "append_rows") as append:
+            rows, pair = (
+                sample_size_common._run_qr_predictor_family_group_parallel(
+                    Path("unused"),
+                    "zdt1",
+                    50,
+                    1,
+                    method_opt_seeds,
+                    2,
+                    10,
+                    dataset_source="official_pool",
+                    append_completed=True,
+                    optimization_workers=3,
+                )
+            )
+
+        self.assertIs(pair, prepared["pair"])
+        self.assertEqual(
+            [(row["method"], row["opt_seed"]) for row in rows],
+            [
+                (method, seed)
+                for method, seeds in method_opt_seeds
+                for seed in seeds
+            ],
+        )
+        self.assertTrue(all(row["pid"] != os.getpid() for row in rows))
+        self.assertCountEqual(
+            [
+                [(row["method"], row["opt_seed"]) for row in call.args[1]]
+                for call in append.call_args_list
+            ],
+            [[(method, seed) for seed in seeds] for method, seeds in method_opt_seeds],
+        )
+
+
+    @unittest.skipUnless("fork" in mp.get_all_start_methods(), "QR parallel optimization requires fork")
+    def test_qr_fork_child_exit_reports_failure_and_keeps_saved_batches(self):
+        methods = (("QR + NSGA-II", (1,)), ("QR + NSGA-III + EBU-DR", (1,)))
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = Path(directory)
+            saved = output_dir / "saved"
+
+            def run_with_exit(*args, **kwargs):
+                method = args[5].name
+                if method == methods[1][0]:
+                    deadline = time.monotonic() + 5
+                    while not saved.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    os._exit(7)
+                return _fake_qr_method_run(*args, **kwargs)
+
+            with (
+                patch.object(sample_size_common, "_prepare_predictor_group",
+                             return_value={"pair": (), "data": {}}),
+                patch.object(sample_size_common, "_survival", return_value=(object(), 0.0)),
+                patch.object(sample_size_common, "_run_prepared_predictor_method", new=run_with_exit),
+                patch.object(sample_size_common, "append_rows",
+                             side_effect=lambda *args, **kwargs: saved.touch()) as append,
+            ):
+                with self.assertRaises(BrokenProcessPool):
+                    sample_size_common.run_predictor_family_group(
+                        output_dir, "zdt1", 50, 1, methods, optimization_workers=2,
+                    )
+            self.assertEqual(append.call_count, 1)
+            self.assertEqual(append.call_args.args[1][0]["method"], methods[0][0])
+            self.assertIsNone(sample_size_common._QR_FORK_STATE)
 
 
 if __name__ == "__main__":

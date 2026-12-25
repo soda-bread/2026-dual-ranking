@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the normal, DR, and EBU-DR GPR/QR/BNN primary methods."""
+"""Run the GPR/QR/BNN primary methods and their ablations."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ if str(REPO_ROOT) not in sys.path:
 from experiments.run_all_methods import (  # noqa: E402
     DR_METHODS,
     EBU_DR_METHODS,
+    EBU_ONLY_METHODS,
+    EBU_ONLY_SORT_METHODS,
     NORMAL_METHODS,
     PRIMARY_EXPERIMENT_METHODS,
     fixed_group_main,
@@ -27,6 +29,8 @@ def main(argv=None):
             ("normal", NORMAL_METHODS),
             ("dr", DR_METHODS),
             ("ebu_dr", EBU_DR_METHODS),
+            ("ebu_only", EBU_ONLY_METHODS),
+            ("ebu_only_sort", EBU_ONLY_SORT_METHODS),
         ):
             print(f"{category} ({len(methods)}):")
             for method in methods:
@@ -36,7 +40,7 @@ def main(argv=None):
         "primary methods",
         PRIMARY_EXPERIMENT_METHODS,
         argv,
-        default_output_dir=REPO_ROOT / "experiments" / "results_primary_methods",
+        optional_methods=EBU_ONLY_SORT_METHODS,
     )
 
 

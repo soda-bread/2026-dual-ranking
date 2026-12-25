@@ -12,17 +12,18 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
-import os
 import random
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 import numpy as np
 import yaml
 
 from experiments.DL_MOBO_baseline import BASELINE_NAMES, PROTOCOL_VERSION
+from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS, canonical_problem_name
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OFFLINE_MOO_ROOT = REPO_ROOT / "external" / "offline-moo"
@@ -46,9 +47,7 @@ RESULT_FIELDS = (
     "configured_pop_size",
     "MSEpre",
     "MSEsur_real",
-    "HVsur",
     "HVreal",
-    "IGDplus_sur",
     "IGDplus",
     "objective_min",
     "objective_max",
@@ -120,11 +119,22 @@ class Predictor:
     y_scaler: Standardizer
     device: Any
     joint: bool
+    encode_x: Callable[[np.ndarray], np.ndarray] | None = None
 
     def predict(self, x: np.ndarray) -> np.ndarray:
+        x = _matrix(x, "x")
+        if self.encode_x is None:
+            return self._predict_features(x)
+        # Encode and predict in blocks to bound memory on the full test pool.
+        return np.concatenate([
+            self._predict_features(self.encode_x(x[start:start + 1024]))
+            for start in range(0, len(x), 1024)
+        ])
+
+    def _predict_features(self, x: np.ndarray) -> np.ndarray:
         import torch
 
-        x_scaled = self.x_scaler.transform(_matrix(x, "x"))
+        x_scaled = self.x_scaler.transform(x)
         tensor = torch.as_tensor(x_scaled, dtype=torch.float32, device=self.device)
         with torch.no_grad():
             if self.joint:
@@ -195,6 +205,24 @@ def load_config(path: Path) -> dict[str, Any]:
         raise ValueError(
             "DL/MOBO baselines currently require dataset_source=official_pool."
         )
+    mobo = config.get("mobo") or {}
+    positive_mobo_settings = (
+        "train_gp_data_size",
+        "acquisition_batch_size",
+        "mc_samples",
+        "raw_samples",
+        "num_restarts",
+        "batch_limit",
+        "maxiter",
+    )
+    missing_mobo = [name for name in positive_mobo_settings if name not in mobo]
+    if missing_mobo:
+        raise ValueError(f"MOBO configuration is missing keys: {missing_mobo}.")
+    invalid_mobo = [
+        name for name in positive_mobo_settings if int(mobo[name]) < 1
+    ]
+    if invalid_mobo:
+        raise ValueError(f"MOBO settings must be positive: {invalid_mobo}.")
     return config
 
 
@@ -236,19 +264,16 @@ def load_data(
     subset_cache_dir: Path,
 ):
     ensure_import_paths()
-    import off_moo_bench
+    from src.official_pool import load_official_subset
 
-    from src.official_pool import load_official_subset, official_task_name
-
-    data = load_official_subset(
+    return load_official_subset(
         cache_root=subset_cache_dir,
         problem_name=problem,
         sample_size=int(training_size),
         offline_seed=int(offline_seed),
         all_sample_sizes=tuple(int(value) for value in all_training_sizes),
+        return_task=True,
     )
-    task = off_moo_bench.make(official_task_name(problem))
-    return task, data
 
 
 def _make_mlp(input_size: int, output_size: int, hidden_sizes: Sequence[int]):
@@ -375,12 +400,16 @@ def fit_neural_predictor(
     com_config: dict[str, Any],
     model_seed: int,
     device,
+    *,
+    encode_x: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> Predictor:
     import torch
 
     set_seed(model_seed)
     x_train = _matrix(data["X_train"], "X_train")
     y_train = _matrix(data["y_train"], "y_train")
+    if encode_x is not None:
+        x_train = encode_x(x_train)
     x_scaler = Standardizer.fit(x_train)
     y_scaler = Standardizer.fit(y_train)
     x_scaled = x_scaler.transform(x_train)
@@ -433,6 +462,7 @@ def fit_neural_predictor(
         y_scaler=y_scaler,
         device=device,
         joint=joint,
+        encode_x=encode_x,
     )
 
 
@@ -453,7 +483,7 @@ def upstream_nds_initial_population(
     opt_seed: int,
     problem,
 ) -> np.ndarray:
-    """Reproduce Off-MOO's NDS initialization with a small-data LHS fill.
+    """Reproduce Off-MOO's NDS initialization and fill any population shortage.
 
     Upstream takes offline designs in Pareto-front order and fills a population
     shortage with Latin-hypercube samples.  As a deliberate deviation, this
@@ -476,7 +506,12 @@ def upstream_nds_initial_population(
     ordered = _nondominated_training_indices(y_train, len(y_train))
     initial = x_train[ordered[:population_size]].copy()
     shortage = population_size - len(initial)
-    if shortage > 0:
+    if shortage > 0 and getattr(problem, "name", None) in DISCRETE_BENCHMARK_PROBLEMS:
+        from src.discrete_benchmark import sample_discrete_decisions
+
+        extra = sample_discrete_decisions(problem, shortage, np.random.default_rng(opt_seed))
+        initial = np.vstack((initial, extra))
+    elif shortage > 0:
         saved_state = np.random.get_state()
         np.random.seed(int(opt_seed))
         try:
@@ -555,16 +590,22 @@ def optimize_neural(
     pop_size: int,
     opt_seed: int,
 ):
-    set_seed(opt_seed)
+    initial = upstream_nds_initial_population(
+        x_train, y_train, pop_size, opt_seed, task.problem
+    )
+    return _optimize_surrogate_nsga2(
+        predictor.predict, task.problem, initial, n_gen, opt_seed,
+    )
 
+
+def _optimize_surrogate_nsga2(predict, true_problem, initial, n_gen, opt_seed):
+    set_seed(opt_seed)
     from pymoo.algorithms.moo.nsga2 import NSGA2
     from pymoo.core.problem import Problem
     from pymoo.core.repair import Repair
     from pymoo.optimize import minimize
 
     from src.offline_moo_adapter import repair_offline_moo_decisions
-
-    true_problem = task.problem
 
     class OfflineRepair(Repair):
         def _do(self, problem, x, **kwargs):
@@ -580,17 +621,20 @@ def optimize_neural(
             )
 
         def _evaluate(self, x, out, *args, **kwargs):
-            repaired = repair_offline_moo_decisions(true_problem, x)
-            out["F"] = predictor.predict(repaired)
+            out["F"] = predict(x)
 
-    initial = upstream_nds_initial_population(
-        x_train, y_train, pop_size, opt_seed, true_problem
-    )
+    operators = {"repair": OfflineRepair()}
+    if getattr(true_problem, "name", None) in DISCRETE_BENCHMARK_PROBLEMS:
+        from src.discrete_benchmark import discrete_nsga2_operators, integer_decisions
+
+        initial = integer_decisions(initial)
+        operators = discrete_nsga2_operators(true_problem)
+    pop_size = len(initial)
     algorithm = NSGA2(
         pop_size=int(pop_size),
         sampling=initial,
-        repair=OfflineRepair(),
-        eliminate_duplicates=True,
+        eliminate_duplicates=False,
+        **operators,
     )
     result = minimize(
         SurrogateProblem(),
@@ -600,11 +644,66 @@ def optimize_neural(
         verbose=False,
         save_history=False,
     )
-    candidates = repair_offline_moo_decisions(
-        true_problem, result.algorithm.pop.get("X")
-    )
+    candidates = result.algorithm.pop.get("X")
     evaluations = int(result.algorithm.evaluator.n_eval)
+    expected_evaluations = int(n_gen) * int(pop_size)
+    if evaluations != expected_evaluations:
+        raise RuntimeError(f"Expected {expected_evaluations} surrogate evaluations, got {evaluations}.")
     return np.asarray(candidates, dtype=float), evaluations
+
+
+def _optimize_mobo_batches(
+    acquisition,
+    bounds,
+    output_size: int,
+    config: dict[str, Any],
+    optimize_acqf,
+):
+    """Generate a fixed-size portfolio in joint qNEHVI chunks.
+
+    Earlier chunks are registered as pending observations before optimizing the
+    next chunk. This preserves diversity across chunks while replacing the
+    previous 100 separate greedy q=1 optimizations with a configurable number
+    of joint batch optimizations.
+    """
+
+    import torch
+
+    output_size = int(output_size)
+    acquisition_batch_size = min(
+        int(config["acquisition_batch_size"]), output_size
+    )
+    sequential = bool(config.get("sequential", False))
+    selected_batches = []
+    selected_count = 0
+    while selected_count < output_size:
+        if selected_batches:
+            acquisition.set_X_pending(torch.cat(selected_batches, dim=-2))
+        current_q = min(acquisition_batch_size, output_size - selected_count)
+        batch, _ = optimize_acqf(
+            acq_function=acquisition,
+            bounds=bounds,
+            q=current_q,
+            num_restarts=int(config["num_restarts"]),
+            raw_samples=int(config["raw_samples"]),
+            options={
+                "batch_limit": int(config["batch_limit"]),
+                "maxiter": int(config["maxiter"]),
+            },
+            sequential=sequential,
+        )
+        selected_batches.append(batch.detach())
+        selected_count += len(batch)
+    return torch.cat(selected_batches, dim=-2)
+
+
+def _optimize_discrete_mobo(predictor, problem, pop_size, n_gen, opt_seed):
+    from src.discrete_benchmark import sample_discrete_decisions
+
+    initial = sample_discrete_decisions(problem, pop_size, np.random.default_rng(opt_seed))
+    return _optimize_surrogate_nsga2(
+        predictor.lower_confidence_bound, problem, initial, n_gen, opt_seed,
+    )
 
 
 def optimize_mobo(
@@ -654,7 +753,12 @@ def optimize_mobo(
         "ref_point": ref_point.tolist(),
         "X_baseline": train_x,
         "sampler": sampler,
-        "prune_baseline": False,
+        "prune_baseline": bool(config.get("prune_baseline", True)),
+        # Make the performance-critical behavior explicit instead of relying
+        # on BoTorch version-specific defaults.
+        "cache_pending": True,
+        "incremental_nehvi": True,
+        "cache_root": True,
     }
     # Some older Off-MOO/BoTorch combinations accepted an explicit partitioning.
     if "partitioning" in inspect.signature(
@@ -673,17 +777,12 @@ def optimize_mobo(
             torch.ones(train_x.shape[1], dtype=dtype, device=device),
         )
     )
-    candidates, _ = optimize_acqf(
-        acq_function=acquisition,
-        bounds=bounds,
-        q=int(pop_size),
-        num_restarts=int(config["num_restarts"]),
-        raw_samples=int(config["raw_samples"]),
-        options={
-            "batch_limit": int(config["batch_limit"]),
-            "maxiter": int(config["maxiter"]),
-        },
-        sequential=True,
+    candidates = _optimize_mobo_batches(
+        acquisition,
+        bounds,
+        output_size=int(pop_size),
+        config=config,
+        optimize_acqf=optimize_acqf,
     )
     raw_candidates = predictor.x_scaler.inverse(candidates.detach().cpu().numpy())
     raw_candidates = repair_offline_moo_decisions(task.problem, raw_candidates)
@@ -699,62 +798,25 @@ def evaluate_candidates(
     data: dict[str, np.ndarray],
     candidates: np.ndarray,
 ):
-    from src.metrics import get_igd_plus, get_metrics, normalize_objectives
-    from src.offline_moo_adapter import evaluate_offline_moo_objectives_and_feasibility
+    from src.metrics import candidate_metric_context, evaluate_final_candidates
 
-    surrogate_y = predictor.predict(candidates)
-    real_y, explicit_feasible = evaluate_offline_moo_objectives_and_feasibility(
-        task.problem, candidates
-    )
-    finite = (
-        np.all(np.isfinite(candidates), axis=1)
-        & np.all(np.isfinite(surrogate_y), axis=1)
-        & np.all(np.isfinite(real_y), axis=1)
-    )
-    if explicit_feasible is not None:
-        finite &= np.asarray(explicit_feasible, dtype=bool)
-    candidates, surrogate_y, real_y = (
-        values[finite] for values in (candidates, surrogate_y, real_y)
-    )
-    if len(candidates) == 0:
-        raise RuntimeError("No finite feasible candidates remained after true evaluation.")
-
-    reference_values = data["metric_reference_values"]
-    hv, objective_min, objective_max, normalized_ref = get_metrics(
-        problem_name=problem_name,
-        problem=task.problem,
-        objective_values=reference_values,
-    )
-    igd_plus, igd_source = get_igd_plus(
-        task.problem,
-        objective_min,
-        objective_max,
-        reference_values,
+    metrics = candidate_metric_context(
+        problem_name, task.problem, data["metric_reference_values"],
         fallback_reference_values=data.get("igd_reference_values"),
     )
-    surrogate_normalized = normalize_objectives(
-        surrogate_y, objective_min, objective_max
+    evaluation = evaluate_final_candidates(
+        task.problem, candidates, metrics, surrogate_y=predictor.predict(candidates),
     )
-    real_normalized = normalize_objectives(real_y, objective_min, objective_max)
-    return {
-        "candidates": candidates,
-        "surrogate_y": surrogate_y,
-        "real_y": real_y,
-        "MSEsur_real": float(np.mean((surrogate_y - real_y) ** 2)),
-        "HVsur": float(hv.do(surrogate_normalized)),
-        "HVreal": float(hv.do(real_normalized)),
-        "IGDplus_sur": float(igd_plus.do(surrogate_normalized)),
-        "IGDplus": float(igd_plus.do(real_normalized)),
-        "objective_min": objective_min,
-        "objective_max": objective_max,
-        "normalized_ref": normalized_ref,
-        "igd_source": igd_source,
-    }
+    if not len(evaluation["candidates"]):
+        raise RuntimeError("No finite feasible candidates remained after true evaluation.")
+    return evaluation
 
 
 def test_mse(predictor, data: dict[str, np.ndarray]) -> float:
+    from src.metrics import mse_or_nan
+
     prediction = predictor.predict(data["X_test"])
-    return float(np.mean((prediction - data["y_test"]) ** 2))
+    return mse_or_nan(data["y_test"], prediction)
 
 
 def result_key(row: dict[str, Any]) -> tuple[Any, ...]:
@@ -772,6 +834,20 @@ def result_key(row: dict[str, Any]) -> tuple[Any, ...]:
             "configured_pop_size",
         )
     )
+
+
+def current_protocol_version(method, problem):
+    from src.problem_specs import problem_search_protocol
+
+    version = PROTOCOL_VERSION
+    if method != "MOBO-Vallina":
+        version = f"{version}+nsga2_fixed_eval_budget_v1"
+    from src.discrete_benchmark import PERMUTATION_ASSETS
+
+    # Revision 3 covers MOBO and every categorical (sequence or architecture) task.
+    uses_new_discrete_protocol = method == "MOBO-Vallina" or canonical_problem_name(problem) not in PERMUTATION_ASSETS
+    discrete_revision = 3 if uses_new_discrete_protocol else 2
+    return problem_search_protocol(version, problem, re22_revision=2, discrete_revision=discrete_revision)
 
 
 def method_configuration_hash(
@@ -794,12 +870,23 @@ def method_configuration_hash(
 
 
 def read_success_keys(path: Path) -> set[tuple[Any, ...]]:
-    if not Path(path).exists():
+    from experiments.result_recording import candidate_archive_exists
+    from src.metrics import evaluation_references_are_current
+
+    path = Path(path)
+    if not path.exists():
         return set()
     keys = set()
-    with Path(path).open("r", encoding="utf-8", newline="") as handle:
+    with path.open("r", encoding="utf-8", newline="") as handle:
         for row in csv.DictReader(handle):
             if row.get("status") != "success":
+                continue
+            if not evaluation_references_are_current(row):
+                continue
+            if (
+                row["problem"] in DISCRETE_BENCHMARK_PROBLEMS
+                and not candidate_archive_exists(path.parent, row)
+            ):
                 continue
             for name in (
                 "training_size",
@@ -814,15 +901,9 @@ def read_success_keys(path: Path) -> set[tuple[Any, ...]]:
 
 
 def append_row(path: Path, row: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    exists = path.exists() and path.stat().st_size > 0
-    with path.open("a", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=RESULT_FIELDS, extrasaction="ignore")
-        if not exists:
-            writer.writeheader()
-        writer.writerow({name: row.get(name, "") for name in RESULT_FIELDS})
-        handle.flush()
-        os.fsync(handle.fileno())
+    from experiments.result_recording import append_csv_rows
+
+    append_csv_rows(path, RESULT_FIELDS, [row])
 
 
 def _base_row(
@@ -840,7 +921,7 @@ def _base_row(
         "problem": problem,
         "method": method,
         "dataset_source": "official_pool",
-        "protocol_version": PROTOCOL_VERSION,
+        "protocol_version": current_protocol_version(method, problem),
         "configuration_hash": configuration_hash,
         "training_size": int(training_size),
         "offline_sample_size": int(training_size),
@@ -874,8 +955,16 @@ def run_group(
     mobo_config: dict[str, Any],
     device_name: str,
     completed: set[tuple[Any, ...]],
+    on_result: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
+    """Fit once and emit each finished seed before starting the next one.
+
+    The optional sink must return only after the row has been persisted. It is
+    deliberately outside optimization exception handling: a failed write must
+    stop the group, not turn a valid optimization into an algorithm failure.
+    """
     ensure_import_paths()
+    problem = canonical_problem_name(problem)
     task, data = load_data(
         problem,
         training_size,
@@ -904,10 +993,15 @@ def run_group(
     if not pending:
         return []
 
+    discrete = problem in DISCRETE_BENCHMARK_PROBLEMS
     device = resolve_device(device_name)
     training_started = time.perf_counter()
     try:
-        if method == "MOBO-Vallina":
+        if method == "MOBO-Vallina" and discrete:
+            from experiments.DL_MOBO_baseline.discrete_mobo import fit_discrete_mobo_predictor
+
+            predictor = fit_discrete_mobo_predictor(problem, data, mobo_config, offline_seed, device)
+        elif method == "MOBO-Vallina":
             predictor = fit_mobo_predictor(
                 data,
                 mobo_config,
@@ -917,6 +1011,14 @@ def run_group(
                 task.problem.xu,
             )
         else:
+            encode_x = None
+            if discrete and task.is_discrete:
+                from src.discrete_benchmark import integer_decisions
+
+                def encode_x(x):
+                    logits = task.to_logits(integer_decisions(x))
+                    return logits.reshape(len(x), -1)
+
             predictor = fit_neural_predictor(
                 method,
                 data,
@@ -924,6 +1026,7 @@ def run_group(
                 com_config,
                 offline_seed,
                 device,
+                encode_x=encode_x,
             )
         training_time = time.perf_counter() - training_started
         mse_pre = test_mse(predictor, data)
@@ -944,6 +1047,8 @@ def run_group(
             )
             row["runtime_surrogate_training"] = training_time
             row["error_message"] = f"{type(error).__name__}: {error}"
+            if on_result is not None:
+                on_result(row)
             failed_rows.append(row)
         return failed_rows
 
@@ -966,7 +1071,12 @@ def run_group(
         row["MSEpre"] = mse_pre
         optimization_started = time.perf_counter()
         try:
-            if method == "MOBO-Vallina":
+            if method == "MOBO-Vallina" and discrete:
+                candidates, evaluation_count = _optimize_discrete_mobo(
+                    predictor, task.problem, pop_size, n_gen, opt_seed,
+                )
+                generation_count = n_gen
+            elif method == "MOBO-Vallina":
                 candidates, evaluation_count = optimize_mobo(
                     predictor,
                     task,
@@ -992,8 +1102,9 @@ def run_group(
             )
             candidate_dir = output_dir / "candidates" / method
             candidate_dir.mkdir(parents=True, exist_ok=True)
+            candidate_id = uuid.uuid4().hex
             candidate_path = candidate_dir / (
-                f"{problem}_N{training_size}_offline{offline_seed}_opt{opt_seed}.npz"
+                f"{problem}_N{training_size}_offline{offline_seed}_opt{opt_seed}_{candidate_id}.npz"
             )
             np.savez_compressed(
                 candidate_path,
@@ -1004,9 +1115,7 @@ def run_group(
             row.update(
                 {
                     "MSEsur_real": evaluation["MSEsur_real"],
-                    "HVsur": evaluation["HVsur"],
                     "HVreal": evaluation["HVreal"],
-                    "IGDplus_sur": evaluation["IGDplus_sur"],
                     "IGDplus": evaluation["IGDplus"],
                     "objective_min": json.dumps(
                         evaluation["objective_min"].tolist()
@@ -1035,5 +1144,7 @@ def run_group(
         except Exception as error:
             row["error_message"] = f"{type(error).__name__}: {error}"
         row["runtime_optimization"] = time.perf_counter() - optimization_started
+        if on_result is not None:
+            on_result(row)
         rows.append(row)
     return rows

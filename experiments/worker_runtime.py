@@ -19,6 +19,71 @@ THREAD_ENVIRONMENT_VARIABLES = (
 )
 
 
+def _memory_quantity_gib(value, *, default_unit="mib"):
+    """Parse a SLURM-style memory quantity into GiB."""
+
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    multipliers = {
+        "k": 1.0 / (1024.0 ** 2),
+        "kb": 1.0 / (1024.0 ** 2),
+        "kib": 1.0 / (1024.0 ** 2),
+        "m": 1.0 / 1024.0,
+        "mb": 1.0 / 1024.0,
+        "mib": 1.0 / 1024.0,
+        "g": 1.0,
+        "gb": 1.0,
+        "gib": 1.0,
+        "t": 1024.0,
+        "tb": 1024.0,
+        "tib": 1024.0,
+    }
+    suffix = ""
+    while text and text[-1].isalpha():
+        suffix = text[-1] + suffix
+        text = text[:-1]
+    try:
+        amount = float(text)
+    except ValueError:
+        return None
+    factor = multipliers.get(suffix or default_unit)
+    if factor is None or amount <= 0:
+        return None
+    return amount * factor
+
+
+def allocated_memory_gib(cpu_budget):
+    """Return the most restrictive visible SLURM/cgroup memory allocation."""
+
+    candidates = []
+    per_node = _memory_quantity_gib(os.environ.get("SLURM_MEM_PER_NODE"))
+    if per_node is not None:
+        candidates.append(per_node)
+    per_cpu = _memory_quantity_gib(os.environ.get("SLURM_MEM_PER_CPU"))
+    if per_cpu is not None:
+        allocated_cpus = int(
+            os.environ.get("SLURM_CPUS_PER_TASK") or cpu_budget
+        )
+        candidates.append(per_cpu * max(1, allocated_cpus))
+
+    for path in (
+        Path("/sys/fs/cgroup/memory.max"),
+        Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    ):
+        try:
+            raw = path.read_text(encoding="utf-8").strip()
+            if raw == "max":
+                continue
+            value = int(raw) / (1024.0 ** 3)
+            # Ignore the sentinel-like enormous limits used by cgroup v1.
+            if 0 < value < 1024.0 ** 2:
+                candidates.append(value)
+        except (OSError, ValueError):
+            continue
+    return min(candidates) if candidates else None
+
+
 def suppress_known_optional_dependency_warnings() -> None:
     """Hide only Off-MOO warnings for task families outside this experiment."""
 

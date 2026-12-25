@@ -32,6 +32,15 @@ class ToyProblem(Problem):
         out["F"] = objectives(x)
 
 
+class SingleVariableToyProblem(Problem):
+    def __init__(self):
+        super().__init__(n_var=1, n_obj=2, xl=np.zeros(1), xu=np.ones(1))
+
+    def _evaluate(self, x, out, *args, **kwargs):
+        values = np.asarray(x, dtype=float).reshape(-1, 1)
+        out["F"] = np.column_stack((values[:, 0] ** 2, (1.0 - values[:, 0]) ** 2))
+
+
 def objectives(x):
     x = np.asarray(x)
     return np.column_stack((x[:, 0] + 0.1 * x[:, 2], (1.0 - x[:, 0]) + 0.1 * x[:, 1]))
@@ -171,6 +180,49 @@ class ModelSmokeTest(unittest.TestCase):
         self.assertEqual(x.shape, (4, 3))
         self.assertEqual(y.shape, (4, 2))
         self.assertTrue(np.all(np.isfinite(x)))
+
+    def test_paretoflow_preserves_single_decision_dimension(self):
+        x = np.linspace(0.0, 1.0, 24, dtype=float).reshape(-1, 1)
+        y = np.column_stack((x[:, 0] ** 2, (1.0 - x[:, 0]) ** 2))
+        data = {
+            "X_train": x[:18],
+            "y_train": y[:18],
+            "X_test": x[18:],
+            "y_test": y[18:],
+        }
+        config = {
+            "hidden_size": 16,
+            "sigma": 0.0,
+            "probability_path": "icfm",
+            "learning_rate": 0.001,
+            "train_steps": 2,
+            "min_train_steps": 1,
+            "batch_size": 8,
+            "validation_fraction": 0.25,
+            "min_validation_rows": 4,
+            "validation_interval": 1,
+            "validation_repeats": 2,
+            "patience": 1,
+            "sampling_steps": 4,
+            "guidance_scale": 2.0,
+            "guidance_threshold": 0.5,
+            "offspring_count": 2,
+            "neighborhood_size": 0,
+            "stochastic_step": 0.1,
+            "distance": "cosine",
+            "init_method": "d_best",
+            "adaptive": False,
+        }
+        task = SimpleNamespace(problem=SingleVariableToyProblem())
+
+        model = fit_paretoflow(data, config, self.proxy, 1, "cpu")
+        generated_x, generated_y = generate_paretoflow(
+            model, data, config, 2, 4, task
+        )
+
+        self.assertEqual(generated_x.shape, (4, 1))
+        self.assertEqual(generated_y.shape, (4, 2))
+        self.assertTrue(np.all(np.isfinite(generated_x)))
 
     def test_paretoflow_early_stopping_waits_for_minimum_steps(self):
         config = {

@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+from concurrent.futures.process import BrokenProcessPool
 import itertools
 import multiprocessing as mp
+import queue
 import sys
 import traceback
 from pathlib import Path
@@ -25,6 +27,7 @@ from experiments.worker_runtime import (  # noqa: E402
     suppress_known_optional_dependency_warnings,
 )
 from experiments.progress import ProgressReporter  # noqa: E402
+from experiments.result_recording import baseline_result_path
 
 set_worker_thread_environment(1)
 suppress_known_optional_dependency_warnings()
@@ -33,12 +36,14 @@ from experiments.DL_MOBO_baseline.core import (  # noqa: E402
     BASELINE_NAMES,
     PROTOCOL_VERSION,
     append_row,
+    current_protocol_version,
     load_config,
     method_configuration_hash,
     read_success_keys,
     result_key,
     run_group,
 )
+from src.problem_specs import canonical_problem_name  # noqa: E402
 
 
 def _csv(value, cast=str):
@@ -87,7 +92,9 @@ def parse_args(argv=None):
     config_path = args.config.resolve()
     config = load_config(config_path)
     args.methods = _csv(args.methods) or list(config["methods"])
-    args.problems = _csv(args.problems) or list(config["problems"])
+    args.problems = [
+        canonical_problem_name(name) for name in (_csv(args.problems) or config["problems"])
+    ]
     args.training_sizes = _csv(args.training_sizes, int) or list(
         config["training_sizes"]
     )
@@ -147,7 +154,21 @@ def build_plan(args):
     )
 
 
-def _execute_group(payload):
+def _publish_result(row, job_id, result_queue, saved_event, stopping_event):
+    """Do not advance to another seed until the parent has fsynced this row."""
+
+    if stopping_event.is_set():
+        raise InterruptedError("The result writer has stopped.")
+    saved_event.clear()
+    result_queue.put((job_id, row))
+    while not saved_event.wait(timeout=1.0):
+        if stopping_event.is_set():
+            raise InterruptedError("The result writer stopped before acknowledgement.")
+
+
+def _execute_group(
+    payload, job_id=None, result_queue=None, saved_event=None, stopping_event=None
+):
     """Run one independent model/data group in a worker process."""
 
     initialize_worker_threads(1)
@@ -168,10 +189,113 @@ def _execute_group(payload):
             flush=True,
         )
         try:
-            return run_group(**payload)
+            on_result = None
+            if result_queue is not None:
+
+                def on_result(row):
+                    _publish_result(
+                        row, job_id, result_queue, saved_event, stopping_event
+                    )
+            return run_group(**payload, on_result=on_result)
         except Exception:
             traceback.print_exc(file=log_handle)
             raise
+
+
+def _run_stage(stage, max_workers, payload_for, record_group, worker=None):
+    """Stream per-seed rows to the only CSV writer, including with one worker.
+
+    Only active groups are submitted, bounding the number of acknowledgement
+    objects. Returned rows are a fallback and are deduplicated against streamed
+    rows. A failed group counts only seeds which were not already saved.
+    """
+
+    if not stage:
+        return
+    worker = worker or _execute_group
+    context = mp.get_context("spawn")
+    pending = iter(enumerate(stage))
+    worker_count = min(int(max_workers), len(stage))
+    with context.Manager() as manager:
+        result_queue = manager.Queue()
+        stopping_event = manager.Event()
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=worker_count,
+            mp_context=context,
+            initializer=initialize_worker_threads,
+            initargs=(1,),
+        ) as executor:
+            futures = {}
+            jobs = {}
+
+            def submit_next():
+                item = next(pending, None)
+                if item is None:
+                    return False
+                job_id, (task, seeds) = item
+                saved_event = manager.Event()
+                jobs[job_id] = (task, seeds, saved_event, set())
+                try:
+                    future = executor.submit(
+                        worker, payload_for(task, seeds), job_id, result_queue,
+                        saved_event, stopping_event,
+                    )
+                except BrokenProcessPool as error:
+                    del jobs[job_id]
+                    record_group(task, seeds, error=error)
+                    # A broken executor cannot accept replacements. Report the
+                    # unstarted groups without losing already committed rows.
+                    for _, (unstarted_task, unstarted_seeds) in pending:
+                        record_group(unstarted_task, unstarted_seeds, error=error)
+                    return False
+                futures[future] = job_id
+                return True
+
+            def save_row(job_id, row):
+                task, _, saved_event, saved_seeds = jobs[job_id]
+                seed = int(row["opt_seed"])
+                if seed not in saved_seeds:
+                    record_group(task, (seed,), rows=[row])
+                    saved_seeds.add(seed)
+                # record_group appends, flushes and fsyncs before we acknowledge.
+                saved_event.set()
+
+            def drain_results():
+                while True:
+                    try:
+                        job_id, row = result_queue.get_nowait()
+                    except queue.Empty:
+                        return
+                    save_row(job_id, row)
+
+            try:
+                for _ in range(worker_count):
+                    submit_next()
+                while futures:
+                    done, _ = concurrent.futures.wait(
+                        futures, timeout=0.2,
+                        return_when=concurrent.futures.FIRST_COMPLETED,
+                    )
+                    drain_results()
+                    for future in done:
+                        job_id = futures.pop(future)
+                        task, seeds, _, saved_seeds = jobs[job_id]
+                        try:
+                            rows = future.result()
+                        except Exception as error:
+                            remaining = tuple(
+                                seed for seed in seeds if seed not in saved_seeds
+                            )
+                            if remaining:
+                                record_group(task, remaining, error=error)
+                        else:
+                            for row in rows:
+                                save_row(job_id, row)
+                        del jobs[job_id]
+                        submit_next()
+                drain_results()
+            finally:
+                stopping_event.set()
 
 
 def main(argv=None) -> int:
@@ -193,8 +317,13 @@ def main(argv=None) -> int:
             )
         return 0
 
-    results_path = args.output_dir / "dl_baselines.csv"
-    completed = read_success_keys(results_path) if args.resume else set()
+    completed = set()
+    if args.resume:
+        for path in [
+            args.output_dir / "dl_baselines.csv",
+            *(baseline_result_path(args.output_dir, method) for method in args.methods),
+        ]:
+            completed.update(read_success_keys(path))
 
     def configuration_hash_for(method):
         return method_configuration_hash(
@@ -208,7 +337,7 @@ def main(argv=None) -> int:
             int(opt_seed)
             for opt_seed in args.optimization_seeds
             if (
-                PROTOCOL_VERSION,
+                current_protocol_version(method, problem),
                 configuration_hash,
                 problem,
                 method,
@@ -252,13 +381,19 @@ def main(argv=None) -> int:
         label = (
             f"{problem} | N={size} | offline_seed={offline_seed} | {method}"
         )
+        if len(seeds) == 1:
+            label += f" | opt_seed={seeds[0]}"
         if error is not None:
+            print(
+                f"[worker-failed] {label} | {type(error).__name__}: {error}",
+                flush=True,
+            )
             progress.record(0, len(seeds), label)
             return
         success_count = 0
         failed_count = 0
         for row in rows:
-            append_row(results_path, row)
+            append_row(baseline_result_path(args.output_dir, row["method"]), row)
             if row["status"] == "success":
                 success_count += 1
                 completed.add(result_key(row))
@@ -269,36 +404,7 @@ def main(argv=None) -> int:
     progress.start()
     for method_name in args.methods:
         stage = [item for item in scheduled if item[0][0] == method_name]
-        worker_count = min(args.max_workers, len(stage)) if stage else 1
-        if worker_count == 1:
-            for task, seeds in stage:
-                try:
-                    rows = _execute_group(payload_for(task, seeds))
-                except Exception as error:
-                    record_group(task, seeds, error=error)
-                else:
-                    record_group(task, seeds, rows=rows)
-            continue
-
-        context = mp.get_context("spawn")
-        with concurrent.futures.ProcessPoolExecutor(
-            max_workers=worker_count,
-            mp_context=context,
-            initializer=initialize_worker_threads,
-            initargs=(1,),
-        ) as executor:
-            futures = {
-                executor.submit(_execute_group, payload_for(task, seeds)): (task, seeds)
-                for task, seeds in stage
-            }
-            for future in concurrent.futures.as_completed(futures):
-                task, seeds = futures[future]
-                try:
-                    rows = future.result()
-                except Exception as error:
-                    record_group(task, seeds, error=error)
-                else:
-                    record_group(task, seeds, rows=rows)
+        _run_stage(stage, args.max_workers, payload_for, record_group)
     progress.complete(args.output_dir)
     return 1 if progress.total_failed else 0
 

@@ -1,5 +1,8 @@
+import csv
+import os
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 import pandas as pd
@@ -8,6 +11,79 @@ try:
     import fcntl
 except ImportError:
     fcntl = None
+
+
+LEGACY_SURROGATE_METRIC_FIELDS = {
+    "HVsur", "HV_sur", "HV_sur_mean", "HV_sur_std",
+    "IGDplus_sur", "IGD_plus_sur", "IGD_plus_sur_mean", "IGD_plus_sur_std",
+}
+
+
+def candidate_archive_exists(output_dir, row):
+    path = row.get("candidate_file")
+    return bool(path) and (Path(output_dir) / path).is_file()
+
+
+def baseline_result_path(output_dir, method):
+    names = {
+        "Prob-RVEA": "prob_rvea",
+        "Prob-MOEA/D": "prob_moead",
+        "TGPR-MO": "tgpr_mo",
+        "DDMOEA-GAN": "ddmoea_gan",
+        "End2End-Vallina": "end2end_vallina",
+        "MultipleModels-Vallina": "multiplemodels_vallina",
+        "MultipleModels-COM": "multiplemodels_com",
+        "MOBO-Vallina": "mobo_vallina",
+        "PCD": "pcd",
+        "ParetoFlow": "paretoflow",
+    }
+    return Path(output_dir) / f"results_{names[method]}.csv"
+
+
+def append_csv_rows(path, fields, rows, *, keep_other_fields=False):
+    """Append with the current schema, upgrading an older header if needed."""
+    path = Path(path)
+    fields = tuple(fields)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(f"{path.name}.lock").open("a") as lock:
+        if fcntl is not None:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        with path.open("a+", newline="", encoding="utf-8") as handle:
+            handle.seek(0)
+            reader = csv.DictReader(handle)
+            old_fields = tuple(reader.fieldnames or ())
+            if keep_other_fields:
+                fields += tuple(
+                    name for name in old_fields
+                    if name not in fields
+                    and name not in LEGACY_SURROGATE_METRIC_FIELDS
+                    and not name.endswith("_HV_sur")
+                )
+            if not old_fields or old_fields == fields:
+                handle.seek(0, os.SEEK_END)
+                writer = csv.DictWriter(handle, fields, extrasaction="ignore")
+                if not old_fields:
+                    writer.writeheader()
+                writer.writerows(rows)
+                handle.flush()
+                os.fsync(handle.fileno())
+                return
+            with NamedTemporaryFile(
+                mode="w", newline="", encoding="utf-8", dir=path.parent, delete=False,
+            ) as updated:
+                temporary = Path(updated.name)
+                try:
+                    os.chmod(temporary, path.stat().st_mode & 0o777)
+                    writer = csv.DictWriter(updated, fields, extrasaction="ignore")
+                    writer.writeheader()
+                    writer.writerows(reader)
+                    writer.writerows(rows)
+                    updated.flush()
+                    os.fsync(updated.fileno())
+                    updated.close()
+                    os.replace(temporary, path)
+                finally:
+                    temporary.unlink(missing_ok=True)
 
 
 def _mean_std(values):
@@ -29,11 +105,7 @@ def _summary_rows(method_name, optimizer_names, problem_names, all_results):
             mse_sur_real_mean, mse_sur_real_std = _mean_std(
                 results.get("mse_sur_real_list", results.get("sur_real_mse_list", []))
             )
-            hv_sur_mean, hv_sur_std = _mean_std(results.get("hv_surrogate_list", []))
             hv_real_mean, hv_real_std = _mean_std(results.get("hv_real_list", []))
-            igd_plus_sur_mean, igd_plus_sur_std = _mean_std(
-                results.get("igd_plus_surrogate_list", [])
-            )
             igd_plus_real_mean, igd_plus_real_std = _mean_std(
                 results.get("igd_plus_real_list", [])
             )
@@ -47,12 +119,8 @@ def _summary_rows(method_name, optimizer_names, problem_names, all_results):
                     "MSE_test_std": mse_std,
                     "MSE_sur_real_mean": mse_sur_real_mean,
                     "MSE_sur_real_std": mse_sur_real_std,
-                    "HV_sur_mean": hv_sur_mean,
-                    "HV_sur_std": hv_sur_std,
                     "HV_real_mean": hv_real_mean,
                     "HV_real_std": hv_real_std,
-                    "IGD_plus_sur_mean": igd_plus_sur_mean,
-                    "IGD_plus_sur_std": igd_plus_sur_std,
                     "IGD_plus_real_mean": igd_plus_real_mean,
                     "IGD_plus_real_std": igd_plus_real_std,
                 }
@@ -80,9 +148,7 @@ def _seed_detail_rows(method_name, optimizer_names, problem_names, all_results):
                             "mse_sur_real",
                             detail.get("sur_real_mse"),
                         ),
-                        "HV_sur": detail.get("hv_surrogate"),
                         "HV_real": detail.get("hv_real"),
-                        "IGD_plus_sur": detail.get("igd_plus_surrogate"),
                         "IGD_plus_real": detail.get("igd_plus_real"),
                         "IGD_plus_source": detail.get("igd_plus_source"),
                         "HV_bounds_check": detail.get("hv_bounds_check"),
@@ -160,9 +226,9 @@ def append_seed_txt(method_name, optimizer_names, problem_names, all_results, ou
             handle.write(
                 "method={method} | optimizer={optimizer} | problem={problem} | "
                 "seed={seed} | time={time} | MSE_test={MSE_test} | "
-                "MSE_sur_real={MSE_sur_real} | HV_sur={HV_sur} | "
+                "MSE_sur_real={MSE_sur_real} | "
                 "HV_real={HV_real} | HV_bounds_check={HV_bounds_check} | "
-                "IGD_plus_sur={IGD_plus_sur} | IGD_plus_real={IGD_plus_real} | "
+                "IGD_plus_real={IGD_plus_real} | "
                 "IGD_plus_source={IGD_plus_source} | "
                 "solution_count={solution_count}\n".format(
                     method=row["method"],
@@ -172,9 +238,7 @@ def append_seed_txt(method_name, optimizer_names, problem_names, all_results, ou
                     time=_raw_value(row["time"]),
                     MSE_test=_raw_value(row["MSE_test"]),
                     MSE_sur_real=_raw_value(row["MSE_sur_real"]),
-                    HV_sur=_raw_value(row["HV_sur"]),
                     HV_real=_raw_value(row["HV_real"]),
-                    IGD_plus_sur=_raw_value(row["IGD_plus_sur"]),
                     IGD_plus_real=_raw_value(row["IGD_plus_real"]),
                     IGD_plus_source=row["IGD_plus_source"],
                     HV_bounds_check=row["HV_bounds_check"],
@@ -197,9 +261,7 @@ def append_single_seed_txt(method_name, optimizer_name, problem_name, detail, ou
         "time": detail.get("time"),
         "MSE_test": detail.get("mse_test", detail.get("offline_test_mse")),
         "MSE_sur_real": detail.get("mse_sur_real", detail.get("sur_real_mse")),
-        "HV_sur": detail.get("hv_surrogate"),
         "HV_real": detail.get("hv_real"),
-        "IGD_plus_sur": detail.get("igd_plus_surrogate"),
         "IGD_plus_real": detail.get("igd_plus_real"),
         "IGD_plus_source": detail.get("igd_plus_source"),
         "HV_bounds_check": detail.get("hv_bounds_check"),
@@ -210,9 +272,9 @@ def append_single_seed_txt(method_name, optimizer_name, problem_name, detail, ou
     line = (
         "{timestamp} | method={method} | optimizer={optimizer} | problem={problem} | "
         "seed={seed} | time={time} | MSE_test={MSE_test} | "
-        "MSE_sur_real={MSE_sur_real} | HV_sur={HV_sur} | "
+        "MSE_sur_real={MSE_sur_real} | "
         "HV_real={HV_real} | HV_bounds_check={HV_bounds_check} | "
-        "IGD_plus_sur={IGD_plus_sur} | IGD_plus_real={IGD_plus_real} | "
+        "IGD_plus_real={IGD_plus_real} | "
         "IGD_plus_source={IGD_plus_source} | "
         "solution_count={solution_count} | no_feasible_solution={no_feasible_solution} | "
         "no_feasible_reason={no_feasible_reason}\n"
@@ -225,9 +287,7 @@ def append_single_seed_txt(method_name, optimizer_name, problem_name, detail, ou
         time=_raw_value(row["time"]),
         MSE_test=_raw_value(row["MSE_test"]),
         MSE_sur_real=_raw_value(row["MSE_sur_real"]),
-        HV_sur=_raw_value(row["HV_sur"]),
         HV_real=_raw_value(row["HV_real"]),
-        IGD_plus_sur=_raw_value(row["IGD_plus_sur"]),
         IGD_plus_real=_raw_value(row["IGD_plus_real"]),
         IGD_plus_source=row["IGD_plus_source"],
         HV_bounds_check=row["HV_bounds_check"],
@@ -265,13 +325,7 @@ def append_result_csv(
         )
     )
     formatted_table = _format_result_table(table)
-    result_csv_path.parent.mkdir(parents=True, exist_ok=True)
-    formatted_table.to_csv(
-        result_csv_path,
-        mode="a",
-        header=not result_csv_path.exists(),
-        index=False,
-    )
+    append_csv_rows(result_csv_path, formatted_table.columns, formatted_table.to_dict("records"))
     if write_seed_txt:
         append_seed_txt(
             method_name=method_name,

@@ -22,7 +22,6 @@ def main(argv=None):
         "baselines",
         BASELINE_EXPERIMENT_METHODS,
         argv,
-        default_output_dir=REPO_ROOT / "experiments" / "results_baselines",
     )
 
 

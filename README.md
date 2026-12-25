@@ -16,7 +16,7 @@ src/                   Shared data generation, model, optimization, and metric c
 ## Repository-local environment
 
 The project is self-contained and must not be run from another repository's
-virtual environment. Python 3.11 and packages for the 22 active experiment methods,
+virtual environment. Python 3.11 and packages for the 26 active experiment methods,
 plus the three hidden implementations, are defined by the root
 `requirements.txt`. Set up the repository-owned `.venv`
 from the repository root:
@@ -122,9 +122,8 @@ f_real = problem.evaluate(solution, return_values_of=["F"])
 Metrics are then computed as:
 
 - `MSE_sur_real`: MSE between `obj` and `f_real`.
-- `HV_sur`: hypervolume computed using surrogate objectives.
 - `HV_real`: hypervolume computed using true objectives.
-- `IGD+_sur` and `IGD+_real`: IGD+ computed from surrogate and true objectives.
+- `IGDplus`: IGD+ computed from true objectives.
 
 ### Metric Protocol
 
@@ -135,15 +134,14 @@ training objectives only:
 y_norm = (y - y_train_min) / (y_train_max - y_train_min)
 ```
 
-The raw HV reference point reported by Xue et al. is transformed by the same
-formula before constructing the HV indicator. No clipping is applied to final
-solutions. The same normalization is used for IGD+. IGD+ uses the problem's
-reference/true Pareto front when available. In LHS mode, a task without a true
-front uses the current offline non-dominated front and records
-`offline_non_dominated_front`. In official-pool mode, it instead uses one fixed
-non-dominated front from the complete official training pool across every N,
-seed, and method, recorded as
-`official_training_pool_non_dominated_front`.
+HV uses a fixed reference of `1.1` per objective in normalized space, as in
+QI-distortion. No clipping is applied to final solutions. The same normalization
+is used for IGD+. The 27 benchmark reference
+sets from QI-distortion are bundled with per-front SHA-256 fingerprints. In
+official-pool mode, VLMOP3 and MO-Portfolio use a fixed non-dominated set from
+the full official training pool across every N, seed, and method. The two
+sources are distinguished in `igdplus_reference_source`. LHS runs without a
+benchmark front use the current offline non-dominated set.
 
 The reference paper reports HV, not IGD/IGD+, for its benchmark results because
 true Pareto fronts are unavailable for many real tasks. IGD+ here is a
@@ -151,7 +149,7 @@ paper-compatible extension rather than a reproduced paper metric.
 
 ### Uncertainty Protocol
 
-The primary methods are grouped as `normal`, `dr`, and `ebu_dr`. DR uses the
+The primary methods are grouped as `normal`, `dr`, `ebu_dr`, and `ebu_only`. DR uses the
 configured one-sided quantile (0.90 by default). GPR
 predictions use latent function variance only (`include_likelihood=False`), so
 fitted likelihood noise is not counted as epistemic uncertainty. Gaussian q80,
@@ -168,9 +166,33 @@ seed, selected-row hash, protocol, and EBU-DR configuration, so the
 size or subset. Estimated parameters are also written to
 `ebu_dr_params.csv`.
 
-The GPR, QR, and BNN methods train one surrogate per objective using
-100% of the selected offline dataset. The independent test set is used only to
-report prediction error.
+EBU-only is the single-view ablation: it uses the same EBU adjustment and OOF
+parameters as EBU-DR, but optimizes only the adjusted objective vector, without
+concatenating the original surrogate predictions. Non-dominated sorting,
+crowding distance, and mating dominance all use that vector. Reported
+`MSEsur_real` compares the original surrogate predictions with true objectives
+at the returned decisions. HV and IGD+ use true objectives.
+All four categories share one final surrogate per offline-data cell and EBU-DR
+and EBU-only share the calibration cache. Existing categories' protocol keys
+are unchanged; adding EBU-only does not invalidate their completed results.
+
+The GPR, QR, and BNN methods train one final surrogate per objective using
+100% of the selected offline dataset. BNN first uses deterministic five-fold
+cross-validation, checking validation posterior-mean MSE every 100 SVI steps,
+and selects the per-objective median of the five best step counts. A separate
+fixed-budget five-fold pass produces the honest out-of-fold predictions used
+by EBU-DR; the final BNN is retrained on all selected rows for the chosen
+number of steps and is shared by normal, DR, EBU-DR, and EBU-only. The independent test
+set is used only to report prediction error. AutoGluon QR fits use up to eight
+CPUs and zero GPUs, including the EBU-DR out-of-fold fits. On Linux,
+`--max-workers` is the QR total CPU budget. The primary runner
+uses the visible SLURM/cgroup memory allocation to choose one or two resident
+QR groups conservatively, then assigns up to 40 one-CPU optimization children
+to each group. The final predictors are inherited through copy-on-write, so
+normal, DR, EBU-DR, EBU-only, and their optimization seeds run concurrently without
+retraining the QR surrogate. Each outer QR process exits after one offline-data
+cell so native-library memory is fully reclaimed. Manual QR worker flags remain
+available as expert overrides.
 
 An independent Off-MOO-Bench training-pool small-data mode is configured in
 `experiments/config_official_pool.yaml`. It leaves the default LHS mode unchanged,
@@ -207,8 +229,8 @@ The benchmark notebooks are in `experiments/`. Edit `experiments/config.yaml`
 to change problem names, seeds, population size, generations, or sample sizes.
 
 The active suite is split into two fixed experiment entries. The primary
-entry runs 12 GPR, QR, and BNN methods: four `normal`, four `dr`, and four
-`ebu_dr` variants.
+entry runs 16 GPR, QR, and BNN methods: four variants in each of `normal`,
+`dr`, `ebu_dr`, and `ebu_only`.
 The baseline entry runs TGPR-MO, DDMOEA-GAN, Prob-RVEA, Prob-MOEA/D, the four
 Off-MOO DL/MOBO baselines, PCD, and ParetoFlow:
 
@@ -221,9 +243,9 @@ python3 experiments/run_baselines.py --list-methods
 
 Each fixed entry accepts `--methods` only for a subset of its own group. The
 internal dispatcher rejects requests that mix primary methods and baselines.
-Their default outputs are isolated under `experiments/results_primary_methods`
-and `experiments/results_baselines`; both continue to share the official-pool
-subset cache.
+Their default outputs are under `output/primary_methods/` and
+`output/baselines/` at the repository root. Both use the shared official-pool
+subset cache. Pass `--output-dir` to choose a different result directory.
 
 The dispatcher uses the official-pool protocol by default and routes methods
 to the main, Off-MOO DL/MOBO, or generative runner without duplicating algorithm
@@ -258,8 +280,8 @@ Use `experiments/config_official_pool.yaml` for the official-pool protocol.
 Raw results and worker logs are written under the configured output directory:
 
 ```text
-experiments/results/csv/exp*_results.csv
-experiments/results/logs/*.log
+output/standalone/lhs/csv/exp*_results.csv
+output/standalone/lhs/logs/*.log
 ```
 
 ## Notes
@@ -269,6 +291,11 @@ experiments/results/logs/*.log
 - In benchmark experiments, the optimizer should not directly use the true oracle during optimization; the oracle is reserved for offline data generation and final evaluation.
 - Molecule uses the scientific-design code and assets bundled by the upstream
   offline-moo project. Its RDKit and Chemprop runtime dependencies are pinned
-  in this repository's `requirements.txt` and checked before real runs.
+  in this repository's `requirements.txt` and checked before real runs. The
+  upstream decoder runs on CUDA only, so Molecule needs an NVIDIA GPU. Its two
+  property models were saved with scikit-learn 0.21, and
+  `src/offline_moo_adapter.py` converts them on load for the pinned release.
+  Confirm the oracle on the target machine with
+  `experiments/discrete_benchmark/check_oracles.py --problems molecule`.
 - XGBoost, Weighted Ensemble L2, and TabPFN are intentionally excluded from
   both unified experiment entries.

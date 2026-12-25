@@ -11,6 +11,7 @@ from pymoo.core.callback import Callback
 from src.real_world_problems import build_real_world_problem, is_real_world_problem
 from src.problem_specs import canonical_problem_name, get_problem_spec
 from src.models import autogluon_qr_predict, qr_prediction_mean_std
+from src.metrics import score_objectives
 
 
 def _build_real_problem(problem_name, n_var=None, n_obj=None):
@@ -55,6 +56,7 @@ class Benchmark_Problem(Problem):
         problem_name=None,
         use_surrogate=None,
         models=None,
+        objective_transform=None,
     ):
 
         self.problem = _build_real_problem(problem_name, n_var=n_var, n_obj=n_obj)
@@ -74,6 +76,7 @@ class Benchmark_Problem(Problem):
         self.model_f1 = self.models[0] if self.models else None
         self.model_f2 = self.models[1] if len(self.models) > 1 else None
         self.use_surrogate = use_surrogate
+        self.objective_transform = objective_transform
 
     def _evaluate(self, X, out, *args, **kwargs):
         if self.use_surrogate == 'GPR_uncertainty':
@@ -137,6 +140,12 @@ class Benchmark_Problem(Problem):
         else:
           out["F"] = self.problem.evaluate(X, return_values_of=["F"])
 
+        if self.objective_transform is not None:
+            if "std" not in out:
+                raise ValueError("EBU-only requires surrogate uncertainty predictions.")
+            out["F_sur"] = np.asarray(out["F"], dtype=float).copy()
+            out["F"] = self.objective_transform(out["F_sur"], out["std"])
+
 
     
 class EvaluatePreRealCallback(Callback):
@@ -155,7 +164,6 @@ class EvaluatePreRealCallback(Callback):
         self.records = []
 
         self.gen_list = []
-        self.hv_sur_list = []
         self.hv_real_list = []
 
     def notify(self, algorithm):
@@ -166,19 +174,14 @@ class EvaluatePreRealCallback(Callback):
 
         pop = algorithm.opt if self.use_opt else algorithm.pop
         X = pop.get("X")
-        pre = pop.get("F")
+        pre = pop.get("F_sur") if pop.has("F_sur") else pop.get("F")
         real = self.true_problem.evaluate(X, return_values_of=["F"])
 
-        hv_sur = None
         hv_real = None
         if self.hv_indicator is not None and self.obj_min is not None and self.obj_max is not None:
-            pre_norm = (pre - self.obj_min) / (self.obj_max - self.obj_min)
-            real_norm = (real - self.obj_min) / (self.obj_max - self.obj_min)
-            hv_sur = float(self.hv_indicator.do(pre_norm))
-            hv_real = float(self.hv_indicator.do(real_norm))
-        
+            hv_real, _ = score_objectives(real, self.hv_indicator, None, self.obj_min, self.obj_max)
+
         self.gen_list.append(gen)
-        self.hv_sur_list.append(hv_sur)
         self.hv_real_list.append(hv_real)
 
         if self.dynamic_show:
@@ -202,8 +205,7 @@ class EvaluatePreRealCallback(Callback):
                 f"offline max {self.obj_max[objective_index - 1]:.3f}"
             )
 
-        if hv_sur is not None and hv_real is not None:
-            print(f"HV sur : {hv_sur:.3f}")
+        if hv_real is not None:
             print(f"HV real: {hv_real:.3f}")
 
         result = evaluate_pre_real(
@@ -232,7 +234,6 @@ class EvaluatePreRealCallback(Callback):
             "X": X.copy(),
             "pre": pre.copy(),
             "real": real.copy(),
-            "hv_sur": hv_sur,
             "hv_real": hv_real,
             **result
         })
