@@ -130,5 +130,5 @@ paretoflow:
   init_method: d_best
   adaptive: false
 
-output_dir: results
+output_dir: ../../output/standalone/generative
 subset_cache_dir: ../data_subsets

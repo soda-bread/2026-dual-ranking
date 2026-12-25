@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from experiments import run_all_methods
+from experiments import run_all_methods, run_baselines
+from experiments import run_primary_methods
 from experiments import project_environment
 from experiments.project_environment import PROJECT_PYTHON
+from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS, DISCRETE_DEFAULT_PROBLEMS
 
 
 class UnifiedDispatcherTest(unittest.TestCase):
@@ -14,12 +18,19 @@ class UnifiedDispatcherTest(unittest.TestCase):
         self.assertTrue(project_environment._includes_molecule("zdt1,molecule"))
         self.assertFalse(project_environment._includes_molecule("zdt1,re21"))
 
-    def test_unified_registry_contains_only_the_22_experiment_methods(self):
-        self.assertEqual(len(run_all_methods.ALL_METHODS), 22)
-        self.assertEqual(len(set(run_all_methods.ALL_METHODS)), 22)
+    def test_evoxbench_is_required_only_for_architecture_problems(self):
+        self.assertFalse(project_environment._includes_nas(None))
+        self.assertFalse(project_environment._includes_nas("zdt1,bitsp100,regex"))
+        self.assertTrue(project_environment._includes_nas("zdt1,C-10/MOP1"))
+        self.assertTrue(project_environment._includes_nas(["in1kmop8"]))
+        self.assertTrue(project_environment._includes_nas("nb201_test"))
+
+    def test_unified_registry_includes_the_opt_in_sorting_ablations(self):
+        self.assertEqual(len(run_all_methods.ALL_METHODS), 30)
+        self.assertEqual(len(set(run_all_methods.ALL_METHODS)), 30)
         self.assertEqual(
             {key: len(value) for key, value in run_all_methods.METHOD_GROUPS.items()},
-            {"main": 16, "dl_mobo": 4, "generative": 2},
+            {"main": 24, "dl_mobo": 4, "generative": 2},
         )
         self.assertTrue(
             set(run_all_methods.ALL_METHODS).isdisjoint(
@@ -27,14 +38,26 @@ class UnifiedDispatcherTest(unittest.TestCase):
             )
         )
 
+    @patch("experiments.run_all_methods.main", return_value=0)
+    def test_sorting_ablation_is_selectable_but_not_a_default(self, unified_main):
+        run_primary_methods.main(["--dry-run"])
+        defaults = run_all_methods.parse_args(unified_main.call_args.args[0])
+        self.assertEqual(defaults.methods, list(run_all_methods.PRIMARY_EXPERIMENT_METHODS))
+        for method in run_all_methods.EBU_ONLY_SORT_METHODS:
+            with self.subTest(method=method):
+                run_primary_methods.main(["--methods", method, "--dry-run"])
+                args = run_all_methods.parse_args(unified_main.call_args.args[0])
+                self.assertEqual(run_all_methods.selected_groups(args.methods), {"main": [method]})
+                self.assertTrue(project_environment.METHOD_MODULES[method])
+
     def test_combined_default_run_is_rejected(self):
         with self.assertRaises(SystemExit):
             run_all_methods.parse_args(["--dry-run"])
 
-    def test_two_experiment_groups_partition_the_22_active_methods(self):
+    def test_two_experiment_groups_partition_the_26_active_methods(self):
         primary = set(run_all_methods.PRIMARY_EXPERIMENT_METHODS)
         baselines = set(run_all_methods.BASELINE_EXPERIMENT_METHODS)
-        self.assertEqual(len(primary), 12)
+        self.assertEqual(len(primary), 16)
         self.assertEqual(len(baselines), 10)
         self.assertTrue(primary.isdisjoint(baselines))
         self.assertEqual(primary | baselines, set(run_all_methods.DEFAULT_METHODS))
@@ -43,10 +66,10 @@ class UnifiedDispatcherTest(unittest.TestCase):
             {"TGPR-MO", "DDMOEA-GAN", "Prob-RVEA", "Prob-MOEA/D"},
         )
 
-    def test_primary_categories_are_normal_dr_and_ebu_dr(self):
+    def test_primary_categories_include_ebu_only(self):
         self.assertEqual(
             set(run_all_methods.PRIMARY_METHOD_GROUPS),
-            {"normal", "dr", "ebu_dr"},
+            {"normal", "dr", "ebu_dr", "ebu_only"},
         )
         self.assertTrue(
             all(
@@ -56,13 +79,12 @@ class UnifiedDispatcherTest(unittest.TestCase):
         )
 
     @patch("experiments.run_all_methods.main")
-    def test_fixed_group_entry_injects_its_methods(self, unified_main):
+    def test_fixed_group_entry_injects_its_methods_and_preserves_output_override(self, unified_main):
         unified_main.return_value = 0
         result = run_all_methods.fixed_group_main(
             "primary methods",
             run_all_methods.PRIMARY_EXPERIMENT_METHODS,
-            ["--dry-run"],
-            default_output_dir="primary-results",
+            ["--dry-run", "--output-dir", "primary-results"],
         )
         self.assertEqual(result, 0)
         forwarded = unified_main.call_args.args[0]
@@ -71,7 +93,10 @@ class UnifiedDispatcherTest(unittest.TestCase):
             forwarded[1].split(","),
             list(run_all_methods.PRIMARY_EXPERIMENT_METHODS),
         )
-        self.assertIn("primary-results", forwarded)
+        args = run_all_methods.parse_args(forwarded)
+        self.assertEqual(args.output_dir.name, "primary-results")
+        default_args = run_all_methods.parse_args(forwarded[:-2])
+        self.assertEqual(default_args.output_dir, run_all_methods.REPO_ROOT / "output" / "primary_methods")
 
     def test_fixed_group_rejects_methods_from_the_other_group(self):
         with self.assertRaises(SystemExit):
@@ -126,6 +151,10 @@ class UnifiedDispatcherTest(unittest.TestCase):
         for command in commands.values():
             self.assertIn("--max-workers", command)
             self.assertIn("7", command)
+            self.assertEqual(
+                command[command.index("--output-dir") + 1],
+                str(run_all_methods.REPO_ROOT / "output" / "baselines"),
+            )
 
     def test_real_commands_use_only_the_repository_venv(self):
         args = run_all_methods.parse_args(
@@ -133,6 +162,55 @@ class UnifiedDispatcherTest(unittest.TestCase):
         )
         for _, command in run_all_methods.build_commands(args):
             self.assertEqual(command[0], str(PROJECT_PYTHON))
+
+    @patch("experiments.run_all_methods.main", return_value=0)
+    def test_discrete_baselines_forward_the_default_tasks_to_three_runners(self, unified_main):
+        run_baselines.main(["--discrete", "--dry-run"])
+        args = run_all_methods.parse_args(unified_main.call_args.args[0])
+        self.assertEqual(args.methods, list(run_all_methods.BASELINE_EXPERIMENT_METHODS))
+        self.assertEqual(args.problems, ",".join(DISCRETE_DEFAULT_PROBLEMS))
+        # RFP has no shipped oracle, so only an explicit request selects it.
+        self.assertEqual(set(DISCRETE_BENCHMARK_PROBLEMS) - set(DISCRETE_DEFAULT_PROBLEMS), {"rfp"})
+        self.assertEqual(len(DISCRETE_DEFAULT_PROBLEMS), 27)
+        self.assertEqual(args.output_dir, run_all_methods.REPO_ROOT / "output/discrete_benchmark/baselines")
+        commands = dict(run_all_methods.build_commands(args))
+        self.assertEqual(set(commands), {"main", "dl_mobo", "generative"})
+        for group, command in commands.items():
+            self.assertEqual(command[command.index("--problems") + 1], args.problems)
+            size_option = "--train-sizes" if group == "main" else "--training-sizes"
+            self.assertNotIn(size_option, command)
+
+    def test_discrete_dl_and_generative_resume_checks_candidate_archive(self):
+        from experiments.DL_MOBO_baseline import core as dl
+        from experiments.generative_baseline import common as generative
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for runner, method, settings in (
+                (dl, "MOBO-Vallina", {"configured_n_gen": 100, "configured_pop_size": 100}),
+                (generative, "PCD", {"configured_output_size": 100}),
+            ):
+                with self.subTest(method=method):
+                    csv_path = root / f"{method}.csv"
+                    archive = root / f"{method}.npz"
+                    row = {
+                        **settings,
+                        "problem": "bitsp20",
+                        "method": method,
+                        "protocol_version": "test",
+                        "configuration_hash": "test",
+                        "training_size": 100,
+                        "offline_seed": 1,
+                        "opt_seed": 1,
+                        "hv_reference_point_normalized": "[1.1, 1.1]",
+                        "igdplus_reference_source": "problem_pareto_front",
+                        "candidate_file": archive.name,
+                        "status": "success",
+                    }
+                    runner.append_row(csv_path, row)
+                    self.assertEqual(runner.read_success_keys(csv_path), set())
+                    archive.touch()
+                    self.assertEqual(runner.read_success_keys(csv_path), {runner.result_key(row)})
 
     @patch("experiments.run_all_methods.subprocess.run")
     def test_dispatch_continues_and_reports_child_failure(self, run):

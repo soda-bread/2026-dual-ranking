@@ -5,6 +5,10 @@ __pycache__/
 
 .ipynb_checkpoints/
 .codex_tmp/
+/output/
+/single_run/output/
+/single_run/.cache/
+/schematics/output/
 
 logs/
 experiments/results/
@@ -19,6 +23,7 @@ experiments/baseline/*
 !experiments/baseline/ddmoea_gan.py
 !experiments/baseline/diagnose_ddmoea_gan.py
 !experiments/baseline/test_ddmoea_gan.py
+!experiments/baseline/test_prob_moead.py
 !experiments/baseline/Prob-RVEA and Prob-MOEA-D 2022/
 experiments/baseline/Prob-RVEA and Prob-MOEA-D 2022/*
 !experiments/baseline/Prob-RVEA and Prob-MOEA-D 2022/LICENSE

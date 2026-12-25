@@ -448,7 +448,7 @@ def fit_pcd(data, config, model_seed, device, problem_name=None):
 
 
 def generate_pcd(model, data, config, opt_seed, output_size, task):
-    from src.offline_moo_adapter import repair_offline_moo_decisions
+    from experiments.generative_baseline.common import decode_candidates
 
     set_seed(opt_seed)
     y_train = matrix(data["y_train"], "y_train")
@@ -466,7 +466,4 @@ def generate_pcd(model, data, config, opt_seed, output_size, task):
     candidates = model.generate(
         targets, config["guidance_scale"], conditions_are_scaled=True
     )
-    candidates = np.clip(
-        candidates, np.asarray(task.problem.xl), np.asarray(task.problem.xu)
-    )
-    return repair_offline_moo_decisions(task.problem, candidates), None
+    return decode_candidates(task.problem, candidates), None

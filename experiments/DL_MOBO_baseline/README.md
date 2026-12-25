@@ -11,7 +11,7 @@ This directory adapts four methods from
 - `MultipleModels-Vallina`: one independently trained MLP per objective;
 - `MultipleModels-COM`: one conservative objective model per objective using
   particle negatives and the COM Lagrangian;
-- `MOBO-Vallina`: a multi-output exact GP with one qNEHVI proposal batch.
+- `MOBO-Vallina` uses exact GPs with qNEHVI on continuous tasks and NSGA-II search of the GP lower confidence bound on discrete tasks.
 
 `Vallina` intentionally retains the spelling used by the upstream repository.
 The implementation was checked against upstream commit
@@ -44,11 +44,17 @@ The upstream neural defaults remain 2048-2048 LeakyReLU MLPs, 200 epochs, and
 batch size 128. The comparison budget is intentionally changed from upstream's
 50-generation/256-population run to 100 generations with population 100, so
 every method submits 100 solutions and neural NSGA-II methods use 10,000
-surrogate evaluations. MOBO therefore requests q=100 instead of q=256. It
-keeps the upstream non-dominated-first 256-row GP training cap, 128 MC samples,
-256 raw samples, and 10 restarts; for small datasets, the GP cap becomes
-`min(256, N)`. All DL/MOBO methods, including MOBO, use the same configured
-optimization seeds. This repository's non-dominated truncation differs from upstream
+surrogate evaluations. Continuous MOBO also submits 100 solutions. Its CPU adaptation
+generates them in ten joint qNEHVI chunks of 10 rather than 100 sequential q=1
+optimizations. Completed chunks are registered as pending before the next
+chunk. It uses 32 MC samples, 64 raw samples, 4 restarts, at most 75 optimizer
+iterations, and baseline pruning. These settings replace the upstream 128 MC
+samples, 256 raw samples, 10 restarts, and 200 iterations because the complete
+small-data protocol evaluates 29 tasks, five N values, and paired offline and
+optimization seeds on CPU. The upstream non-dominated-first 256-row GP training
+cap is retained and becomes `min(256, N)` for small datasets. All DL/MOBO
+methods, including MOBO, use the same configured optimization seeds. This
+repository's non-dominated truncation differs from upstream
 `get_N_nondominated_index`: when the last Pareto front crosses the cap, the
 upstream helper mistakenly applies a front-local index as a global row index,
 whereas this adapter keeps the correctly addressed front order.
@@ -64,7 +70,11 @@ problem-bound normalization inside MOBO; on RE tasks whose bounds are not
 `[0, 1]`, that double normalization can map candidates outside the bounds.
 `ensure_dominated_reference: true` moves only invalid reference coordinates
 below the observed maximization values so qNEHVI remains defined on small
-subsets.
+subsets. On the six discrete tasks, MOBO uses Off-MOO's order or transformed
+categorical kernel on raw integer coordinates and searches the LCB with
+NSGA-II and the shared discrete operators. It uses the same GP training cap,
+objective standardization, population size, and generation budget as the
+rest of the discrete suite.
 
 The small-data adaptation deliberately disables upstream COM's additional 20%
 Pareto pruning so every method receives all selected `N` rows. COM keeps the
@@ -131,15 +141,30 @@ provides 72 CPU cores:
 
 One worker owns a complete `(method, problem, N, offline_seed)` group and
 reuses its fitted model for all requested optimization seeds. Result rows are
-returned to and written by the parent process. The effective worker count is
+sent to the parent immediately after each optimization seed, including failed
+seeds. The parent is the only CSV writer and flushes and fsyncs each row before
+acknowledging it; the worker starts the next seed only after that acknowledgement.
+Progress is also reported per seed, without waiting for the whole group.
+This applies even with `--max-workers 1`. If a 12-hour allocation ends mid-group,
+`--resume` retains the saved successful seeds and reruns only the remaining or
+failed seeds. A partially optimized seed is not checkpointed and must restart.
+The GP is refitted on a later job, but is still reused within each group.
+This persistence-only change does not change the protocol version, algorithm
+configuration hash, candidate budget, or validity of existing results.
+
+The effective worker count is
 capped by the number of groups. Every worker is initialized with native BLAS,
 OpenMP, and Torch thread counts set to one, preventing process/thread
 oversubscription. In general, use `allocated CPU cores / threads per worker`;
 the enforced threads-per-worker value here is one.
+The CPU allocation is an upper bound, not a memory guarantee: for a 70-core
+allocation, start with 24--36 workers and use measured peak RSS to decide whether
+more concurrent qNEHVI groups fit in the available RAM.
 
 Successful runs are skipped by default. Use `--no-resume` to run them again.
-The summary is appended to `results/dl_baselines.csv`; raw candidates and their
-surrogate/true objectives are stored under `results/candidates/`.
+Runs write one `results_<method>.csv` per method directly under the selected
+output directory and store candidate objectives under `candidates/<method>/`.
+Resume reads both the per-method files and an existing `dl_baselines.csv`.
 
 Protocol v3 fixes the LHS-fill seed used by neural methods when `N < 256`.
 Existing neural results for `N=50/100/200` must therefore be rerun. Neural

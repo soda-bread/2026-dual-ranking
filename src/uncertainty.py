@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from statistics import NormalDist
 
 import numpy as np
@@ -73,13 +74,14 @@ def _mean_and_standard_deviation(prediction, residual_rms):
     return mean, std
 
 
-def cv_oof_predictions(model_factory, X, y, n_folds=5, seed=0):
+def cv_oof_predictions(model_factory, X, y, n_folds=5, seed=0, *, max_workers=1):
     """Fit deterministic K-fold models and return out-of-fold uncertainty.
 
     ``model_factory(objective_index, fold_index, fold_seed)`` must return a
     fresh estimator exposing ``fit(X, y)`` and ``predict(X)``. Predict may
     return either a mean or ``(mean, std)``. Mean-only estimators use the
-    validation-fold residual RMS as their uncertainty fallback.
+    validation-fold residual RMS as their uncertainty fallback. Concurrent
+    callers must supply estimators with isolated fitting and prediction state.
     """
 
     X = np.asarray(X, dtype=float)
@@ -96,36 +98,51 @@ def cv_oof_predictions(model_factory, X, y, n_folds=5, seed=0):
     oof_mean = np.empty_like(y, dtype=float)
     oof_std = np.empty_like(y, dtype=float)
 
+    def predict_fold(task):
+        fold_index, objective_index, training_indices, validation_indices = task
+        fold_seed = int(seed) + 1009 * fold_index + 9176 * objective_index
+        model = model_factory(objective_index, fold_index, fold_seed)
+        try:
+            fitted = model.fit(X[training_indices], y[training_indices, objective_index])
+            if fitted is not None:
+                model = fitted
+            raw_prediction = model.predict(X[validation_indices])
+            if isinstance(raw_prediction, tuple):
+                raw_mean = np.asarray(raw_prediction[0], dtype=float).reshape(-1)
+            else:
+                raw_mean = np.asarray(raw_prediction, dtype=float).reshape(-1)
+            residual_rms = float(
+                np.sqrt(np.mean((y[validation_indices, objective_index] - raw_mean) ** 2))
+            )
+            mean, std = _mean_and_standard_deviation(raw_prediction, residual_rms)
+            return validation_indices, objective_index, mean, std
+        finally:
+            cleanup = getattr(model, "cleanup", None)
+            if callable(cleanup):
+                cleanup()
+
     all_indices = np.arange(len(X))
+    tasks = []
     for fold_index, validation_indices in enumerate(folds):
         fold_ids[validation_indices] = fold_index
         training_indices = np.setdiff1d(
             all_indices, validation_indices, assume_unique=True
         )
         for objective_index in range(y.shape[1]):
-            fold_seed = int(seed) + 1009 * fold_index + 9176 * objective_index
-            model = model_factory(objective_index, fold_index, fold_seed)
-            try:
-                fitted = model.fit(X[training_indices], y[training_indices, objective_index])
-                if fitted is not None:
-                    model = fitted
-                raw_prediction = model.predict(X[validation_indices])
-                if isinstance(raw_prediction, tuple):
-                    raw_mean = np.asarray(raw_prediction[0], dtype=float).reshape(-1)
-                else:
-                    raw_mean = np.asarray(raw_prediction, dtype=float).reshape(-1)
-                residual_rms = float(
-                    np.sqrt(np.mean((y[validation_indices, objective_index] - raw_mean) ** 2))
-                )
-                mean, std = _mean_and_standard_deviation(
-                    raw_prediction, residual_rms
-                )
-                oof_mean[validation_indices, objective_index] = mean
-                oof_std[validation_indices, objective_index] = std
-            finally:
-                cleanup = getattr(model, "cleanup", None)
-                if callable(cleanup):
-                    cleanup()
+            tasks.append((fold_index, objective_index, training_indices, validation_indices))
+
+    workers = min(int(max_workers), len(tasks))
+    if workers < 1:
+        raise ValueError("OOF max_workers must be positive.")
+    executor = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+    try:
+        run_tasks = executor.map if executor is not None else map
+        for validation_indices, objective_index, mean, std in run_tasks(predict_fold, tasks):
+            oof_mean[validation_indices, objective_index] = mean
+            oof_std[validation_indices, objective_index] = std
+    finally:
+        if executor is not None:
+            executor.shutdown(cancel_futures=True)
 
     return oof_mean, oof_std, fold_ids
 
@@ -138,6 +155,7 @@ def eb_shrinkage_params(
     *,
     tau2_rule="floor",
     c_rule="dispersion",
+    diagnostics=None,
 ):
     """Estimate the three-regime empirical-Bayes shrinkage parameters."""
 
@@ -213,5 +231,12 @@ def eb_shrinkage_params(
         c[objective_index] = numerator / max(
             sigma2_mean, np.finfo(float).tiny
         )
+        if diagnostics is not None:
+            diagnostics.append({
+                "covariance": covariance,
+                "covariance_se": se_covariance,
+                "prediction_variance": prediction_variance,
+                "mean_oof_variance": sigma2_mean,
+            })
 
     return m, tau2, c, slope, s2max, signal

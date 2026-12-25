@@ -1,0 +1,168 @@
+{
+  "fronts": {
+    "dtlz1": {
+      "objectives": 3,
+      "rows": 136,
+      "sha256": "d4bc31443fbf15e48d32caf78899c003e537a60757a550364a1b4b2a248cf214",
+      "source": "problem_pareto_front"
+    },
+    "dtlz2": {
+      "objectives": 3,
+      "rows": 136,
+      "sha256": "43ff934b7e3aa488580acb288b00a5b6976c3d997f056ec8c54c9be24c5c96e7",
+      "source": "problem_pareto_front"
+    },
+    "dtlz3": {
+      "objectives": 3,
+      "rows": 136,
+      "sha256": "43ff934b7e3aa488580acb288b00a5b6976c3d997f056ec8c54c9be24c5c96e7",
+      "source": "problem_pareto_front"
+    },
+    "dtlz4": {
+      "objectives": 3,
+      "rows": 136,
+      "sha256": "43ff934b7e3aa488580acb288b00a5b6976c3d997f056ec8c54c9be24c5c96e7",
+      "source": "problem_pareto_front"
+    },
+    "dtlz5": {
+      "objectives": 3,
+      "rows": 1000,
+      "sha256": "54db10725229f77ef5ec74d93e36d9f450ae53158b3a61ac8e2303dad47e8eed",
+      "source": "analytic_pareto_front"
+    },
+    "dtlz6": {
+      "objectives": 3,
+      "rows": 1000,
+      "sha256": "54db10725229f77ef5ec74d93e36d9f450ae53158b3a61ac8e2303dad47e8eed",
+      "source": "analytic_pareto_front"
+    },
+    "dtlz7": {
+      "objectives": 3,
+      "rows": 986,
+      "sha256": "8a4a24568c90a84550b16681882cf9b91b6e0858d98167e51eaf1e37b68e9400",
+      "source": "analytic_pareto_front"
+    },
+    "omnitest": {
+      "objectives": 2,
+      "rows": 1000,
+      "sha256": "a77e55012ebcf5f07acef2c3c2a6af9aa16d702eee83e0faf11b1ee0cb68b6bd",
+      "source": "analytic_pareto_front"
+    },
+    "re21": {
+      "objectives": 2,
+      "rows": 1000,
+      "sha256": "d7a9d4032100e82464abeae94acf217276ff03e72d45d70695e31e9034300ba8",
+      "source": "benchmark_supplied_reference_pf"
+    },
+    "re22": {
+      "objectives": 2,
+      "rows": 1000,
+      "sha256": "9ece8620dac2b78be7e0b13d8dee2d3064227d5f16c5a66206e65b86a79d8225",
+      "source": "benchmark_supplied_reference_pf"
+    },
+    "re23": {
+      "objectives": 2,
+      "rows": 1000,
+      "sha256": "41b94ea4d85230222716b03f70ec4ae0a71c4407225abf15a8983023030a9ca6",
+      "source": "benchmark_supplied_reference_pf"
+    },
+    "re24": {
+      "objectives": 2,
+      "rows": 1000,
+      "sha256": "b25ff73aa74a4b2dd74db23c77767c2d54c36b80b82c927a5c067fab79f6e108",
+      "source": "benchmark_supplied_reference_pf"
+    },
+    "re25": {
+      "objectives": 2,
+      "rows": 1000,
+      "sha256": "c53a366e394917e048f35474c1617988d69603a2ded04b4924299e34198b3e70",
+      "source": "benchmark_supplied_reference_pf"
+    },
+    "re31": {
+      "objectives": 3,
+      "rows": 1000,
+      "sha256": "5e5dc2fc1e79c5057424a16db3db54cdf0910d80d7eacf5ea3f00de2f2b1ae3b",
+      "source": "benchmark_supplied_reference_pf"
+    },
+    "re32": {
+      "objectives": 3,
+      "rows": 1000,
+      "sha256": "89abb9363e6d462b234f435a91675815301632ce88d61b58a667488975b5197f",
+      "source": "benchmark_supplied_reference_pf"
+    },
+    "re33": {
+      "objectives": 3,
+      "rows": 1000,
+      "sha256": "9eedeaee35614c7269b3571a3f965c434b71103770318f1974153478a1673219",
+      "source": "benchmark_supplied_reference_pf"
+    },
+    "re34": {
+      "objectives": 3,
+      "rows": 1000,
+      "sha256": "2c01c46207c601caeacc3a1ded4e7ab486ce56ad82818e545e028e15c28b173d",
+      "source": "benchmark_supplied_reference_pf"
+    },
+    "re35": {
+      "objectives": 3,
+      "rows": 1000,
+      "sha256": "9858d3d7e725baeedb73c7a2984acb106096f4565d0d10a64465043b4f90ce69",
+      "source": "benchmark_supplied_reference_pf"
+    },
+    "re36": {
+      "objectives": 3,
+      "rows": 28,
+      "sha256": "a68a13dee02617bf38949673cc522d1462bbc73789f91672bdc50a251e38d45d",
+      "source": "benchmark_supplied_reference_pf"
+    },
+    "re37": {
+      "objectives": 3,
+      "rows": 1000,
+      "sha256": "3ce3d7439e1eb46358639749e4475d41d9add178819e3d7521a7421a923a20e3",
+      "source": "benchmark_supplied_reference_pf"
+    },
+    "vlmop1": {
+      "objectives": 2,
+      "rows": 1000,
+      "sha256": "bbc5ce38a756daa5a3ff06322aade8303078d9dcfa3d12ff16252fad84bf8f97",
+      "source": "analytic_pareto_front"
+    },
+    "vlmop2": {
+      "objectives": 2,
+      "rows": 1000,
+      "sha256": "40d318bde33e562dc086c2e6acfa72722c7855a92085d623c7f51898af337243",
+      "source": "problem_pareto_front"
+    },
+    "zdt1": {
+      "objectives": 2,
+      "rows": 100,
+      "sha256": "59024f44464829298b7bcd2811957dd9d67982ea9276fc3f14274a6bbdfb7720",
+      "source": "problem_pareto_front"
+    },
+    "zdt2": {
+      "objectives": 2,
+      "rows": 100,
+      "sha256": "689e16d7d69c15370226d788d766faa4eac34d3e4a29b325719c8df45f59df49",
+      "source": "problem_pareto_front"
+    },
+    "zdt3": {
+      "objectives": 2,
+      "rows": 97,
+      "sha256": "f7377e27f58b4f04a0a2e90e6fe9bfb16a118363c36053ab12b840c675a80e59",
+      "source": "problem_pareto_front"
+    },
+    "zdt4": {
+      "objectives": 2,
+      "rows": 100,
+      "sha256": "59024f44464829298b7bcd2811957dd9d67982ea9276fc3f14274a6bbdfb7720",
+      "source": "problem_pareto_front"
+    },
+    "zdt6": {
+      "objectives": 2,
+      "rows": 100,
+      "sha256": "92e68e3efc41b377f2cf8be86927f7a36f77d1d65a5a6352f025de4ce1a46518",
+      "source": "problem_pareto_front"
+    }
+  },
+  "generator": "2026-QI-distortion/src/metrics.py:get_reference_front",
+  "generator_sha256": "c5619dad5d5d42df3ab8cb3af893f15cba13fbcf9a1a5fb25a3d100b18adef7b"
+}

@@ -8,6 +8,7 @@ class MethodSpec:
     name: str
     family: str
     category: str = "normal"
+    optimizer_name: str = "NSGA-II"
 
 
 METHOD_REGISTRY = {
@@ -25,6 +26,14 @@ METHOD_REGISTRY = {
         MethodSpec("GPR-Matern + NSGA-II + EBU-DR", "gpr_matern", "ebu_dr"),
         MethodSpec("QR + NSGA-II + EBU-DR", "qr", "ebu_dr"),
         MethodSpec("BNN + NSGA-II + EBU-DR", "bnn", "ebu_dr"),
+        MethodSpec("GPR-RBF + NSGA-II + EBU-only", "gpr_rbf", "ebu_only"),
+        MethodSpec("GPR-Matern + NSGA-II + EBU-only", "gpr_matern", "ebu_only"),
+        MethodSpec("QR + NSGA-II + EBU-only", "qr", "ebu_only"),
+        MethodSpec("BNN + NSGA-II + EBU-only", "bnn", "ebu_only"),
+        MethodSpec("GPR-RBF + NSGA-II + EBU-only-ori-sorting", "gpr_rbf", "ebu_only_sort"),
+        MethodSpec("GPR-Matern + NSGA-II + EBU-only-ori-sorting", "gpr_matern", "ebu_only_sort"),
+        MethodSpec("QR + NSGA-II + EBU-only-ori-sorting", "qr", "ebu_only_sort"),
+        MethodSpec("BNN + NSGA-II + EBU-only-ori-sorting", "bnn", "ebu_only_sort"),
         MethodSpec("XGBoost + NSGA-II", "xgboost", "hidden"),
         MethodSpec("WeightedEnsemble L2 + NSGA-II", "ensemble", "hidden"),
         MethodSpec("TGPR-MO", "tgpr_mo", "baseline"),
@@ -46,6 +55,22 @@ DR_METHODS = tuple(
 EBU_DR_METHODS = tuple(
     spec.name for spec in METHOD_REGISTRY.values() if spec.category == "ebu_dr"
 )
+EBU_ONLY_METHODS = tuple(
+    spec.name for spec in METHOD_REGISTRY.values() if spec.category == "ebu_only"
+)
+EBU_ONLY_SORT_METHODS = tuple(
+    spec.name for spec in METHOD_REGISTRY.values() if spec.category == "ebu_only_sort"
+)
+
+OTHER_MOEA_METHODS = {
+    method: METHOD_REGISTRY[method] for method in (*NORMAL_METHODS, *EBU_DR_METHODS)
+}
+for optimizer_name in ("NSGA-III", "SMS-EMOA"):
+    for method in (*NORMAL_METHODS, *EBU_DR_METHODS):
+        spec = METHOD_REGISTRY[method]
+        name = method.replace("NSGA-II", optimizer_name)
+        OTHER_MOEA_METHODS[name] = MethodSpec(name, spec.family, spec.category, optimizer_name)
+ALL_METHOD_SPECS = {**METHOD_REGISTRY, **OTHER_MOEA_METHODS}
 
 # These implementations remain registered and can be selected explicitly, but
 # are temporarily excluded from the default experiment plan.
@@ -56,11 +81,15 @@ DEFAULT_DISABLED_METHODS = (
 )
 
 __all__ = [
+    "ALL_METHOD_SPECS",
     "BASELINE_FAMILIES",
     "DEFAULT_DISABLED_METHODS",
     "DR_METHODS",
     "EBU_DR_METHODS",
+    "EBU_ONLY_METHODS",
+    "EBU_ONLY_SORT_METHODS",
     "METHOD_REGISTRY",
     "MethodSpec",
     "NORMAL_METHODS",
+    "OTHER_MOEA_METHODS",
 ]

@@ -37,12 +37,13 @@ from experiments.generative_baseline import (  # noqa: E402
 from experiments.generative_baseline.common import (  # noqa: E402
     append_row,
     configuration_hash,
+    current_protocol_version,
     load_config,
     read_success_keys,
     result_key,
 )
 from experiments.generative_baseline.core import run_group  # noqa: E402
-from src.problem_specs import PROBLEM_SPECS  # noqa: E402
+from src.problem_specs import PROBLEM_SPECS, canonical_problem_name  # noqa: E402
 
 
 METHOD_CONFIG_KEYS = {
@@ -135,7 +136,9 @@ def parse_args(argv=None):
     if args.smoke:
         config = _smoke_config(config)
     args.methods = _csv(args.methods) or list(config["methods"])
-    args.problems = _csv(args.problems) or list(config["problems"])
+    args.problems = [
+        canonical_problem_name(name) for name in (_csv(args.problems) or config["problems"])
+    ]
     args.training_sizes = _csv(args.training_sizes, int) or list(
         config["training_sizes"]
     )
@@ -248,8 +251,15 @@ def main(argv=None):
             )
         return 0
 
-    results_path = args.output_dir / "generative_baselines.csv"
-    completed = read_success_keys(results_path) if args.resume else set()
+    from experiments.result_recording import baseline_result_path
+
+    completed = set()
+    if args.resume:
+        for path in [
+            args.output_dir / "generative_baselines.csv",
+            *(baseline_result_path(args.output_dir, method) for method in args.methods),
+        ]:
+            completed.update(read_success_keys(path))
 
     def configuration_hash_for(method):
         relevant_config = {
@@ -265,7 +275,7 @@ def main(argv=None):
             int(opt_seed)
             for opt_seed in args.optimization_seeds
             if (
-                PROTOCOL_VERSION,
+                current_protocol_version(problem),
                 config_hash,
                 problem,
                 method,
@@ -312,7 +322,7 @@ def main(argv=None):
         success_count = 0
         failed_count = 0
         for row in rows:
-            append_row(results_path, row)
+            append_row(baseline_result_path(args.output_dir, row["method"]), row)
             if row["status"] == "success":
                 success_count += 1
                 completed.add(result_key(row))

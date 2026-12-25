@@ -19,6 +19,7 @@ from experiments.sample_size_common import _cached_ebu_survival
 from src.models import qr_prediction_mean_std
 from src.survival import (
     Survival_eb_shrinkage,
+    Survival_ebu_only,
     Survival_standard,
 )
 from src.uncertainty import _positive_part, cv_oof_predictions, eb_shrinkage_params
@@ -61,7 +62,7 @@ class EBUEstimatorTests(unittest.TestCase):
         X = rng.normal(size=(30, 2))
         y = np.column_stack([X[:, 0] + 0.1 * X[:, 1], X[:, 1] ** 2])
         first = cv_oof_predictions(_factory, X, y, n_folds=5, seed=7)
-        second = cv_oof_predictions(_factory, X, y, n_folds=5, seed=7)
+        second = cv_oof_predictions(_factory, X, y, n_folds=5, seed=7, max_workers=2)
         for left, right in zip(first, second):
             np.testing.assert_allclose(left, right)
 
@@ -288,6 +289,12 @@ class EBUCacheTests(unittest.TestCase):
                 _cached_ebu_survival(directory, spec, data, "zdt1", 20, 3)
                 first_count = _LinearUncertaintyModel.fit_count
                 _cached_ebu_survival(directory, spec, data, "zdt1", 20, 3)
+                single_view, _ = _cached_ebu_survival(
+                    directory,
+                    MethodSpec("test EBU-only", "gpr_rbf", "ebu_only"),
+                    data, "zdt1", 20, 3,
+                )
+                self.assertIsInstance(single_view, Survival_ebu_only)
         self.assertEqual(first_count, 10)
         self.assertEqual(_LinearUncertaintyModel.fit_count, first_count)
 

@@ -8,10 +8,8 @@ finished selecting its final candidates.
 from __future__ import annotations
 
 import csv
-import fcntl
 import hashlib
 import json
-import os
 import random
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,7 +25,7 @@ RESULT_FIELDS = (
     "configuration_hash", "training_size", "offline_sample_size", "fit_size",
     "test_size", "offline_seed", "model_seed", "opt_seed",
     "subset_indices_hash", "configured_output_size", "MSEpre", "MSEsur_real",
-    "HVsur", "HVreal", "IGDplus_sur", "IGDplus", "objective_min",
+    "HVreal", "IGDplus", "objective_min",
     "objective_max", "hv_reference_point_normalized",
     "igdplus_reference_source", "submitted_solution_count",
     "number_of_feasible_solutions", "runtime_training", "runtime_generation",
@@ -109,20 +107,16 @@ def resolve_device(requested: str):
 
 
 def load_data(problem, training_size, offline_seed, all_training_sizes, cache_dir):
-    from src.offline_moo_adapter import ensure_offline_moo_on_path
-    from src.official_pool import load_official_subset, official_task_name
+    from src.official_pool import load_official_subset
 
-    ensure_offline_moo_on_path()
-    import off_moo_bench
-
-    data = load_official_subset(
+    return load_official_subset(
         cache_root=cache_dir,
         problem_name=problem,
         sample_size=int(training_size),
         offline_seed=int(offline_seed),
         all_sample_sizes=tuple(int(value) for value in all_training_sizes),
+        return_task=True,
     )
-    return off_moo_bench.make(official_task_name(problem)), data
 
 
 def fit_shared_proxy(data, proxy_config, model_seed, device):
@@ -301,63 +295,31 @@ def condition_points(
     return targets
 
 
+def decode_candidates(problem, candidates):
+    from src.offline_moo_adapter import repair_offline_moo_decisions
+    from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS
+
+    if getattr(problem, "name", None) in DISCRETE_BENCHMARK_PROBLEMS:
+        from src.discrete_benchmark import project_discrete_decisions
+
+        return project_discrete_decisions(problem, candidates)
+    return repair_offline_moo_decisions(problem, np.clip(candidates, problem.xl, problem.xu))
+
+
 def evaluate_candidates(problem_name, task, data, candidates, surrogate_y=None):
-    from src.metrics import get_igd_plus, get_metrics, normalize_objectives
-    from src.offline_moo_adapter import (
-        evaluate_offline_moo_objectives_and_feasibility,
-        repair_offline_moo_decisions,
-    )
+    """Score the repaired decisions returned by the generator."""
+    from src.metrics import candidate_metric_context, evaluate_final_candidates
 
-    candidates = repair_offline_moo_decisions(task.problem, matrix(candidates, "candidates"))
-    real_y, explicit_feasible = evaluate_offline_moo_objectives_and_feasibility(
-        task.problem, candidates
-    )
-    real_y = np.asarray(real_y, dtype=float)
-    surrogate = None if surrogate_y is None else np.asarray(surrogate_y, dtype=float)
-    finite = np.all(np.isfinite(candidates), axis=1) & np.all(np.isfinite(real_y), axis=1)
-    if surrogate is not None:
-        if surrogate.shape != real_y.shape:
-            raise ValueError("surrogate_y must match the true objective shape.")
-        finite &= np.all(np.isfinite(surrogate), axis=1)
-    if explicit_feasible is not None:
-        finite &= np.asarray(explicit_feasible, dtype=bool)
-    candidates, real_y = candidates[finite], real_y[finite]
-    if surrogate is not None:
-        surrogate = surrogate[finite]
-    if len(candidates) == 0:
-        raise RuntimeError("No finite feasible generated candidates remained.")
-
-    reference = data["metric_reference_values"]
-    hv, obj_min, obj_max, normalized_ref = get_metrics(
-        problem_name, task.problem, objective_values=reference
-    )
-    igd, igd_source = get_igd_plus(
-        task.problem, obj_min, obj_max, reference,
+    metrics = candidate_metric_context(
+        problem_name, task.problem, data["metric_reference_values"],
         fallback_reference_values=data.get("igd_reference_values"),
     )
-    real_normalized = normalize_objectives(real_y, obj_min, obj_max)
-    result = {
-        "candidates": candidates,
-        "real_y": real_y,
-        "surrogate_y": surrogate,
-        "HVreal": float(hv.do(real_normalized)),
-        "IGDplus": float(igd.do(real_normalized)),
-        "objective_min": obj_min,
-        "objective_max": obj_max,
-        "normalized_ref": normalized_ref,
-        "igd_source": igd_source,
-        "MSEsur_real": np.nan,
-        "HVsur": np.nan,
-        "IGDplus_sur": np.nan,
-    }
-    if surrogate is not None:
-        surrogate_normalized = normalize_objectives(surrogate, obj_min, obj_max)
-        result.update({
-            "MSEsur_real": float(np.mean((surrogate - real_y) ** 2)),
-            "HVsur": float(hv.do(surrogate_normalized)),
-            "IGDplus_sur": float(igd.do(surrogate_normalized)),
-        })
-    return result
+    evaluation = evaluate_final_candidates(
+        task.problem, candidates, metrics, surrogate_y=surrogate_y,
+    )
+    if not len(evaluation["candidates"]):
+        raise RuntimeError("No finite feasible generated candidates remained.")
+    return evaluation
 
 
 def subset_hash(data):
@@ -370,12 +332,21 @@ def configuration_hash(method, config):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def current_protocol_version(problem):
+    from src.problem_specs import canonical_problem_name, problem_search_protocol
+
+    version = PROTOCOL_VERSION
+    if canonical_problem_name(problem) == "mo-portfolio":
+        version = f"{version}+same_repaired_candidates_v1"
+    return problem_search_protocol(version, problem, re22_revision=2, discrete_revision=2)
+
+
 def base_row(problem, method, size, offline_seed, opt_seed, data, output_size, config_hash):
     return {
         "problem": problem,
         "method": method,
         "dataset_source": "official_pool",
-        "protocol_version": PROTOCOL_VERSION,
+        "protocol_version": current_protocol_version(problem),
         "configuration_hash": config_hash,
         "training_size": int(size),
         "offline_sample_size": int(size),
@@ -399,12 +370,24 @@ def result_key(row):
 
 
 def read_success_keys(path: Path):
-    if not Path(path).exists():
+    from experiments.result_recording import candidate_archive_exists
+    from src.metrics import evaluation_references_are_current
+    from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS
+
+    path = Path(path)
+    if not path.exists():
         return set()
     keys = set()
-    with Path(path).open(newline="", encoding="utf-8") as handle:
+    with path.open(newline="", encoding="utf-8") as handle:
         for row in csv.DictReader(handle):
             if row.get("status") != "success":
+                continue
+            if not evaluation_references_are_current(row):
+                continue
+            if (
+                row["problem"] in DISCRETE_BENCHMARK_PROBLEMS
+                and not candidate_archive_exists(path.parent, row)
+            ):
                 continue
             for name in ("training_size", "offline_seed", "opt_seed", "configured_output_size"):
                 row[name] = int(row[name])
@@ -413,52 +396,16 @@ def read_success_keys(path: Path):
 
 
 def append_row(path: Path, row: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+", newline="", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            handle.seek(0)
-            reader = csv.DictReader(handle)
-            existing_rows = list(reader)
-            existing_fields = tuple(reader.fieldnames or ())
-            if existing_fields and existing_fields != RESULT_FIELDS:
-                handle.seek(0)
-                handle.truncate()
-                upgrade_writer = csv.DictWriter(
-                    handle,
-                    fieldnames=RESULT_FIELDS,
-                    extrasaction="ignore",
-                    lineterminator="\n",
-                )
-                upgrade_writer.writeheader()
-                for existing in existing_rows:
-                    upgrade_writer.writerow(
-                        {name: existing.get(name, "") for name in RESULT_FIELDS}
-                    )
-            handle.seek(0, os.SEEK_END)
-            empty = handle.tell() == 0
-            writer = csv.DictWriter(
-                handle,
-                fieldnames=RESULT_FIELDS,
-                extrasaction="ignore",
-                lineterminator="\n",
-            )
-            if empty:
-                writer.writeheader()
-            writer.writerow({name: row.get(name, "") for name in RESULT_FIELDS})
-            handle.flush()
-            os.fsync(handle.fileno())
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    from experiments.result_recording import append_csv_rows
+
+    append_csv_rows(path, RESULT_FIELDS, [row])
 
 
 def complete_row(row, evaluation, training_time, generation_time, candidate_path, mse_pre=np.nan):
     row.update({
         "MSEpre": mse_pre,
         "MSEsur_real": evaluation["MSEsur_real"],
-        "HVsur": evaluation["HVsur"],
         "HVreal": evaluation["HVreal"],
-        "IGDplus_sur": evaluation["IGDplus_sur"],
         "IGDplus": evaluation["IGDplus"],
         "objective_min": json.dumps(evaluation["objective_min"].tolist()),
         "objective_max": json.dumps(evaluation["objective_max"].tolist()),

@@ -8,6 +8,7 @@ queried after the final candidate set has been selected.
 from __future__ import annotations
 
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -59,15 +60,17 @@ def _generate(method, model, data, method_config, opt_seed, output_size, task):
 def _proxy_mse(method, model, data):
     if method == "PCD":
         return np.nan
+    from src.metrics import mse_or_nan
+
     prediction = model.proxy.predict(data["X_test"])
-    return float(np.mean((prediction - data["y_test"]) ** 2))
+    return mse_or_nan(data["y_test"], prediction)
 
 
 def _candidate_path(output_dir, method, problem, training_size, offline_seed, opt_seed):
     directory = Path(output_dir) / "candidates" / method
     directory.mkdir(parents=True, exist_ok=True)
     return directory / (
-        f"{problem}_N{training_size}_offline{offline_seed}_opt{opt_seed}.npz"
+        f"{problem}_N{training_size}_offline{offline_seed}_opt{opt_seed}_{uuid.uuid4().hex}.npz"
     )
 
 

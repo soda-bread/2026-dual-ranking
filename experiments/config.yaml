@@ -71,6 +71,15 @@ sample_sizes_by_problem:
 show_seed_output: False
 dr_quantile: 0.90
 
+bnn:
+  max_steps: 50000
+  cv_folds: 5
+  validation_interval: 100
+  validation_patience: 20
+  min_validation_steps: 2000
+  validation_samples: 32
+  final_step_rule: median
+
 ebu_dr:
   n_folds: 5
   tau2_rule: floor
@@ -114,4 +123,16 @@ sample_size_ablation:
   pop_size: 100
   max_workers: 1
   tabpfn_max_workers: 5
-  output_dir: results
+  # QR treats max_workers as a total CPU budget. Automatic planning detects the
+  # SLURM/cgroup memory limit, prioritizes avoiding OOM, and uses at most the 30
+  # independent method/optimization-seed tasks available in one group.
+  qr_max_workers: auto
+  qr_optimization_workers: auto
+  # AutoGluon RSS varies substantially with problem dimension and N. Budget
+  # 160 GiB per QR cell after an observed two-cell OOM on a 288-GiB node;
+  # automatic planning therefore keeps one resident cell on that node.
+  qr_memory_gb_per_group: 160
+  qr_memory_reserve_gb: 32
+  qr_max_group_cap: 2
+  qr_max_fit_cpus: 8
+  output_dir: ../output/standalone/lhs

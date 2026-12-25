@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import warnings
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -12,35 +14,74 @@ import pandas as pd
 
 
 METRICS = ("MSEpre", "MSEsur_real", "HVreal", "IGDplus")
+RANK_SETTING_KEYS = ["dataset_source", "configured_n_gen", "configured_pop_size", "training_size"]
+PROBLEM_KEYS = [*RANK_SETTING_KEYS[:-1], "problem", "method", "training_size"]
+EXPERIMENTS_DIR = Path(__file__).resolve().parent
+if str(EXPERIMENTS_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(EXPERIMENTS_DIR.parent))
 
 
-def _expected_protocol_version(method, dataset_source):
+def current_igd_plus_mask(frame):
+    from src.metrics import igd_plus_reference_is_current
+
+    sources = frame.get("igdplus_reference_source", pd.Series("", index=frame.index))
+    return pd.Series(
+        [igd_plus_reference_is_current(problem, source) for problem, source in zip(frame["problem"], sources)],
+        index=frame.index,
+        dtype=bool,
+    )
+
+
+def current_hv_mask(frame):
+    from src.metrics import hv_reference_is_current
+
+    references = frame.get("hv_reference_point_normalized", pd.Series("", index=frame.index))
+    return pd.Series(
+        [hv_reference_is_current(problem, reference) for problem, reference in zip(frame["problem"], references)],
+        index=frame.index,
+        dtype=bool,
+    )
+
+
+@lru_cache(maxsize=2)
+def _default_method_settings(dataset_source):
+    from experiments.sample_size_common import load_config_file
+
+    filename = "config_official_pool.yaml" if dataset_source == "official_pool" else "config.yaml"
+    return load_config_file(EXPERIMENTS_DIR / filename)
+
+
+def _expected_protocol_version(method, dataset_source, problem, method_settings=None):
     """Return the repository's current protocol for a known method."""
 
     method = str(method)
     dataset_source = str(dataset_source)
-    from experiments.method_registry import METHOD_REGISTRY
+    from experiments.method_registry import ALL_METHOD_SPECS
 
-    if method in METHOD_REGISTRY:
+    if method in ALL_METHOD_SPECS:
         from experiments.sample_size_common import current_protocol_version
 
-        return current_protocol_version(dataset_source, method)
+        if method_settings is None:
+            method_settings = _default_method_settings(dataset_source)
+        return current_protocol_version(dataset_source, method, problem, method_settings=method_settings)
 
     from experiments.DL_MOBO_baseline import (
         BASELINE_NAMES as DL_BASELINES,
-        PROTOCOL_VERSION as DL_PROTOCOL_VERSION,
     )
 
     if method in DL_BASELINES:
-        return DL_PROTOCOL_VERSION
+        from experiments.DL_MOBO_baseline.core import current_protocol_version
+
+        return current_protocol_version(method, problem)
 
     from experiments.generative_baseline import (
         BASELINE_NAMES as GENERATIVE_BASELINES,
-        PROTOCOL_VERSION as GENERATIVE_PROTOCOL_VERSION,
     )
 
     if method in GENERATIVE_BASELINES:
-        return GENERATIVE_PROTOCOL_VERSION
+        from experiments.generative_baseline.common import current_protocol_version
+
+        return current_protocol_version(problem)
     return None
 
 
@@ -54,51 +95,79 @@ def bootstrap_ci(values, seed=2026, samples=10_000):
     return tuple(np.quantile(means, [0.025, 0.975]))
 
 
-def _result_paths(input_dirs):
+def result_paths(input_dirs, *, include_combined_baselines=True):
+    from experiments.sample_size_common import raw_result_paths
+
     if isinstance(input_dirs, (str, Path)):
         input_dirs = [Path(input_dirs)]
     paths = []
     for input_dir in (Path(value) for value in input_dirs):
-        paths.extend(sorted((input_dir / "csv").glob("exp*_results.csv")))
-        paths.extend(
-            sorted((input_dir / "csv").glob("surrogate_*_results.csv"))
-        )
-        paths.extend(sorted((input_dir / "csv").glob("*_NSGA-II_results.csv")))
-        paths.extend(sorted((input_dir / "csv").glob("results_*.csv")))
+        paths.extend(raw_result_paths(input_dir / "csv"))
         paths.extend(sorted(input_dir.glob("exp*_results.csv")))
-        for filename in ("dl_baselines.csv", "generative_baselines.csv"):
-            path = input_dir / filename
-            if path.is_file():
-                paths.append(path)
+        paths.extend(sorted(input_dir.glob("results_*.csv")))
+        if include_combined_baselines:
+            for filename in ("uncertainty_aware_baselines.csv", "dl_baselines.csv", "generative_baselines.csv"):
+                path = input_dir / filename
+                if path.is_file():
+                    paths.append(path)
     return list(dict.fromkeys(path.resolve() for path in paths))
 
 
-def _normalized_frame(path):
-    frame = pd.read_csv(path)
+def read_result_frame(path, method_settings=None):
+    from experiments.result_recording import LEGACY_SURROGATE_METRIC_FIELDS
+    from experiments.sample_size_common import load_run_method_settings
+
+    frame = pd.read_csv(path).drop(columns=list(LEGACY_SURROGATE_METRIC_FIELDS), errors="ignore")
     frame["result_source"] = path.name
     if "lhs_seed" not in frame.columns:
         frame["lhs_seed"] = frame.get("offline_seed")
-    else:
-        frame["lhs_seed"] = frame["lhs_seed"].fillna(frame.get("offline_seed"))
+    elif "offline_seed" in frame.columns:
+        frame["lhs_seed"] = frame["lhs_seed"].fillna(frame["offline_seed"])
     if "configured_pop_size" not in frame.columns:
         frame["configured_pop_size"] = frame.get("configured_output_size", 100)
     if "configured_n_gen" not in frame.columns:
         # Generative methods use a different internal sampler, but participate
         # in the shared 100-solution/10,000-evaluation comparison protocol.
         frame["configured_n_gen"] = 100
+    for column in ("configured_n_gen", "configured_pop_size"):
+        frame[column] = pd.to_numeric(frame[column], errors="coerce").fillna(100)
+    if "dataset_source" not in frame.columns:
+        frame["dataset_source"] = "lhs"
+    else:
+        frame["dataset_source"] = frame["dataset_source"].fillna("lhs").astype(str).str.strip().str.lower()
+        frame.loc[frame["dataset_source"] == "", "dataset_source"] = "lhs"
+    if method_settings is None:
+        result_dir = path.parent.parent if path.parent.name in {"csv", "baseline_csv"} else path.parent
+        method_settings = load_run_method_settings(result_dir)
+    frame["expected_protocol_version"] = [
+        _expected_protocol_version(method, source, problem, method_settings)
+        for method, source, problem in zip(frame["method"], frame["dataset_source"], frame["problem"])
+    ]
     return frame
 
 
-def summarize(input_dir: Path | list[Path], output_dir: Path, *, write_plots=True):
-    paths = _result_paths(input_dir)
+def _paired_metric_means(successful, latest, metric):
+    """Average a metric over the same run seeds for every method in each setting."""
+    valid = successful.loc[np.isfinite(successful[metric])].copy()
+    method_counts = latest.groupby(RANK_SETTING_KEYS)["method"].nunique().rename("method_count")
+    valid = valid.join(method_counts, on=RANK_SETTING_KEYS)
+    seed_keys = [*RANK_SETTING_KEYS, "problem", "lhs_seed", "opt_seed"]
+    coverage = valid.groupby(seed_keys)["method"].transform("nunique")
+    paired = valid.loc[coverage == valid["method_count"]]
+    offline_means = paired.groupby([*PROBLEM_KEYS, "lhs_seed"], as_index=False)[metric].mean()
+    return offline_means.groupby(PROBLEM_KEYS, as_index=False)[metric].mean().rename(
+        columns={metric: "overall_mean"}
+    ).assign(metric=metric)
+
+
+def summarize(
+    input_dir: Path | list[Path], output_dir: Path, *,
+    write_plots=True, method_settings=None, diagnostics_only=False,
+):
+    paths = result_paths(input_dir)
     if not paths:
         raise FileNotFoundError(f"No experiment result CSV files under {input_dir}")
-    raw = pd.concat((_normalized_frame(path) for path in paths), ignore_index=True)
-    if "dataset_source" not in raw.columns:
-        raw["dataset_source"] = "lhs"
-    else:
-        raw["dataset_source"] = raw["dataset_source"].fillna("lhs")
-        raw.loc[raw["dataset_source"].astype(str).str.strip() == "", "dataset_source"] = "lhs"
+    raw = pd.concat((read_result_frame(path, method_settings) for path in paths), ignore_index=True)
     if "protocol_version" not in raw.columns:
         raw["protocol_version"] = "unversioned"
     else:
@@ -112,10 +181,6 @@ def summarize(input_dir: Path | list[Path], output_dir: Path, *, write_plots=Tru
     else:
         raw["configuration_hash"] = raw["configuration_hash"].fillna("")
 
-    raw["expected_protocol_version"] = [
-        _expected_protocol_version(method, source)
-        for method, source in zip(raw["method"], raw["dataset_source"])
-    ]
     protocol_inventory = (
         raw.assign(
             result_identity=raw["protocol_version"].astype(str)
@@ -123,7 +188,7 @@ def summarize(input_dir: Path | list[Path], output_dir: Path, *, write_plots=Tru
                 lambda value: f"|cfg={value}" if value else ""
             )
         )
-        .groupby(["dataset_source", "method"], as_index=False)
+        .groupby(["dataset_source", "method", "expected_protocol_version"], as_index=False, dropna=False)
         .agg(
             protocol_versions=(
                 "protocol_version",
@@ -161,63 +226,74 @@ def summarize(input_dir: Path | list[Path], output_dir: Path, *, write_plots=Tru
             "See stale_protocol_rows.csv.",
             RuntimeWarning,
         )
-    for column in ("configured_n_gen", "configured_pop_size"):
-        if column not in raw.columns:
-            raw[column] = 100
-        else:
-            raw[column] = pd.to_numeric(raw[column], errors="coerce").fillna(100)
-    run_keys = [
-        "dataset_source", "configured_n_gen", "configured_pop_size",
-        "problem", "method", "training_size", "lhs_seed", "opt_seed",
-    ]
+    protocol_counts = raw.groupby(PROBLEM_KEYS)["protocol_version"].nunique()
+    if protocol_counts.gt(1).any():
+        raise ValueError("Multiple active protocols for one method and task. Summarize separately or pass --config.")
     # Result files are append-only. The last row is the active configuration
     # for a method/run key, so stale protocol/configuration rows are not mixed.
-    latest = raw.drop_duplicates(run_keys, keep="last")
+    latest = raw.drop_duplicates([*PROBLEM_KEYS, "lhs_seed", "opt_seed"], keep="last")
     successful = latest[latest["status"] == "success"].copy()
     failed = latest[latest["status"] != "success"].copy()
-    for metric in METRICS:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    csv_output_dir = output_dir / "csv"
+    csv_output_dir.mkdir(parents=True, exist_ok=True)
+    protocol_inventory.to_csv(csv_output_dir / "protocol_inventory.csv", index=False)
+    stale.to_csv(csv_output_dir / "stale_protocol_rows.csv", index=False)
+    failed.to_csv(csv_output_dir / "failed_runs.csv", index=False)
+    if diagnostics_only:
+        return
+    metrics = tuple(metric for metric in METRICS if metric in successful.columns)
+    for metric in metrics:
         successful[metric] = pd.to_numeric(successful[metric], errors="coerce")
 
+    stale_igd = ~current_igd_plus_mask(successful)
+    if stale_igd.any():
+        warnings.warn(
+            f"Excluded {int(stale_igd.sum())} IGD+ values from older reference fronts.",
+            RuntimeWarning,
+        )
+        successful.loc[stale_igd, "IGDplus"] = np.nan
+
+    stale_hv = ~current_hv_mask(successful)
+    if stale_hv.any():
+        warnings.warn(
+            f"Excluded {int(stale_hv.sum())} HV values without the current normalized reference point.",
+            RuntimeWarning,
+        )
+        successful.loc[stale_hv, "HVreal"] = np.nan
+
     # Stage 1: optimizer variability within each LHS dataset.
-    lhs_keys = [
-        "dataset_source", "configured_n_gen", "configured_pop_size", "problem",
-        "method", "training_size", "lhs_seed",
-    ]
-    lhs = successful.groupby(lhs_keys, as_index=False).agg(
+    lhs = successful.groupby([*PROBLEM_KEYS, "lhs_seed"], as_index=False).agg(
         protocol_version=("protocol_version", "last"),
         result_source=("result_source", "last"),
         optimization_runs=("opt_seed", "nunique"),
-        MSEpre=("MSEpre", "first"),
         MSEsur_real_opt_mean=("MSEsur_real", "mean"),
         MSEsur_real_opt_std=("MSEsur_real", "std"),
         HVreal_opt_mean=("HVreal", "mean"),
         HVreal_opt_std=("HVreal", "std"),
         IGDplus_opt_mean=("IGDplus", "mean"),
         IGDplus_opt_std=("IGDplus", "std"),
+        **({"MSEpre": ("MSEpre", "first")} if "MSEpre" in metrics else {}),
     )
 
     # Stage 2: LHS-level variability. MSEpre is already one observation per LHS;
     # optimization-dependent metrics use the per-LHS optimizer mean.
     records = []
-    for keys, group in lhs.groupby(
-        [
-            "dataset_source", "configured_n_gen", "configured_pop_size",
-            "problem", "method", "training_size",
-        ]
-    ):
+    for keys, group in lhs.groupby(PROBLEM_KEYS):
         for metric, column in (
             ("MSEpre", "MSEpre"),
             ("MSEsur_real", "MSEsur_real_opt_mean"),
             ("HVreal", "HVreal_opt_mean"),
             ("IGDplus", "IGDplus_opt_mean"),
         ):
+            if metric not in metrics:
+                continue
             values = group[column].dropna().to_numpy(float)
+            if metric == "MSEpre" and not len(values):
+                continue
             low, high = bootstrap_ci(values)
             records.append({
-                "dataset_source": keys[0],
-                "configured_n_gen": keys[1], "configured_pop_size": keys[2],
-                "problem": keys[3],
-                "method": keys[4], "training_size": keys[5],
+                **dict(zip(PROBLEM_KEYS, keys)),
                 "protocol_version": group["protocol_version"].iloc[-1],
                 "result_source": group["result_source"].iloc[-1],
                 "metric": metric, "lhs_count": len(values),
@@ -228,17 +304,22 @@ def summarize(input_dir: Path | list[Path], output_dir: Path, *, write_plots=Tru
                 "q75": np.quantile(values, 0.75) if len(values) else np.nan,
                 "bootstrap_ci95_low": low, "bootstrap_ci95_high": high,
             })
-    problem_summary = pd.DataFrame(records)
+    value_columns = ["lhs_count", "overall_mean", "std", "median", "q25", "q75",
+                     "bootstrap_ci95_low", "bootstrap_ci95_high"]
+    problem_summary = pd.DataFrame.from_records(
+        records, columns=[*PROBLEM_KEYS, "protocol_version", "result_source", "metric", *value_columns],
+    )
 
+    rank_columns = [*PROBLEM_KEYS, "metric", "overall_mean"]
+    paired_metrics = ("HVreal", "IGDplus")
+    ranking_rows = pd.concat([
+        problem_summary.loc[~problem_summary["metric"].isin(paired_metrics), rank_columns],
+        *(_paired_metric_means(successful, latest, metric) for metric in paired_metrics),
+    ], ignore_index=True)
     ranks = []
-    for (source, n_gen, pop_size, size, metric), group in problem_summary.groupby(
-        [
-            "dataset_source", "configured_n_gen", "configured_pop_size",
-            "training_size", "metric",
-        ]
-    ):
+    for (source, n_gen, pop_size, size, metric), group in ranking_rows.groupby([*RANK_SETTING_KEYS, "metric"]):
         ascending = metric != "HVreal"
-        ranked = group.copy()
+        ranked = group.dropna(subset=["overall_mean"]).copy()
         ranked["rank"] = ranked.groupby("problem")["overall_mean"].rank(
             ascending=ascending, method="average")
         average = ranked.groupby("method", as_index=False)["rank"].mean()
@@ -248,32 +329,9 @@ def summarize(input_dir: Path | list[Path], output_dir: Path, *, write_plots=Tru
         average.insert(0, "configured_n_gen", n_gen)
         average.insert(0, "dataset_source", source)
         ranks.append(average.rename(columns={"rank": "average_rank"}))
-    average_ranks = pd.concat(ranks, ignore_index=True) if ranks else pd.DataFrame()
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    csv_output_dir = output_dir / "csv"
-    csv_output_dir.mkdir(parents=True, exist_ok=True)
-    protocol_inventory.to_csv(
-        csv_output_dir / "protocol_inventory.csv", index=False
+    average_ranks = pd.concat(ranks, ignore_index=True) if ranks else pd.DataFrame(
+        columns=[*RANK_SETTING_KEYS, "metric", "method", "average_rank"],
     )
-    stale.to_csv(csv_output_dir / "stale_protocol_rows.csv", index=False)
-    lhs.to_csv(csv_output_dir / "lhs_level_summary.csv", index=False)
-    problem_summary.to_csv(csv_output_dir / "sample_size_summary.csv", index=False)
-    value_columns = ["lhs_count", "overall_mean", "std", "median", "q25", "q75",
-                     "bootstrap_ci95_low", "bootstrap_ci95_high"]
-    method_problem = problem_summary.pivot(
-        index=[
-            "dataset_source", "configured_n_gen", "configured_pop_size",
-            "problem", "method", "training_size",
-        ], columns="metric",
-        values=value_columns).reset_index()
-    method_problem.columns = [
-        "_".join(str(part) for part in column if part) if isinstance(column, tuple) else column
-        for column in method_problem.columns
-    ]
-    average_ranks.to_csv(csv_output_dir / "average_rank_by_training_size.csv", index=False)
-    method_problem.to_csv(csv_output_dir / "method_problem_summary.csv", index=False)
-    failed.to_csv(csv_output_dir / "failed_runs.csv", index=False)
 
     if write_plots and not average_ranks.empty:
         import matplotlib
@@ -322,16 +380,23 @@ def main(argv=None):
         help="result directory; repeat to merge primary and baseline outputs",
     )
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--config", type=Path, help="method settings for older or exported result CSVs")
     args = parser.parse_args(argv)
-    default_root = Path(__file__).resolve().parent
+    output_root = Path(__file__).resolve().parents[1] / "output"
     inputs = args.input_dir or [
-        default_root / "results_primary_methods",
-        default_root / "results_baselines",
+        output_root / "primary_methods",
+        output_root / "baselines",
     ]
-    output = args.output_dir or default_root / "results_summary"
-    lhs, problem, ranks, failed = summarize(inputs, output)
-    print(f"Wrote {len(lhs)} LHS summaries, {len(problem)} method/problem summaries, "
-          f"{len(ranks)} average ranks, and {len(failed)} failed runs to {output}")
+    output = args.output_dir or output_root / "summary"
+    method_settings = None
+    if args.config is not None:
+        from experiments.sample_size_common import load_config_file
+
+        method_settings = load_config_file(args.config)
+    lhs, problem, ranks, failed = summarize(inputs, output, method_settings=method_settings)
+    print(f"Computed {len(lhs)} LHS summaries, {len(problem)} method/problem summaries "
+          f"and {len(ranks)} average ranks. Wrote protocol inventory, stale rows "
+          f"and {len(failed)} failed runs to {output / 'csv'}.")
     return 0
 
 

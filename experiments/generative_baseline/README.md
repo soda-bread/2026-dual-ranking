@@ -18,7 +18,7 @@ directories, datasets, evaluation scripts, and duplicate network definitions.
 | Surrogate | ParetoFlow uses independent objective MLPs with exponential LR decay and validation-PCC checkpoints | Reuses the shared MLP/scaler/predictor components but follows ParetoFlow's own 0.98 LR-decay and validation-PCC checkpoint protocol by default; `trainer: dl_baseline` restores the previous trainer |
 | ParetoFlow network | Method directory contains separate `FlowMatching` and `VectorFieldNet` implementations | Reuses the existing implementations in `external/offline-moo` |
 | True function | Original scripts call it during their respective evaluation stages | Called once by the unified evaluator after final candidates are selected |
-| Metrics | Commonly task min-max normalization, a `1.1` reference point, and D-best | Paper HV reference points, official/full-pool normalization, and IGD+ |
+| Metrics | Commonly task min-max normalization, a `1.1` reference point, and D-best | Fixed normalized HV reference of `1.1` per objective, official/full-pool normalization, and IGD+ |
 | Failures and reproducibility | Recorded independently by each method | Configuration and subset hashes, failure rows, independent model/optimization seeds, and resume support |
 
 The adapters preserve the following core mechanisms:
@@ -32,8 +32,8 @@ The adapters preserve the following core mechanisms:
   and late-stage surrogate-gradient guidance.
 
 PCD is a direct conditional generator without a separate objective surrogate.
-Its `MSEpre`, `MSEsur_real`, `HVsur`, and `IGDplus_sur` values are therefore
-NaN, while true HV and IGD+ are computed normally.
+Its `MSEpre` and `MSEsur_real` values are NaN. HV and IGD+ are computed
+from true objectives.
 
 ## Fidelity and Protocol Adaptations
 
@@ -161,10 +161,11 @@ Example full run for one task:
   --optimization-seeds 1
 ```
 
-Defaults are defined in `config.yaml`. Summary rows are written to
-`results/generative_baselines.csv`, and final candidates are stored in
-`results/candidates/<method>/*.npz`. Successful rows are resumed by default;
-use `--no-resume` to force a rerun.
+Defaults are defined in `config.yaml`. Run records are written to
+`results_pcd.csv` and `results_paretoflow.csv` directly under the selected output
+directory. Final candidates are stored in its `candidates/<method>/` subdirectory.
+Resume also reads an existing `generative_baselines.csv`.
+Successful rows are resumed by default. Use `--no-resume` to force a rerun.
 
 ## Implementation Scope
 

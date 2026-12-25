@@ -1,10 +1,12 @@
 import random
 import time
 import gc
+from functools import lru_cache
+
 import numpy as np
-from sklearn.metrics import mean_squared_error
 from pymoo.algorithms.moo.moead import ParallelMOEAD
 from pymoo.algorithms.moo.nsga2 import NSGA2
+from pymoo.algorithms.moo.nsga3 import NSGA3
 from pymoo.algorithms.moo.sms import SMSEMOA
 from pymoo.constraints.as_penalty import ConstraintsAsPenalty
 from pymoo.core.individual import calc_cv
@@ -17,16 +19,20 @@ from pymoo.util.misc import from_dict
 from src.survival import (
     Survival_dr,
     Survival_eb_shrinkage,
+    Survival_ebu_only,
+    Survival_ebu_only_sort,
+    Survival_nsga3_ebu,
+    Survival_sms_emoa,
     Survival_standard,
 )
 from src.opt_problem import Benchmark_Problem, EvaluatePreRealCallback, evaluate_pre_real
 from src.offline_moo_adapter import (
-    evaluate_offline_moo_objectives_and_feasibility,
     get_offline_moo_repair,
     repair_offline_moo_decisions,
 )
-from src.metrics import normalize_objectives
+from src.metrics import evaluate_final_candidates, mse_or_nan
 from src.evolution import polynomial_mutation
+from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS
 
 
 def make_survival(
@@ -42,6 +48,8 @@ def make_survival(
     tau2_rule="floor",
     c_rule="dispersion",
     eb_params=None,
+    oof_workers=1,
+    oof_callback=None,
 ):
     """Construct a formal primary-method survival operator by short name."""
 
@@ -62,17 +70,20 @@ def make_survival(
         return Survival_dr(
             alphas=[gaussian_upper_scale(beta)] * int(n_obj)
         )
-    if method != "ebu_dr":
+    ebu_survival_types = {
+        "ebu_dr": Survival_eb_shrinkage,
+        "ebu_only": Survival_ebu_only,
+        "ebu_only_sort": Survival_ebu_only_sort,
+    }
+    if method not in ebu_survival_types:
         raise ValueError(f"Unknown primary survival method: {method}")
     if model_factory is None or X is None or y is None:
         raise ValueError(f"{method} requires model_factory, X, and y.")
 
     if eb_params is None:
         oof_mean, oof_std, fold_ids = cv_oof_predictions(
-            model_factory, X, y, n_folds=n_folds, seed=seed
+            model_factory, X, y, n_folds=n_folds, seed=seed, max_workers=oof_workers
         )
-
-    if eb_params is None:
         values = eb_shrinkage_params(
             oof_mean,
             oof_std,
@@ -82,12 +93,14 @@ def make_survival(
             c_rule=c_rule,
         )
         m, tau2, c, slope, s2max, signal = values
+        if oof_callback is not None:
+            oof_callback(oof_mean, oof_std, fold_ids)
     else:
         m, tau2, c, slope, s2max, signal = (
             np.asarray(eb_params[name])
             for name in ("m", "tau2", "c", "slope", "s2max", "signal")
         )
-    survival = Survival_eb_shrinkage(m, tau2, c, s2max, signal)
+    survival = ebu_survival_types[method](m, tau2, c, s2max, signal)
     survival.eb_params = {
         "m": np.asarray(m, dtype=float),
         "tau2": np.asarray(tau2, dtype=float),
@@ -171,6 +184,11 @@ def objectives_within_hv_bounds(
     return True
 
 
+@lru_cache(maxsize=8)
+def _nsga3_reference_directions(n_obj, pop_size):
+    return get_reference_directions("energy", n_obj, pop_size, seed=1)
+
+
 def build_optimization_algorithm(
     optimizer_name,
     problem,
@@ -185,6 +203,11 @@ def build_optimization_algorithm(
         pop_size,
         initial_population=initial_population,
     )
+    is_discrete = getattr(problem, "name", None) in DISCRETE_BENCHMARK_PROBLEMS
+    if is_discrete and initial_population is not None:
+        from src.discrete_benchmark import integer_decisions
+
+        initial_population = integer_decisions(initial_population)
     # Official-pool experiments can intentionally use fewer offline rows than
     # the optimizer population (for example, N=50 with pop_size=100). Their
     # deterministic initializer then samples with replacement. If pymoo removed
@@ -216,7 +239,28 @@ def build_optimization_algorithm(
             kwargs["repair"] = repair
         if survival_function is not None:
             kwargs["survival"] = survival_function
+        if is_discrete:
+            from src.discrete_benchmark import discrete_nsga2_operators
+
+            kwargs.update(discrete_nsga2_operators(problem))
         return NSGA2(**kwargs)
+
+    if optimizer_key in {"nsga3", "nsgaiii"}:
+        ref_dirs = _nsga3_reference_directions(problem.n_obj, effective_pop_size).copy()
+        kwargs = {
+            "ref_dirs": ref_dirs,
+            "pop_size": effective_pop_size,
+            "n_offsprings": effective_pop_size,
+            "crossover": crossover,
+            "mutation": mutation,
+            "eliminate_duplicates": not repeated_initial_rows,
+            **sampling_kwargs,
+        }
+        if repair is not None:
+            kwargs["repair"] = repair
+        if isinstance(survival_function, Survival_eb_shrinkage):
+            kwargs["survival"] = Survival_nsga3_ebu(ref_dirs, survival_function)
+        return NSGA3(**kwargs)
 
     if optimizer_key == "moead":
         ref_dirs = get_reference_directions(
@@ -240,38 +284,27 @@ def build_optimization_algorithm(
             kwargs["repair"] = repair
         return ParallelMOEAD(**kwargs)
 
-    if optimizer_key in {"smsemoa", "sms", "sms emoa"}:
+    if optimizer_key in {"smsemoa", "sms"}:
+        ebu = survival_function if isinstance(survival_function, Survival_eb_shrinkage) else None
         kwargs = {
             "pop_size": effective_pop_size,
             "crossover": crossover,
             "mutation": mutation,
+            "survival": Survival_sms_emoa(ebu),
+            "normalize": False,
             "eliminate_duplicates": True,
             **sampling_kwargs,
         }
         if repair is not None:
             kwargs["repair"] = repair
+        if isinstance(survival_function, (Survival_standard, Survival_eb_shrinkage)):
+            kwargs["n_offsprings"] = effective_pop_size
+            kwargs["eliminate_duplicates"] = not repeated_initial_rows
         return SMSEMOA(**kwargs)
 
     raise ValueError(
-        "optimizer_name must be one of 'NSGA-II', 'MOEAD', or 'SMS-EMOA'."
+        "optimizer_name must be one of 'NSGA-II', 'NSGA-III', 'MOEAD', or 'SMS-EMOA'."
     )
-
-
-def normalized_hv(hv, F, obj_min, obj_max):
-    F = np.asarray(F, dtype=float)
-    if F.size == 0:
-        return np.nan
-    F_normalization = normalize_objectives(F, obj_min, obj_max)
-    return float(hv.do(F_normalization))
-
-
-def normalized_igd_plus(igd_plus, F, obj_min, obj_max):
-    if igd_plus is None:
-        return np.nan
-    F = np.asarray(F, dtype=float)
-    if F.size == 0:
-        return np.nan
-    return float(igd_plus.do(normalize_objectives(F, obj_min, obj_max)))
 
 
 def non_dominated_mask(F):
@@ -426,24 +459,6 @@ def plot_seed_sur_real_hv_reference(
     return fig
 
 
-def mse_or_nan(y_true, y_pred):
-    y_true = np.asarray(y_true, dtype=float)
-    y_pred = np.asarray(y_pred, dtype=float)
-    if y_true.size == 0 or y_pred.size == 0:
-        return np.nan
-    if y_true.shape != y_pred.shape:
-        raise ValueError(
-            "MSE arrays must have the same shape: "
-            f"got {y_true.shape} and {y_pred.shape}."
-        )
-    finite_mask = np.isfinite(y_true) & np.isfinite(y_pred)
-    if not np.any(finite_mask):
-        return np.nan
-    if not np.all(finite_mask):
-        return float(np.mean((y_true[finite_mask] - y_pred[finite_mask]) ** 2))
-    return mean_squared_error(y_true, y_pred)
-
-
 def format_percent(value, digits=1):
     value = np.asarray(value, dtype=float)
     if value.size == 0:
@@ -520,6 +535,9 @@ def run_experiment(
     igd_plus_indicator=None,
     igd_plus_source=None,
     final_output_size=None,
+    return_candidate_arrays=False,
+    report_test_mse=True,
+    evaluation_timing=None,
 ):
 
     minimize_kwargs = dict(
@@ -541,9 +559,7 @@ def run_experiment(
         )
         minimize_kwargs["callback"] = callback_standard
 
-    hv_surrogate_list = []
     hv_real_list = []
-    igd_plus_surrogate_list = []
     igd_plus_real_list = []
     hv_real_count_list = []
     mse_test_list = []
@@ -607,6 +623,7 @@ def run_experiment(
             problem_name=problem_name,
             use_surrogate=use_surrogate,
             models=models,
+            objective_transform=getattr(survival_function, "objective_transform", None),
         )
 
         start_time = time.time()
@@ -629,12 +646,27 @@ def run_experiment(
             )
             constraint_handling = "BroadcastConstraintsAsPenalty(penalty=1e6)"
 
-        res = minimize(
-            optimization_problem,
-            algorithm,
-            seed=seed,
-            **minimize_kwargs,
-        )
+        evaluate = benchmark_problem_GPR._evaluate
+        if evaluation_timing is not None:
+            def timed_evaluate(*args, **kwargs):
+                started = time.perf_counter()
+                try:
+                    return evaluate(*args, **kwargs)
+                finally:
+                    evaluation_timing(time.perf_counter() - started)
+
+            benchmark_problem_GPR._evaluate = timed_evaluate
+        try:
+            res = minimize(
+                optimization_problem,
+                algorithm,
+                seed=seed,
+                **minimize_kwargs,
+            )
+        finally:
+            if evaluation_timing is not None:
+                # The final scoring pass is outside the search budget.
+                benchmark_problem_GPR._evaluate = evaluate
         end_time = time.time()
 
         actual_evaluations = int(res.algorithm.evaluator.n_eval)
@@ -681,40 +713,21 @@ def run_experiment(
                 solution = solution[:target_size]
                 if len(solution) == 0:
                     raise ValueError("final population contains no feasible solution")
-            obj = benchmark_problem_GPR.evaluate(solution, return_values_of=["F"])
-            f_real, custom_feasible = (
-                evaluate_offline_moo_objectives_and_feasibility(problem, solution)
+            # Use the original surrogate objectives to measure prediction error.
+            prediction_key = (
+                "F_sur" if benchmark_problem_GPR.objective_transform is not None else "F"
             )
-            obj = np.asarray(obj, dtype=float)
-            f_real = np.asarray(f_real, dtype=float)
-            if obj.ndim == 1:
-                obj = obj.reshape(1, -1)
-            if f_real.ndim == 1:
-                f_real = f_real.reshape(1, -1)
-            finite_mask = (
-                np.all(np.isfinite(solution), axis=1)
-                & np.all(np.isfinite(obj), axis=1)
-                & np.all(np.isfinite(f_real), axis=1)
+            obj = benchmark_problem_GPR.evaluate(solution, return_values_of=[prediction_key])
+            evaluation = evaluate_final_candidates(
+                problem, solution, (hv, igd_plus_indicator, igd_plus_source, obj_min, obj_max),
+                surrogate_y=obj,
             )
-            if custom_feasible is not None:
-                finite_mask &= np.asarray(custom_feasible, dtype=bool)
-            if not np.any(finite_mask):
+            solution, obj, f_real = (evaluation[key] for key in ("candidates", "surrogate_y", "real_y"))
+            if not len(solution):
                 raise ValueError("all final candidates are non-finite or infeasible")
-            if not np.all(finite_mask):
-                solution = solution[finite_mask]
-                obj = obj[finite_mask]
-                f_real = f_real[finite_mask]
-
-            sur_real_mse = float(mse_or_nan(f_real, obj))
-            seed_mse_test = sur_real_mse if mse_test is None else float(mse_test)
-            hv_real = normalized_hv(hv, f_real, obj_min, obj_max)
-            hv_surrogate = normalized_hv(hv, obj, obj_min, obj_max)
-            igd_plus_real = normalized_igd_plus(
-                igd_plus_indicator, f_real, obj_min, obj_max
-            )
-            igd_plus_surrogate = normalized_igd_plus(
-                igd_plus_indicator, obj, obj_min, obj_max
-            )
+            sur_real_mse = evaluation["MSEsur_real"]
+            hv_real = evaluation["HVreal"]
+            igd_plus_real = evaluation["IGDplus"]
             hv_bounds_check = objectives_within_hv_bounds(
                 obj,
                 f_real,
@@ -734,23 +747,20 @@ def run_experiment(
             obj = np.empty((0, problem.n_obj))
             f_real = np.empty((0, problem.n_obj))
             sur_real_mse = np.nan
-            seed_mse_test = (
-                np.nan if mse_test is None else float(mse_test)
-            )
             hv_real = np.nan
-            hv_surrogate = np.nan
             igd_plus_real = np.nan
-            igd_plus_surrogate = np.nan
             hv_bounds_check = False
             hv_real_count = 0
 
         hv_real_list.append(hv_real)
-        hv_surrogate_list.append(hv_surrogate)
         igd_plus_real_list.append(igd_plus_real)
-        igd_plus_surrogate_list.append(igd_plus_surrogate)
         hv_real_count_list.append(hv_real_count)
-        mse_test_list.append(seed_mse_test)
         sur_real_mse_list.append(sur_real_mse)
+        test_mse_message = ""
+        if report_test_mse:
+            seed_mse_test = sur_real_mse if mse_test is None else float(mse_test)
+            mse_test_list.append(seed_mse_test)
+            test_mse_message = f"MSE_test: {format_result_value(seed_mse_test)} | "
 
         if no_feasible_solution:
             max_obj = np.zeros(problem.n_obj, dtype=float)
@@ -761,11 +771,9 @@ def run_experiment(
         print(
             f"Seed {seed} | "
             f"Time: {format_result_value(end_time - start_time)}s | "
-            f"MSE_test: {format_result_value(seed_mse_test)} | "
+            f"{test_mse_message}"
             f"MSE_sur_real: {format_result_value(sur_real_mse)} | "
-            f"HV_sur: {format_result_value(hv_surrogate)} | "
             f"HV_real: {format_result_value(hv_real)} | "
-            f"IGD+_sur: {format_result_value(igd_plus_surrogate)} | "
             f"IGD+_real: {format_result_value(igd_plus_real)} | "
             f"HV_bounds_check: {'yes' if hv_bounds_check else 'no'}"
         )
@@ -784,13 +792,10 @@ def run_experiment(
             "time": end_time - start_time,
             "solution_count": hv_real_count,
             "submitted_solution_count": submitted_solution_count,
-            "mse_test": seed_mse_test,
             "mse_sur_real": sur_real_mse,
             "sur_real_mse": sur_real_mse,
-            "hv_surrogate": hv_surrogate,
             "hv_bounds_check": hv_bounds_check,
             "hv_real": hv_real,
-            "igd_plus_surrogate": igd_plus_surrogate,
             "igd_plus_real": igd_plus_real,
             "igd_plus_source": igd_plus_source,
             "hv_real_count": hv_real_count,
@@ -804,11 +809,14 @@ def run_experiment(
             "max_obj": max_obj,
             "max_f_real": max_obj_real,
         }
+        if report_test_mse:
+            detail["mse_test"] = seed_mse_test
+        if return_candidate_arrays and not no_feasible_solution:
+            detail["candidate_arrays"] = {"X": solution, "F_real": f_real, "F_surrogate": obj}
         if use_callback:
             detail.update(
                 {
                     "gen_history": callback_standard.gen_list,
-                    "hv_sur_history": callback_standard.hv_sur_list,
                     "hv_real_history": callback_standard.hv_real_list,
                 }
             )
@@ -819,9 +827,7 @@ def run_experiment(
         gc.collect()
 
     return {
-        "hv_surrogate_list": hv_surrogate_list,
         "hv_real_list": hv_real_list,
-        "igd_plus_surrogate_list": igd_plus_surrogate_list,
         "igd_plus_real_list": igd_plus_real_list,
         "hv_real_count_list": hv_real_count_list,
         "mse_test_list": mse_test_list,

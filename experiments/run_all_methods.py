@@ -32,6 +32,8 @@ from experiments.method_registry import (  # noqa: E402
     DEFAULT_DISABLED_METHODS,
     DR_METHODS,
     EBU_DR_METHODS,
+    EBU_ONLY_METHODS,
+    EBU_ONLY_SORT_METHODS,
     METHOD_REGISTRY,
     NORMAL_METHODS,
 )
@@ -49,15 +51,17 @@ METHOD_GROUPS = {
 ALL_METHODS = tuple(
     method for methods in METHOD_GROUPS.values() for method in methods
 )
-DEFAULT_METHODS = ALL_METHODS
+DEFAULT_METHODS = tuple(method for method in ALL_METHODS if method not in EBU_ONLY_SORT_METHODS)
 PRIMARY_METHOD_GROUPS = {
     "normal": NORMAL_METHODS,
     "dr": DR_METHODS,
     "ebu_dr": EBU_DR_METHODS,
+    "ebu_only": EBU_ONLY_METHODS,
 }
 PRIMARY_EXPERIMENT_METHODS = tuple(
     method for methods in PRIMARY_METHOD_GROUPS.values() for method in methods
 )
+ALL_PRIMARY_METHODS = PRIMARY_EXPERIMENT_METHODS + EBU_ONLY_SORT_METHODS
 MAIN_BASELINE_METHODS = (
     "TGPR-MO",
     "DDMOEA-GAN",
@@ -82,13 +86,14 @@ def _append_option(command, option, value):
         command.extend((option, str(value)))
 
 
-def fixed_group_main(group_name, methods, argv=None, default_output_dir=None):
+def fixed_group_main(group_name, methods, argv=None, *, optional_methods=()):
     """Run one fixed experiment family while allowing an in-family subset."""
 
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--list-methods" in argv:
-        print(f"{group_name} ({len(methods)}):")
-        for method in methods:
+        available = (*methods, *optional_methods)
+        print(f"{group_name} ({len(available)}):")
+        for method in available:
             print(f"  {method}")
         return 0
 
@@ -104,7 +109,7 @@ def fixed_group_main(group_name, methods, argv=None, default_output_dir=None):
             break
 
     if requested is not None:
-        outside_group = sorted(set(requested) - set(methods))
+        outside_group = sorted(set(requested) - set(methods) - set(optional_methods))
         if outside_group:
             raise SystemExit(
                 f"{group_name} entry does not include methods: {outside_group}"
@@ -112,12 +117,6 @@ def fixed_group_main(group_name, methods, argv=None, default_output_dir=None):
     forwarded = list(argv)
     if requested is None:
         forwarded[0:0] = ["--methods", ",".join(methods)]
-    has_output_dir = any(
-        argument == "--output-dir" or argument.startswith("--output-dir=")
-        for argument in forwarded
-    )
-    if default_output_dir is not None and not has_output_dir:
-        forwarded[2:2] = ["--output-dir", str(default_output_dir)]
     return main(forwarded)
 
 
@@ -137,6 +136,10 @@ def parse_args(argv=None):
         help="check the repository-local .venv and selected method dependencies",
     )
     parser.add_argument("--problems", help="comma-separated canonical problem names")
+    parser.add_argument(
+        "--discrete", action="store_true",
+        help="run baselines on the default Off-MOO-Bench discrete tasks",
+    )
     parser.add_argument(
         "--training-sizes",
         "--train-sizes",
@@ -174,7 +177,9 @@ def parse_args(argv=None):
         type=Path,
         default=HERE / "generative_baseline" / "config.yaml",
     )
-    parser.add_argument("--output-dir", type=Path, default=HERE / "results")
+    parser.add_argument(
+        "--output-dir", type=Path, help="defaults to output/primary_methods or output/baselines"
+    )
     parser.add_argument(
         "--subset-cache-dir", type=Path, default=HERE / "data_subsets"
     )
@@ -186,7 +191,26 @@ def parse_args(argv=None):
         "--proxy-epochs", type=int, help="generative ParetoFlow proxy epochs"
     )
     parser.add_argument("--output-size", type=int, help="generative output size")
-    parser.add_argument("--max-workers", type=int, help="main-runner worker count")
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        help=(
+            "total CPU budget (the QR runner automatically divides it between "
+            "memory-safe experiment groups and optimization processes)"
+        ),
+    )
+    parser.add_argument(
+        "--qr-max-workers",
+        type=int,
+        help="maximum concurrent memory-heavy QR experiment groups",
+    )
+    parser.add_argument(
+        "--qr-optimization-workers",
+        type=int,
+        help="one-CPU optimizer processes inside each fitted QR group",
+    )
+    parser.add_argument("--qr-oof-workers", type=int, help="concurrent QR calibration fits per group")
+    parser.add_argument("--qr-pipeline", action="store_true", help="overlap QR fitting and optimization across groups")
     parser.add_argument(
         "--retry-failed",
         action="store_true",
@@ -203,6 +227,10 @@ def parse_args(argv=None):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
         "--resume", action=argparse.BooleanOptionalAction, default=True
+    )
+    parser.add_argument(
+        "--paired-resume", action="store_true",
+        help="rerun incomplete or mixed-fit primary family cells as one shared fit",
     )
     args = parser.parse_args(argv)
 
@@ -221,13 +249,33 @@ def parse_args(argv=None):
         parser.error("at least one method is required")
 
     selected = set(args.methods)
-    uses_primary = bool(selected.intersection(PRIMARY_EXPERIMENT_METHODS))
+    uses_primary = bool(selected.intersection(ALL_PRIMARY_METHODS))
     uses_baselines = bool(selected.intersection(BASELINE_EXPERIMENT_METHODS))
     if uses_primary and uses_baselines:
         parser.error(
             "primary methods and baselines must run separately; use "
             "run_primary_methods.py and run_baselines.py"
         )
+
+    if args.discrete or args.problems:
+        from src.problem_specs import (
+            DISCRETE_BENCHMARK_PROBLEMS,
+            DISCRETE_DEFAULT_PROBLEMS,
+            canonical_problem_name,
+        )
+
+        problems = [canonical_problem_name(name) for name in (_csv(args.problems) or [])]
+        discrete_problems = set(DISCRETE_BENCHMARK_PROBLEMS)
+        if args.discrete:
+            if not uses_baselines or args.dataset_source != "official_pool":
+                parser.error("--discrete requires baseline methods and --dataset-source official_pool")
+            problems = problems or list(DISCRETE_DEFAULT_PROBLEMS)
+            unknown_problems = sorted(set(problems) - discrete_problems)
+            if unknown_problems:
+                parser.error(f"--discrete does not include problems: {unknown_problems}")
+        if discrete_problems.intersection(problems) and args.dataset_source != "official_pool":
+            parser.error("discrete problems require --dataset-source official_pool")
+        args.problems = ",".join(dict.fromkeys(problems)) or None
 
     selected_non_main = set(args.methods) & set(
         DL_MOBO_METHODS + GENERATIVE_METHODS
@@ -254,6 +302,11 @@ def parse_args(argv=None):
         if not path.is_file():
             parser.error(f"{label} configuration does not exist: {path}")
 
+    if args.output_dir is None:
+        group = "baselines" if uses_baselines else "primary_methods"
+        args.output_dir = REPO_ROOT / "output" / group
+        if args.discrete:
+            args.output_dir = REPO_ROOT / "output" / "discrete_benchmark" / group
     args.output_dir = args.output_dir.resolve()
     args.subset_cache_dir = args.subset_cache_dir.resolve()
     return args
@@ -301,8 +354,19 @@ def build_commands(args):
         _append_option(command, "--n-gen", args.n_gen)
         _append_option(command, "--pop-size", args.pop_size)
         _append_option(command, "--max-workers", args.max_workers)
+        _append_option(command, "--qr-max-workers", args.qr_max_workers)
+        _append_option(
+            command,
+            "--qr-optimization-workers",
+            args.qr_optimization_workers,
+        )
+        _append_option(command, "--qr-oof-workers", args.qr_oof_workers)
+        if args.qr_pipeline:
+            command.append("--qr-pipeline")
         if args.retry_failed:
             command.append("--retry-failed")
+        if args.paired_resume:
+            command.append("--paired-resume")
         if args.dry_run:
             command.append("--dry-run")
         commands.append(("main", command))
@@ -374,6 +438,8 @@ def main(argv=None):
             ("normal", NORMAL_METHODS),
             ("dr", DR_METHODS),
             ("ebu_dr", EBU_DR_METHODS),
+            ("ebu_only", EBU_ONLY_METHODS),
+            ("ebu_only_sort", EBU_ONLY_SORT_METHODS),
             ("baselines", BASELINE_EXPERIMENT_METHODS),
         ):
             print(f"{group} ({len(methods)}):")

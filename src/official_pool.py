@@ -10,8 +10,12 @@ from pathlib import Path
 
 import numpy as np
 
-from src.offline_moo_adapter import ensure_offline_moo_on_path
-from src.problem_specs import canonical_problem_name
+from src.offline_moo_adapter import (
+    configure_offline_moo_search_bounds,
+    ensure_offline_moo_on_path,
+    load_molecule_oracle_module,
+)
+from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS, canonical_problem_name
 
 
 OFFICIAL_TASK_NAMES = {
@@ -28,6 +32,10 @@ OFFICIAL_TASK_NAMES = {
 
 def official_task_name(problem_name):
     canonical = canonical_problem_name(problem_name)
+    if canonical in DISCRETE_BENCHMARK_PROBLEMS:
+        from src.discrete_benchmark import DISCRETE_TASK_IDS
+
+        return DISCRETE_TASK_IDS[canonical]
     try:
         return OFFICIAL_TASK_NAMES[canonical]
     except KeyError as error:
@@ -42,8 +50,17 @@ def load_official_pool(problem_name):
     ensure_offline_moo_on_path()
     import off_moo_bench
 
-    task_name = official_task_name(problem_name)
-    task = off_moo_bench.make(task_name)
+    name = canonical_problem_name(problem_name)
+    task_name = official_task_name(name)
+    if name in DISCRETE_BENCHMARK_PROBLEMS:
+        from src.discrete_benchmark import load_discrete_official_task
+
+        task = load_discrete_official_task(name)
+    else:
+        if name == "molecule":
+            load_molecule_oracle_module()
+        task = off_moo_bench.make(task_name)
+    configure_offline_moo_search_bounds(task.problem)
     arrays = {
         "X_pool": np.asarray(task.x).copy(),
         "Y_pool": np.asarray(task.y).copy(),
@@ -187,10 +204,12 @@ def load_official_subset(
     sample_size,
     offline_seed,
     all_sample_sizes,
+    *,
+    return_task=False,
 ):
     """Load one nested official subset and keep the official test pool isolated."""
 
-    _, pools = load_official_pool(problem_name)
+    task, pools = load_official_pool(problem_name)
     directory, permutation, _ = cache_official_subset_indices(
         cache_root=cache_root,
         problem_name=problem_name,
@@ -205,7 +224,7 @@ def load_official_subset(
         raise ValueError("Official subset is not a prefix of the cached permutation.")
 
     x_pool, y_pool = pools["X_pool"], pools["Y_pool"]
-    return {
+    data = {
         # The selected N-row offline dataset is the model-training dataset.
         # Every method therefore receives exactly the configured sample size.
         "X_offline": x_pool[indices].copy(),
@@ -221,9 +240,6 @@ def load_official_subset(
         # Evaluation-only fallback for tasks without a true Pareto front.  It
         # is never passed to model fitting, normalization, or optimization.
         "igd_reference_values": y_pool.copy(),
-        "igd_reference_source": np.asarray(
-            "official_training_pool_non_dominated_front"
-        ),
         "offline_indices": np.asarray(indices, dtype=np.int64),
         "offline_seed": np.asarray(int(offline_seed)),
         "model_seed": np.asarray(int(offline_seed)),
@@ -232,3 +248,4 @@ def load_official_subset(
         "test_size": np.asarray(len(pools["X_test"])),
         "dataset_source": np.asarray("official_pool"),
     }
+    return (task, data) if return_task else data

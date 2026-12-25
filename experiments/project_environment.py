@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from typing import Iterable
 
+from experiments.method_registry import EBU_ONLY_SORT_METHODS
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PROJECT_VENV = REPO_ROOT / ".venv"
@@ -32,6 +34,11 @@ MOLECULE_MODULES = {
     "Chemprop (required by Molecule)": "chemprop",
 }
 
+NAS_MODULES = {
+    "EvoXBench (required by the MO-NAS problems)": "evoxbench",
+}
+NAS_PROBLEM_PREFIXES = ("c10mop", "in1kmop", "nasbench201")
+
 PINNED_VERSIONS = {
     "numpy": "1.26.4",
     "pandas": "2.2.3",
@@ -51,6 +58,7 @@ PINNED_VERSIONS = {
     "pyro-ppl": "1.9.1",
     "rdkit": "2023.9.4",
     "chemprop": "1.6.1",
+    "evoxbench": "1.0.3",
     "autogluon.tabular": "1.2.0",
     "xgboost": "2.1.3",
 }
@@ -74,6 +82,7 @@ MODULE_DISTRIBUTIONS = {
     "pyro": "pyro-ppl",
     "rdkit": "rdkit",
     "chemprop": "chemprop",
+    "evoxbench": "evoxbench",
     "autogluon.tabular": "autogluon.tabular",
     "xgboost": "xgboost",
 }
@@ -125,6 +134,10 @@ METHOD_MODULES = {
     "PCD": {"PyTorch": "torch"},
     "ParetoFlow": {"PyTorch": "torch"},
 }
+METHOD_MODULES.update({
+    method: METHOD_MODULES[method.rsplit(" + ", 1)[0]]
+    for method in EBU_ONLY_SORT_METHODS
+})
 
 
 def project_python(*, require_exists: bool = True) -> Path:
@@ -175,6 +188,19 @@ def _includes_molecule(problems: Iterable[str] | str | None) -> bool:
     )
 
 
+def _includes_nas(problems: Iterable[str] | str | None) -> bool:
+    if problems is None:
+        return False
+    if isinstance(problems, str):
+        problems = problems.split(",")
+    from src.problem_specs import canonical_problem_name
+
+    return any(
+        canonical_problem_name(problem).startswith(NAS_PROBLEM_PREFIXES)
+        for problem in problems
+    )
+
+
 def environment_issues(
     methods: Iterable[str], problems: Iterable[str] | str | None = None
 ) -> list[str]:
@@ -196,6 +222,8 @@ def environment_issues(
     required = dict(BASE_MODULES)
     if _includes_molecule(problems):
         required.update(MOLECULE_MODULES)
+    if _includes_nas(problems):
+        required.update(NAS_MODULES)
     for method in methods:
         required.update(METHOD_MODULES.get(method, {}))
     missing = sorted(label for label, module in required.items() if not _module_available(module))

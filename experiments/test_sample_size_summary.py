@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 import warnings
@@ -9,7 +10,7 @@ import pandas as pd
 
 from experiments.sample_size_summary import summarize
 from experiments.sample_size_common import current_protocol_version
-from experiments.DL_MOBO_baseline import PROTOCOL_VERSION as DL_PROTOCOL_VERSION
+from experiments.DL_MOBO_baseline.core import current_protocol_version as dl_protocol_version
 from experiments.generative_baseline import (
     PROTOCOL_VERSION as GENERATIVE_PROTOCOL_VERSION,
 )
@@ -27,7 +28,9 @@ def _row(method, **overrides):
         "MSEpre": 1.0,
         "MSEsur_real": 1.0,
         "HVreal": 1.0,
+        "hv_reference_point_normalized": "[1.1, 1.1]",
         "IGDplus": 1.0,
+        "igdplus_reference_source": "problem_pareto_front",
         "status": "success",
     }
     row.update(overrides)
@@ -35,6 +38,76 @@ def _row(method, **overrides):
 
 
 class CombinedSummaryTests(unittest.TestCase):
+    def test_summary_uses_portable_manifest_and_official_defaults(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            custom, official = root / "custom", root / "official"
+            (custom / "csv").mkdir(parents=True)
+            official.mkdir()
+            settings = {"ebu_dr": {"n_folds": 2}}
+            (custom / "experiment_manifest.json").write_text(json.dumps({
+                "config": "/unavailable/config.yaml", "method_settings": settings,
+            }))
+            method = "GPR-RBF + NSGA-II + EBU-DR"
+            primary_row = _row(method, protocol_version=current_protocol_version(
+                "official_pool", method, method_settings=settings,
+            ))
+            primary_row.pop("MSEpre")
+            pd.DataFrame([primary_row]).to_csv(custom / "csv" / "results_gpr_rbf_ebu_dr.csv", index=False)
+            baseline = "DDMOEA-GAN"
+            pd.DataFrame([_row(baseline, protocol_version=current_protocol_version(
+                "official_pool", baseline, method_settings={},
+            ))]).to_csv(official / "uncertainty_aware_baselines.csv", index=False)
+
+            lhs, problem, _, _ = summarize([custom, official], root / "summary", write_plots=False)
+            self.assertEqual(
+                {path.name for path in (root / "summary" / "csv").glob("*.csv")},
+                {"protocol_inventory.csv", "failed_runs.csv", "stale_protocol_rows.csv"},
+            )
+            self.assertEqual(set(lhs["method"]), {method, baseline})
+            self.assertEqual(problem.loc[problem["metric"] == "MSEpre", "method"].tolist(), [baseline])
+            lhs, problem, _, _ = summarize(custom, root / "primary-summary", write_plots=False)
+            self.assertNotIn("MSEpre", lhs.columns)
+            self.assertEqual(set(problem["metric"]), {"HVreal", "IGDplus", "MSEsur_real"})
+            with self.assertWarnsRegex(RuntimeWarning, "Excluded 1 rows"):
+                lhs, problem, ranks, _ = summarize(
+                    custom, root / "stale", write_plots=False, method_settings={},
+                )
+            self.assertTrue(lhs.empty and problem.empty and ranks.empty)
+
+    def test_igd_ranks_use_only_shared_seed_pairs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = [
+                _row("A", opt_seed=1, IGDplus=0.1),
+                _row("B", opt_seed=2, IGDplus=0.5),
+            ]
+            path = root / "results_fixture.csv"
+            pd.DataFrame(rows).to_csv(path, index=False)
+            _, _, ranks, _ = summarize(root, root / "disjoint", write_plots=False)
+            self.assertNotIn("IGDplus", set(ranks["metric"]))
+
+            rows.extend([_row("A", opt_seed=3, IGDplus=0.8), _row("B", opt_seed=3, IGDplus=0.6)])
+            pd.DataFrame(rows).to_csv(path, index=False)
+            _, _, ranks, _ = summarize(root, root / "paired", write_plots=False)
+            igd_ranks = ranks.loc[ranks["metric"] == "IGDplus"].set_index("method")["average_rank"]
+            self.assertEqual(igd_ranks.to_dict(), {"A": 2.0, "B": 1.0})
+
+    def test_old_hv_is_excluded_without_discarding_other_metrics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = [
+                _row("A", HVreal=0.4),
+                _row("B", HVreal=99.0, hv_reference_point_normalized="[1.0, 1.0]"),
+            ]
+            pd.DataFrame(rows).to_csv(root / "results_fixture.csv", index=False)
+            with self.assertWarnsRegex(RuntimeWarning, "Excluded 1 HV values"):
+                _, problem, ranks, _ = summarize(root, root / "summary", write_plots=False)
+            self.assertNotIn("HVreal", set(ranks["metric"]))
+            values = problem.set_index(["method", "metric"])["overall_mean"]
+            self.assertTrue(pd.isna(values["B", "HVreal"]))
+            self.assertEqual(values["B", "IGDplus"], 1.0)
+
     def test_primary_dl_and_generative_columns_are_merged(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -60,7 +133,7 @@ class CombinedSummaryTests(unittest.TestCase):
                 [
                     _row(
                         "End2End-Vallina",
-                        protocol_version=DL_PROTOCOL_VERSION,
+                        protocol_version=dl_protocol_version("End2End-Vallina", "zdt1"),
                         configured_n_gen=100,
                         configured_pop_size=100,
                     )

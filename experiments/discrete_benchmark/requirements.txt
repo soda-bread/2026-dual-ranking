@@ -1,0 +1,13 @@
+# Oracle dependencies installed on top of the experiment environment.
+# Regex, ZINC and RFP:
+biopython==1.83
+cachetools==5.5.2
+omegaconf==2.3.0
+python-Levenshtein==0.12.2
+selfies==2.0.0
+rdkit==2023.9.4
+deepchem==2.8.0
+transformers==4.40.2
+# MO-NAS (the version pinned by lamda-bbo/offline-moo); also needs the EvoXBench
+# database and data archives described in README.md:
+evoxbench==1.0.3

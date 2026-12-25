@@ -5,7 +5,7 @@ from pathlib import Path
 
 EXP1_METRICS_SUMMARY_FILENAME = "result_exp1_metrics_summary.txt"
 EXP1_METRICS_SUMMARY_CSV_FILENAME = "result_exp1_metrics_summary.csv"
-EXP1_REQUESTED_METRICS = ("MSE_test", "MSE_sur_real", "HV_sur", "HV_real")
+EXP1_REQUESTED_METRICS = ("MSE_test", "MSE_sur_real", "HV_real")
 
 
 def _format_summary_float(value, digits=3):
@@ -74,9 +74,6 @@ def build_exp1_metrics_summary_table(
                     )
                 )
             )
-            row[(problem_name, "HV_sur")] = _format_summary_float(
-                _nanmean_or_nan(results["hv_surrogate_list"])
-            )
             row[(problem_name, "HV_real")] = _format_summary_float(
                 _nanmean_or_nan(results["hv_real_list"])
             )
@@ -89,19 +86,15 @@ def build_exp1_metrics_summary_table(
 
 
 def _append_compact_summary_csv(table, csv_path, timestamp):
+    from experiments.result_recording import append_csv_rows
+
     csv_table = table.copy()
     csv_table.columns = [
         first if not second else f"{first}_{second}"
         for first, second in csv_table.columns.to_flat_index()
     ]
     csv_table.insert(0, "timestamp", timestamp)
-    csv_path = Path(csv_path)
-    csv_table.to_csv(
-        csv_path,
-        mode="a",
-        header=not csv_path.exists(),
-        index=False,
-    )
+    append_csv_rows(csv_path, csv_table.columns, csv_table.to_dict("records"), keep_other_fields=True)
 
 
 def append_compact_summary_outputs(table, title, txt_path, csv_path):

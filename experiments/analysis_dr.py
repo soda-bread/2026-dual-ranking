@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Create paired normal/DR/EBU-DR comparison tables from primary results."""
+"""Create paired primary comparisons, including the EBU-only ablation."""
 
 from __future__ import annotations
 
 import argparse
-import glob
-import json
 import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -18,10 +17,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from experiments.method_registry import METHOD_REGISTRY  # noqa: E402
-from experiments.sample_size_common import (  # noqa: E402
-    configure_method_settings,
-    current_protocol_version,
-    load_config_file,
+from experiments.result_recording import LEGACY_SURROGATE_METRIC_FIELDS  # noqa: E402
+from experiments.sample_size_common import PRIMARY_CATEGORIES  # noqa: E402
+from experiments.sample_size_summary import (  # noqa: E402
+    current_hv_mask,
+    current_igd_plus_mask,
+    read_result_frame,
+    result_paths,
 )
 
 
@@ -70,26 +72,12 @@ def _one_sided_wilcoxon(improvements):
 
 
 def _load_results(results_dir):
-    results_dir = Path(results_dir)
-    manifest_path = results_dir / "experiment_manifest.json"
-    if manifest_path.is_file():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        config_path = Path(str(manifest.get("config") or ""))
-        if config_path.is_file():
-            configure_method_settings(load_config_file(config_path))
-    patterns = (
-        str(results_dir / "csv" / "exp*_results.csv"),
-        str(results_dir / "csv" / "surrogate_*_results.csv"),
-        str(results_dir / "csv" / "*_NSGA-II_results.csv"),
-        str(results_dir / "csv" / "results_*.csv"),
-        str(results_dir / "exp*_results.csv"),
-    )
-    files = sorted({path for pattern in patterns for path in glob.glob(pattern)})
+    files = sorted(result_paths(results_dir, include_combined_baselines=False))
     if not files:
         raise FileNotFoundError(
             f"No primary or baseline result CSV files under {results_dir}"
         )
-    frame = pd.concat((pd.read_csv(path) for path in files), ignore_index=True)
+    frame = pd.concat((read_result_frame(path) for path in files), ignore_index=True)
     frame = frame.loc[frame["status"].astype(str).str.lower() == "success"].copy()
     frame["family"] = frame["method"].map(
         lambda name: METHOD_REGISTRY[name].family if name in METHOD_REGISTRY else None
@@ -97,25 +85,23 @@ def _load_results(results_dir):
     frame["category"] = frame["method"].map(
         lambda name: METHOD_REGISTRY[name].category if name in METHOD_REGISTRY else None
     )
-    frame = frame.loc[frame["category"].isin({"normal", "dr", "ebu_dr"})]
-    expected_protocol = frame.apply(
-        lambda row: current_protocol_version(row["dataset_source"], row["method"]),
-        axis=1,
-    )
-    frame = frame.loc[frame["protocol_version"].astype(str) == expected_protocol]
+    frame = frame.loc[frame["category"].isin(PRIMARY_CATEGORIES)]
+    frame = frame.loc[frame["protocol_version"].astype(str) == frame["expected_protocol_version"]]
     # Resume can leave historical rows in place. For an identical experiment
     # identity, the most recently appended successful row is authoritative.
-    frame["_row_order"] = np.arange(len(frame))
-    frame = frame.sort_values("_row_order").drop_duplicates(
+    return frame.drop(columns=["result_source", "expected_protocol_version"]).drop_duplicates(
         [*PAIR_KEYS, "family", "category"], keep="last"
     )
-    return frame
 
 
 def analyze(results, metric, controls):
-    if metric not in results:
+    if metric not in results or metric in LEGACY_SURROGATE_METRIC_FIELDS:
         raise ValueError(f"Result column is missing: {metric}")
     results = results.copy()
+    if metric == "IGDplus":
+        results = results.loc[current_igd_plus_mask(results)].copy()
+    if metric in MAXIMIZE_METRICS:
+        results = results.loc[current_hv_mask(results)].copy()
     results[metric] = pd.to_numeric(results[metric], errors="coerce")
     results = results.loc[np.isfinite(results[metric])]
     maximize = metric in MAXIMIZE_METRICS
@@ -136,6 +122,24 @@ def analyze(results, metric, controls):
             suffixes=("_target", "_control"),
             validate="one_to_one",
         )
+        if control != "ctrl_duplicate":
+            mismatch = pd.Series(False, index=paired.index)
+            if "surrogate_fit_id_target" in paired:
+                target_fit = paired["surrogate_fit_id_target"].fillna("")
+                control_fit = paired["surrogate_fit_id_control"].fillna("")
+                mismatch |= target_fit.ne(control_fit)
+            if "MSEpre_target" in paired:
+                target_mse = pd.to_numeric(paired["MSEpre_target"], errors="coerce")
+                control_mse = pd.to_numeric(paired["MSEpre_control"], errors="coerce")
+                mismatch |= target_mse.notna() & control_mse.notna() & ~np.isclose(
+                    target_mse, control_mse, rtol=1e-10, atol=0.0,
+                )
+            if mismatch.any():
+                warnings.warn(
+                    f"Excluded {int(mismatch.sum())} {control} pairs with different surrogate fits.",
+                    RuntimeWarning,
+                )
+                paired = paired.loc[~mismatch].copy()
         if control == "ctrl_duplicate":
             paired[f"{metric}_control"] = paired[f"{metric}_target"]
         raw_difference = (
@@ -182,18 +186,18 @@ def main(argv=None):
     parser.add_argument(
         "--results-dir",
         type=Path,
-        default=Path(__file__).resolve().parent / "results_primary_methods",
+        default=REPO_ROOT / "output" / "primary_methods",
     )
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--metric", default="HVreal")
     parser.add_argument(
         "--controls",
         default="normal,dr,ctrl_duplicate",
-        help="comma-separated controls: normal, dr, ctrl_duplicate",
+        help="comma-separated controls: normal, dr, ebu_only, ebu_only_sort, ctrl_duplicate",
     )
     args = parser.parse_args(argv)
     controls = tuple(value.strip() for value in args.controls.split(",") if value.strip())
-    unknown = sorted(set(controls) - {"normal", "dr", "ctrl_duplicate"})
+    unknown = sorted(set(controls) - (PRIMARY_CATEGORIES - {"ebu_dr"}) - {"ctrl_duplicate"})
     if unknown:
         parser.error(f"unknown controls: {unknown}")
     output_dir = args.output_dir or args.results_dir / "dr_analysis"

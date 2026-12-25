@@ -73,11 +73,17 @@ mobo:
   train_gp_data_size: 256
   # Small-data safeguard for upstream's 1.1*nadir reference point.
   ensure_dominated_reference: true
-  mc_samples: 128
-  raw_samples: 256
-  num_restarts: 10
-  batch_limit: 10
-  maxiter: 200
+  # Produce the common 100-solution output in joint qNEHVI chunks instead of
+  # 100 sequential q=1 optimizations. Selected chunks become X_pending before
+  # the next chunk is optimized.
+  acquisition_batch_size: 10
+  sequential: false
+  prune_baseline: true
+  mc_samples: 32
+  raw_samples: 64
+  num_restarts: 4
+  batch_limit: 4
+  maxiter: 75
 
-output_dir: results
+output_dir: ../../output/standalone/dl_mobo
 subset_cache_dir: ../data_subsets
