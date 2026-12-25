@@ -3,6 +3,11 @@
 from dataclasses import dataclass
 
 
+# The reference entry of Off-MOO-Bench: the best solutions already in the
+# offline data.  It is scored by experiments/d_best.py and is not a method.
+D_BEST_METHOD = "D(best)"
+
+
 @dataclass(frozen=True)
 class MethodSpec:
     name: str

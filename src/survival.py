@@ -16,7 +16,11 @@ from pymoo.util.misc import intersect
 from pymoo.util.nds.non_dominated_sorting import NonDominatedSorting
 from pymoo.util.randomized_argsort import randomized_argsort
 
-from src.metrics import normalize_objectives, normalized_hv_reference_point
+from src.metrics import normalize_objectives
+
+# Reference point of the SMS-EMOA hypervolume selection, in the objective
+# space normalized by the current survival pool.
+_SMS_EMOA_REFERENCE = 1.1
 
 
 def _rank_and_crowd(
@@ -304,7 +308,7 @@ class Survival_sms_emoa(Survival):
                 values[:, varying] = normalize_objectives(
                     raw_front[:, varying], obj_min[varying], obj_max[varying],
                 )
-                ref_point = normalized_hv_reference_point(raw.shape[1])
+                ref_point = np.full(raw.shape[1], _SMS_EMOA_REFERENCE)
                 while len(front) > remaining:
                     # A hybrid front may contain dominated points in the raw space.
                     index = hv_contributions(values, ref=ref_point, ignore_dominated=False).argmin()

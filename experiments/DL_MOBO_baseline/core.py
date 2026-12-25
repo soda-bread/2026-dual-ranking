@@ -48,11 +48,11 @@ RESULT_FIELDS = (
     "MSEpre",
     "MSEsur_real",
     "HVreal",
-    "IGDplus",
+    "HVreal_75th",
+    "HVreal_50th",
     "objective_min",
     "objective_max",
     "hv_reference_point_normalized",
-    "igdplus_reference_source",
     "submitted_solution_count",
     "number_of_feasible_solutions",
     "optimizer_generation_count",
@@ -802,7 +802,6 @@ def evaluate_candidates(
 
     metrics = candidate_metric_context(
         problem_name, task.problem, data["metric_reference_values"],
-        fallback_reference_values=data.get("igd_reference_values"),
     )
     evaluation = evaluate_final_candidates(
         task.problem, candidates, metrics, surrogate_y=predictor.predict(candidates),
@@ -1116,7 +1115,8 @@ def run_group(
                 {
                     "MSEsur_real": evaluation["MSEsur_real"],
                     "HVreal": evaluation["HVreal"],
-                    "IGDplus": evaluation["IGDplus"],
+                    "HVreal_75th": evaluation["HVreal_75th"],
+                    "HVreal_50th": evaluation["HVreal_50th"],
                     "objective_min": json.dumps(
                         evaluation["objective_min"].tolist()
                     ),
@@ -1126,7 +1126,6 @@ def run_group(
                     "hv_reference_point_normalized": json.dumps(
                         evaluation["normalized_ref"].tolist()
                     ),
-                    "igdplus_reference_source": evaluation["igd_source"],
                     "submitted_solution_count": int(len(candidates)),
                     "number_of_feasible_solutions": int(
                         len(evaluation["candidates"])

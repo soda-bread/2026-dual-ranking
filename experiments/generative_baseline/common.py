@@ -25,9 +25,9 @@ RESULT_FIELDS = (
     "configuration_hash", "training_size", "offline_sample_size", "fit_size",
     "test_size", "offline_seed", "model_seed", "opt_seed",
     "subset_indices_hash", "configured_output_size", "MSEpre", "MSEsur_real",
-    "HVreal", "IGDplus", "objective_min",
+    "HVreal", "HVreal_75th", "HVreal_50th", "objective_min",
     "objective_max", "hv_reference_point_normalized",
-    "igdplus_reference_source", "submitted_solution_count",
+    "submitted_solution_count",
     "number_of_feasible_solutions", "runtime_training", "runtime_generation",
     "epochs_trained", "training_steps", "best_validation_loss",
     "candidate_file", "status", "error_message",
@@ -312,7 +312,6 @@ def evaluate_candidates(problem_name, task, data, candidates, surrogate_y=None):
 
     metrics = candidate_metric_context(
         problem_name, task.problem, data["metric_reference_values"],
-        fallback_reference_values=data.get("igd_reference_values"),
     )
     evaluation = evaluate_final_candidates(
         task.problem, candidates, metrics, surrogate_y=surrogate_y,
@@ -406,11 +405,11 @@ def complete_row(row, evaluation, training_time, generation_time, candidate_path
         "MSEpre": mse_pre,
         "MSEsur_real": evaluation["MSEsur_real"],
         "HVreal": evaluation["HVreal"],
-        "IGDplus": evaluation["IGDplus"],
+        "HVreal_75th": evaluation["HVreal_75th"],
+        "HVreal_50th": evaluation["HVreal_50th"],
         "objective_min": json.dumps(evaluation["objective_min"].tolist()),
         "objective_max": json.dumps(evaluation["objective_max"].tolist()),
         "hv_reference_point_normalized": json.dumps(evaluation["normalized_ref"].tolist()),
-        "igdplus_reference_source": evaluation["igd_source"],
         "submitted_solution_count": int(row["configured_output_size"]),
         "number_of_feasible_solutions": int(len(evaluation["candidates"])),
         "runtime_training": float(training_time),

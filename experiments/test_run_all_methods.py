@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,7 +10,12 @@ from experiments import run_all_methods, run_baselines
 from experiments import run_primary_methods
 from experiments import project_environment
 from experiments.project_environment import PROJECT_PYTHON
-from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS, DISCRETE_DEFAULT_PROBLEMS
+from experiments.method_registry import D_BEST_METHOD
+from src.problem_specs import (
+    DISCRETE_BENCHMARK_PROBLEMS,
+    DISCRETE_DEFAULT_PROBLEMS,
+    get_nadir_point,
+)
 
 
 class UnifiedDispatcherTest(unittest.TestCase):
@@ -163,18 +169,41 @@ class UnifiedDispatcherTest(unittest.TestCase):
         for _, command in run_all_methods.build_commands(args):
             self.assertEqual(command[0], str(PROJECT_PYTHON))
 
+    def test_d_best_is_a_reference_entry_scored_with_the_baselines(self):
+        self.assertEqual(run_all_methods.REFERENCE_ENTRIES, (D_BEST_METHOD,))
+        self.assertNotIn(D_BEST_METHOD, run_all_methods.ALL_METHODS)
+        args = run_all_methods.parse_args(
+            ["--methods", f"{D_BEST_METHOD},PCD", "--problems", "zdt1", "--n-gen", "7", "--dry-run"]
+        )
+        self.assertEqual(args.output_dir, run_all_methods.REPO_ROOT / "output" / "baselines")
+        commands = run_all_methods.build_commands(args)
+        # The reference only reads the offline data, so it is scored first.
+        self.assertEqual([group for group, _ in commands], ["d_best", "generative"])
+        command = commands[0][1]
+        self.assertEqual(Path(command[1]).name, "d_best.py")
+        self.assertEqual(command[command.index("--problems") + 1], "zdt1")
+        self.assertEqual(command[command.index("--n-gen") + 1], "7")
+        self.assertIn("--dry-run", command)
+        with self.assertRaises(SystemExit):
+            run_all_methods.parse_args(["--methods", f"{D_BEST_METHOD},GPR-RBF + NSGA-II", "--dry-run"])
+        with self.assertRaises(SystemExit):
+            run_all_methods.parse_args(["--methods", D_BEST_METHOD, "--dataset-source", "lhs"])
+
     @patch("experiments.run_all_methods.main", return_value=0)
-    def test_discrete_baselines_forward_the_default_tasks_to_three_runners(self, unified_main):
+    def test_discrete_baselines_forward_the_default_tasks_to_every_runner(self, unified_main):
         run_baselines.main(["--discrete", "--dry-run"])
         args = run_all_methods.parse_args(unified_main.call_args.args[0])
-        self.assertEqual(args.methods, list(run_all_methods.BASELINE_EXPERIMENT_METHODS))
+        self.assertEqual(
+            args.methods,
+            [*run_all_methods.BASELINE_EXPERIMENT_METHODS, *run_all_methods.REFERENCE_ENTRIES],
+        )
         self.assertEqual(args.problems, ",".join(DISCRETE_DEFAULT_PROBLEMS))
         # RFP has no shipped oracle, so only an explicit request selects it.
         self.assertEqual(set(DISCRETE_BENCHMARK_PROBLEMS) - set(DISCRETE_DEFAULT_PROBLEMS), {"rfp"})
         self.assertEqual(len(DISCRETE_DEFAULT_PROBLEMS), 27)
         self.assertEqual(args.output_dir, run_all_methods.REPO_ROOT / "output/discrete_benchmark/baselines")
         commands = dict(run_all_methods.build_commands(args))
-        self.assertEqual(set(commands), {"main", "dl_mobo", "generative"})
+        self.assertEqual(set(commands), {"d_best", "main", "dl_mobo", "generative"})
         for group, command in commands.items():
             self.assertEqual(command[command.index("--problems") + 1], args.problems)
             size_option = "--train-sizes" if group == "main" else "--training-sizes"
@@ -184,6 +213,7 @@ class UnifiedDispatcherTest(unittest.TestCase):
         from experiments.DL_MOBO_baseline import core as dl
         from experiments.generative_baseline import common as generative
 
+        nadir = get_nadir_point("bitsp20")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for runner, method, settings in (
@@ -202,8 +232,10 @@ class UnifiedDispatcherTest(unittest.TestCase):
                         "training_size": 100,
                         "offline_seed": 1,
                         "opt_seed": 1,
-                        "hv_reference_point_normalized": "[1.1, 1.1]",
-                        "igdplus_reference_source": "problem_pareto_front",
+                        # Bounds that put the nadir point at one.
+                        "objective_min": json.dumps((nadir - 1.0).tolist()),
+                        "objective_max": json.dumps(nadir.tolist()),
+                        "hv_reference_point_normalized": "[2.2, 2.2]",
                         "candidate_file": archive.name,
                         "status": "success",
                     }

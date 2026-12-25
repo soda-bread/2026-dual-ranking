@@ -13,7 +13,10 @@ import numpy as np
 import pandas as pd
 
 
-METRICS = ("MSEpre", "MSEsur_real", "HVreal", "IGDplus")
+# HV of a whole returned set, and of what is left after its best 25% and 50%
+# are removed (the 100th, 75th and 50th percentile of Off-MOO-Bench).
+HV_METRICS = ("HVreal", "HVreal_75th", "HVreal_50th")
+METRICS = ("MSEpre", "MSEsur_real", *HV_METRICS)
 RANK_SETTING_KEYS = ["dataset_source", "configured_n_gen", "configured_pop_size", "training_size"]
 PROBLEM_KEYS = [*RANK_SETTING_KEYS[:-1], "problem", "method", "training_size"]
 EXPERIMENTS_DIR = Path(__file__).resolve().parent
@@ -21,23 +24,20 @@ if str(EXPERIMENTS_DIR.parent) not in sys.path:
     sys.path.insert(0, str(EXPERIMENTS_DIR.parent))
 
 
-def current_igd_plus_mask(frame):
-    from src.metrics import igd_plus_reference_is_current
-
-    sources = frame.get("igdplus_reference_source", pd.Series("", index=frame.index))
-    return pd.Series(
-        [igd_plus_reference_is_current(problem, source) for problem, source in zip(frame["problem"], sources)],
-        index=frame.index,
-        dtype=bool,
-    )
-
-
 def current_hv_mask(frame):
+    """Rows whose HV used the Off-MOO-Bench reference for their recorded bounds."""
     from src.metrics import hv_reference_is_current
 
-    references = frame.get("hv_reference_point_normalized", pd.Series("", index=frame.index))
+    empty = pd.Series("", index=frame.index)
+    columns = (
+        frame.get(name, empty)
+        for name in ("hv_reference_point_normalized", "objective_min", "objective_max")
+    )
     return pd.Series(
-        [hv_reference_is_current(problem, reference) for problem, reference in zip(frame["problem"], references)],
+        [
+            hv_reference_is_current(problem, reference, lower, upper)
+            for problem, reference, lower, upper in zip(frame["problem"], *columns)
+        ],
         index=frame.index,
         dtype=bool,
     )
@@ -56,7 +56,12 @@ def _expected_protocol_version(method, dataset_source, problem, method_settings=
 
     method = str(method)
     dataset_source = str(dataset_source)
-    from experiments.method_registry import ALL_METHOD_SPECS
+    from experiments.method_registry import ALL_METHOD_SPECS, D_BEST_METHOD
+
+    if method == D_BEST_METHOD:
+        from experiments.d_best import PROTOCOL_VERSION
+
+        return PROTOCOL_VERSION
 
     if method in ALL_METHOD_SPECS:
         from experiments.sample_size_common import current_protocol_version
@@ -114,10 +119,10 @@ def result_paths(input_dirs, *, include_combined_baselines=True):
 
 
 def read_result_frame(path, method_settings=None):
-    from experiments.result_recording import LEGACY_SURROGATE_METRIC_FIELDS
+    from experiments.result_recording import LEGACY_METRIC_FIELDS
     from experiments.sample_size_common import load_run_method_settings
 
-    frame = pd.read_csv(path).drop(columns=list(LEGACY_SURROGATE_METRIC_FIELDS), errors="ignore")
+    frame = pd.read_csv(path).drop(columns=list(LEGACY_METRIC_FIELDS), errors="ignore")
     frame["result_source"] = path.name
     if "lhs_seed" not in frame.columns:
         frame["lhs_seed"] = frame.get("offline_seed")
@@ -144,6 +149,41 @@ def read_result_frame(path, method_settings=None):
         for method, source, problem in zip(frame["method"], frame["dataset_source"], frame["problem"])
     ]
     return frame
+
+
+def generation_curves(successful):
+    """Recorded generation metrics, averaged per method, problem and training size.
+
+    Primary runs record the metrics of generations 1, 10, 20, ... in one JSON
+    column.  This is the long table for plots: one row per generation, with the
+    optimizer mean inside each offline dataset averaged over the datasets.
+    """
+    from src.generation_history import HISTORY_COLUMN, history_from_json
+
+    names = ("MSEsur_real", *HV_METRICS)
+    keys = [*PROBLEM_KEYS, "lhs_seed"]
+    columns = [*PROBLEM_KEYS, "generation", "offline_seeds", *names]
+    if HISTORY_COLUMN not in successful.columns:
+        return pd.DataFrame(columns=columns)
+    records = []
+    for row in successful[[*keys, HISTORY_COLUMN]].itertuples(index=False):
+        history = history_from_json(row[-1])
+        if history is None:
+            continue
+        for index, generation in enumerate(history["generation"]):
+            records.append((
+                *row[:-1], int(generation),
+                *(history[name][index] if name in history else None for name in names),
+            ))
+    if not records:
+        return pd.DataFrame(columns=columns)
+    runs = pd.DataFrame.from_records(records, columns=[*keys, "generation", *names])
+    runs[list(names)] = runs[list(names)].apply(pd.to_numeric, errors="coerce")
+    per_dataset = runs.groupby([*keys, "generation"], as_index=False)[list(names)].mean()
+    grouped = per_dataset.groupby([*PROBLEM_KEYS, "generation"])
+    curves = grouped[list(names)].mean()
+    curves.insert(0, "offline_seeds", grouped["lhs_seed"].nunique())
+    return curves.reset_index()[columns]
 
 
 def _paired_metric_means(successful, latest, metric):
@@ -246,21 +286,17 @@ def summarize(
     for metric in metrics:
         successful[metric] = pd.to_numeric(successful[metric], errors="coerce")
 
-    stale_igd = ~current_igd_plus_mask(successful)
-    if stale_igd.any():
-        warnings.warn(
-            f"Excluded {int(stale_igd.sum())} IGD+ values from older reference fronts.",
-            RuntimeWarning,
-        )
-        successful.loc[stale_igd, "IGDplus"] = np.nan
-
     stale_hv = ~current_hv_mask(successful)
     if stale_hv.any():
         warnings.warn(
-            f"Excluded {int(stale_hv.sum())} HV values without the current normalized reference point.",
+            f"Excluded {int(stale_hv.sum())} HV values without the Off-MOO-Bench reference point.",
             RuntimeWarning,
         )
-        successful.loc[stale_hv, "HVreal"] = np.nan
+        successful.loc[stale_hv, [name for name in HV_METRICS if name in metrics]] = np.nan
+
+    curves = generation_curves(successful.loc[~stale_hv])
+    if not curves.empty:
+        curves.to_csv(csv_output_dir / "generation_curves.csv", index=False)
 
     # Stage 1: optimizer variability within each LHS dataset.
     lhs = successful.groupby([*PROBLEM_KEYS, "lhs_seed"], as_index=False).agg(
@@ -269,10 +305,11 @@ def summarize(
         optimization_runs=("opt_seed", "nunique"),
         MSEsur_real_opt_mean=("MSEsur_real", "mean"),
         MSEsur_real_opt_std=("MSEsur_real", "std"),
-        HVreal_opt_mean=("HVreal", "mean"),
-        HVreal_opt_std=("HVreal", "std"),
-        IGDplus_opt_mean=("IGDplus", "mean"),
-        IGDplus_opt_std=("IGDplus", "std"),
+        **{
+            f"{name}_opt_{statistic}": (name, statistic)
+            for name in HV_METRICS if name in metrics
+            for statistic in ("mean", "std")
+        },
         **({"MSEpre": ("MSEpre", "first")} if "MSEpre" in metrics else {}),
     )
 
@@ -283,13 +320,13 @@ def summarize(
         for metric, column in (
             ("MSEpre", "MSEpre"),
             ("MSEsur_real", "MSEsur_real_opt_mean"),
-            ("HVreal", "HVreal_opt_mean"),
-            ("IGDplus", "IGDplus_opt_mean"),
+            *((name, f"{name}_opt_mean") for name in HV_METRICS),
         ):
             if metric not in metrics:
                 continue
             values = group[column].dropna().to_numpy(float)
-            if metric == "MSEpre" and not len(values):
+            # D(best) has no surrogate, and primary methods record no MSEpre.
+            if metric not in HV_METRICS and not len(values):
                 continue
             low, high = bootstrap_ci(values)
             records.append({
@@ -311,14 +348,14 @@ def summarize(
     )
 
     rank_columns = [*PROBLEM_KEYS, "metric", "overall_mean"]
-    paired_metrics = ("HVreal", "IGDplus")
+    paired_metrics = tuple(name for name in HV_METRICS if name in metrics)
     ranking_rows = pd.concat([
         problem_summary.loc[~problem_summary["metric"].isin(paired_metrics), rank_columns],
         *(_paired_metric_means(successful, latest, metric) for metric in paired_metrics),
     ], ignore_index=True)
     ranks = []
     for (source, n_gen, pop_size, size, metric), group in ranking_rows.groupby([*RANK_SETTING_KEYS, "metric"]):
-        ascending = metric != "HVreal"
+        ascending = metric not in HV_METRICS
         ranked = group.dropna(subset=["overall_mean"]).copy()
         ranked["rank"] = ranked.groupby("problem")["overall_mean"].rank(
             ascending=ascending, method="average")
@@ -395,8 +432,9 @@ def main(argv=None):
         method_settings = load_config_file(args.config)
     lhs, problem, ranks, failed = summarize(inputs, output, method_settings=method_settings)
     print(f"Computed {len(lhs)} LHS summaries, {len(problem)} method/problem summaries "
-          f"and {len(ranks)} average ranks. Wrote protocol inventory, stale rows "
-          f"and {len(failed)} failed runs to {output / 'csv'}.")
+          f"and {len(ranks)} average ranks. Wrote protocol inventory, stale rows, "
+          f"{len(failed)} failed runs and the generation curves of the runs that "
+          f"recorded them to {output / 'csv'}.")
     return 0
 
 

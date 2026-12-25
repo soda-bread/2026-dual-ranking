@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -17,7 +18,12 @@ import numpy as np
 from experiments.DL_MOBO_baseline import core
 from experiments.DL_MOBO_baseline import run as runner
 from experiments.DL_MOBO_baseline.run import _publish_result, _run_stage
-from src.metrics import qi_igd_plus_source
+from src.problem_specs import get_nadir_point
+
+
+# Bounds that put the RE34 nadir point at one; its HV reference is 2.2 times that.
+RE34_MAX = get_nadir_point("re34")
+RE34_MIN = RE34_MAX - 1.0
 
 
 def _row(offline_seed, opt_seed, status="success"):
@@ -31,8 +37,9 @@ def _row(offline_seed, opt_seed, status="success"):
         "opt_seed": opt_seed,
         "configured_n_gen": 100,
         "configured_pop_size": 100,
-        "igdplus_reference_source": qi_igd_plus_source("re34"),
-        "hv_reference_point_normalized": "[1.1, 1.1, 1.1]",
+        "objective_min": json.dumps(RE34_MIN.tolist()),
+        "objective_max": json.dumps(RE34_MAX.tolist()),
+        "hv_reference_point_normalized": "[2.2, 2.2, 2.2]",
         "status": status,
     }
 
@@ -201,10 +208,9 @@ class GroupEmissionTests(unittest.TestCase):
             predictor = SimpleNamespace(baseline_x=x)
             evaluation = {
                 "candidates": x, "surrogate_y": x, "real_y": x,
-                "MSEsur_real": 0.0, "HVreal": 1.0,
-                "IGDplus": 0.0,
-                "objective_min": np.zeros(3), "objective_max": np.ones(3),
-                "normalized_ref": np.full(3, 1.1), "igd_source": qi_igd_plus_source("re34"),
+                "MSEsur_real": 0.0, "HVreal": 1.0, "HVreal_75th": 0.8, "HVreal_50th": 0.6,
+                "objective_min": RE34_MIN, "objective_max": RE34_MAX,
+                "normalized_ref": np.full(3, 2.2),
             }
             kwargs = {
                 "method": "MOBO-Vallina", "problem": "re34", "training_size": 50,

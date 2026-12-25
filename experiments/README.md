@@ -56,7 +56,7 @@ problems are supported.
 ## Generative baselines
 
 PCD and ParetoFlow are available in `experiments/generative_baseline`.
-They reuse the same official-pool subsets and final HV/IGD+ evaluation protocol;
+They reuse the same official-pool subsets and final HV evaluation protocol;
 see that directory's README for the comparison with the ICLR source tree and
 the run commands.
 
@@ -191,21 +191,27 @@ and generative runners. Dataset NPZ files are reused; models needed by
 incomplete groups are retrained.
 A successful unique key is `(problem, method, training_size, lhs_seed, opt_seed)`.
 The legacy `--retry-failed` flag remains accepted for command-line
-compatibility but is no longer necessary. Resume skips successful keys with
-compatible HV and IGD+ references.
+compatibility but is no longer necessary. Resume skips successful keys whose
+HV used the current reference point.
 Top-level Prob-RVEA and Prob-MOEA/D errors are isolated to their method group:
 failed rows, including the traceback, are written to the corresponding problem
 CSV and the worker continues with the next method.
-HV and IGD+ share the same min-max transform derived only from the offline
-training objectives. HV uses `1.1` for each normalized objective, as in
-QI-distortion. IGD+ uses the QI-distortion benchmark fronts where available and an
-offline non-dominated front otherwise. The paper itself
-reports HV only; IGD+ is an additional normalized metric in this repository.
+HV follows Off-MOO-Bench. Objectives are min-max normalized with the bounds of
+the official training and test objectives, and the reference point is the
+upstream nadir point, normalized in the same way and multiplied by 2.2.
+`HVreal` scores all returned solutions; `HVreal_75th` and `HVreal_50th` score
+what is left after the best 25% and 50% are removed with the NSGA-II selection.
+`run_baselines.py` also scores `D(best)`, the best `pop_size` solutions of the N
+offline samples, as the reference entry of Off-MOO-Bench
+(`results_d_best.csv`). The root README describes the protocol in full.
 
 All methods use the shared final-candidate evaluator after optimization or
 generation. The evaluator scores aligned, finite and feasible candidate rows.
-The primary methods report `HVreal`, `IGDplus`, and `MSEsur_real` on the final
-candidates. They skip the independent test-set prediction pass. PCD reports
+The primary methods report `HVreal`, `HVreal_75th`, `HVreal_50th`, and
+`MSEsur_real` on the final candidates. They also record the same metrics for
+the populations of generations 1, 10, 20, ..., `n_gen` in the JSON column
+`generation_metrics`; the summary writes their means to
+`csv/generation_curves.csv`. They skip the independent test-set prediction pass. PCD reports
 only true-objective indicators. All official runners use the
 positive RE22 search bound. DL/MOBO and generative RE22 rows use the revised
 protocol identifier so older runs with a zero lower bound are rescheduled.
@@ -233,7 +239,7 @@ EBU-only uses exactly the same adjustment and cached OOF parameters, but its
 optimization objective vector contains only the adjusted values. Sorting,
 crowding, and mating dominance all operate on this single view; no raw/adjusted
 concatenation is used. The raw surrogate values are retained separately for
-`MSEsur_real`. HV and IGD+ use the true objectives at the returned decisions.
+`MSEsur_real`. HV uses the true objectives at the returned decisions.
 Sample sizes, offline/optimization
 seeds, initial population, and evaluation budget match the other categories.
 EBU-only has its own protocol suffix and CSVs, leaving existing resume keys
@@ -297,93 +303,6 @@ fork-parallel and explicitly limited to one native thread. Normally only `--max-
 should be specified; `--qr-max-workers` and `--qr-optimization-workers` remain
 available as expert overrides of the automatic memory-safe plan.
 
-### Rebuttal controls (X02–X04)
-
-Select problems after reviewing the completed primary results. This example
-prints the plan for two representative problems. Remove `--dry-run` to execute it.
-
-```bash
-.venv/bin/python experiments/run_rebuttal_controls.py \
-  --problems zdt1,dtlz2 --families gpr_matern,qr \
-  --train-sizes 50,1000 --beta 1 --shuffle-seeds 1,2,3 \
-  --output-dir output/rebuttal_controls --dry-run
-```
-
-Run the new controls with `bash rebuttal/server_experiments.sh combined all`
-or replace `all` with a single surrogate family. This mode uses `--new-only`
-and reads the problems, offline sample sizes, both seed grids, and optimization
-budget from the original official-pool configuration. It searches with
-EBU-only-ori-sorting, the uncertainty penalty, and the three shuffle
-replicates. Use the existing primary CSVs for Normal, DR, EBU-DR, and the
-original EBU-only. Historical performance comparisons match data subset,
-both seeds, budget, and metric references. The new variants share a fit
-within their group. Historical rows carry their own recorded fit IDs.
-
-The combined run saves OOF predictions, standard deviations, targets,
-and fold IDs under `ebu_dr_cache/`. `oof_diagnostics.csv` reports pooled,
-within-fold, and leave-one-fold-out calibration. `fit_profile.csv` records
-final fitting, BNN model selection, cold EBU calibration, and process and
-child RSS high-water marks. The search rows record surrogate evaluation and
-non-dominated sorting time separately from the total optimization time.
-The diagnostic tables also evaluate the duplicated raw view on the same pools.
-Copy the complete combined-run directory when collecting these results.
-
-Normal, fixed-quantile DR, EBU-DR, the uncertainty penalty, and each shuffle
-replicate share one fitted surrogate per problem, sample size, and offline seed.
-Each optimization seed starts from the same population and uses the official
-100-generation, 100-individual budget by default. The penalty ranks on
-`F_sur + beta * s`. The shuffle permutes entire rows of the EBU-adjusted view
-before concatenating with the original view at each survival step. Both
-controls use the original objectives for crowding and mating dominance. Set
-`beta` and the shuffle seeds before inspecting the controls' results.
-
-Combined mode follows the primary layout and writes one search CSV per method
-to `output/rebuttal_primary_methods/csv/results_<family>_<variant>.csv`.
-Each file contains all problems and sample sizes for its method. Separate
-jobs of the same family can run disjoint problem lists against the same
-directory. The coordinator locks the CSVs only while reading or writing.
-Concurrent jobs are prevented from running the same family's problem twice.
-Search and diagnostic CSVs grow as each group finishes. Jobs keep diagnostics,
-candidates, calibration archives, logs and a manifest under
-`output/rebuttal_primary_methods/runs/`. Problem subsets use distinct run
-directories by default. `--output-dir` overrides the run directory. The
-`run_output_dir` column identifies the base directory for `candidate_file`.
-On resume, the runner checks the per-method search CSVs for one successful row
-per expected optimization seed and a shared fit. Rows outside the job's
-plan are preserved. It recovers interrupted writes from staging and
-imports completed records from the run's old `csv/`, root, or per-group files.
-P0 mode records its indicators and paired differences against EBU-DR in
-`results.csv`, where positive differences favor EBU-DR.
-`dominance_diagnostics.csv` evaluates each view on common pre-survival
-populations at the first, middle, and last generations. The combined mode
-captures them from EBU-only-ori-sorting and the first shuffled control, then
-replays the raw and hybrid ranking views on those pools. True objectives are
-queried after the searches. Front counts use the recorded population and
-dominance counts use candidates with valid true objectives.
-The shuffle preserves the distribution of the second view within each pool.
-Use the front sizes and edge counts to assess any differences in selection
-pressure. For summaries, average shuffle replicates within each paired
-optimization seed.
-
-Use `bash rebuttal/server_experiments.sh combined gpr_rbf --max-workers 15`
-to run independent groups in parallel. The runner uses `--max-workers` as its
-worker budget and limits concurrent QR groups by available memory. CUDA
-BNN uses one group on the default device. The terminal uses the primary
-runner's `[progress]` format, and detailed group output goes to `logs/`.
-After fitting and EBU calibration, GPR-RBF, GPR-Matern, QR, and CPU BNN
-optimizer processes inherit the fitted predictors and run individual
-variant/seed searches in parallel. QR divides the CPU budget across active
-groups and uses up to eight CPUs per AutoGluon fit, including EBU folds.
-GPR-RBF, GPR-Matern, and CPU BNN share the CPU budget across fitting
-and optimization. Each group uses at most 50 optimizer workers.
-The group log and `fit_profile.csv` record the actual search worker count.
-Platforms without `fork` use sequential optimization.
-Resuming with a different worker count reuses completed
-groups in the same output directory. Use distinct output directories for
-separate server jobs. The combined mode logs failed cells in `failed_cells.csv`.
-Use `--problems` with a comma-separated list for a separate subset experiment.
-Keep the problem list unchanged when resuming an existing run.
-
 ## Official Off-MOO training-pool mode
 
 `config_official_pool.yaml` enables the independent small-data mode. The
@@ -428,10 +347,9 @@ Optimization-seeded initial
 populations are also drawn from the complete selected N rows. When N=50 and
 `pop_size=100`, the deterministic draw uses replacement and preserves all 100
 initial-population entries. The complete
-official test pool is used only for prediction-reliability evaluation. For VLMOP3
-and MO-Portfolio, IGD+ uses the fixed non-dominated front of the
-official training pool for evaluation only; it is not used by training,
-surrogate normalization, uncertainty construction, or optimization. Offline/model
+official test pool is used only for prediction-reliability evaluation and for
+the HV normalization bounds; it is not used by training, surrogate
+normalization, uncertainty construction, or optimization. Offline/model
 seed and optimization seed are recorded separately, and optimization-seeded
 initial populations are shared across methods.
 
@@ -459,7 +377,7 @@ overrides cannot accidentally reuse results from another optimizer budget.
 
 DDMOEA-GAN trains its stochastic WGAN and surrogate pool once per offline
 dataset using `model_seed = offline_seed`. Its optimizer still uses the
-critic-adjusted fitness internally, but final MSE/HV/IGD+ are evaluated from
+critic-adjusted fitness internally, but final MSE and HV are evaluated from
 the surrogate ensemble predictions at the final candidates, not from that
 internal selection score. Two- and three-objective tasks use the corresponding
 dynamic generator/discriminator dimensions. The GAN follows the paper's
@@ -499,76 +417,10 @@ reports paper-literal versus small-data RBF activation, polynomial prediction
 ranges, critic separation, and `MSEpre`, together with the
 MultipleModels-Vallina `MSEpre` reference.
 
-HV and IGD+ normalization in official-pool mode uses fixed evaluation-only
-bounds from the complete official training pool, making values comparable
+HV normalization in official-pool mode uses fixed evaluation-only bounds from
+the complete official training and test pools, making values comparable
 across sample sizes, offline seeds, and methods. Those bounds are never used for
 surrogate fitting or optimization normalization.
-
-The formal suite reports IGD+ for 29 tasks. All runners load the same 27 bundled
-QI-distortion fronts, each with its SHA-256 recorded in `igdplus_reference_source`.
-VLMOP3 and MO-Portfolio retain their official-pool references. The prior and
-current point sets are identical on 15 tasks. Historical IGD+ needs rescoring on
-ZDT3, OmniTest, VLMOP1, DTLZ5–7, RE31–35, and RE37. Historical HV using the
-paper's per-task reference needs rescoring under the fixed normalized reference.
-Resume schedules rows with outdated references unless they have been rescored.
-Summaries omit each outdated metric and rank HV and IGD+ using shared seed pairs.
-
-Run this from the repository root on the server where the candidate NPZ files
-are saved. The script creates `output/` at the repository root and writes one
-CSV per primary surrogate family or baseline method. Each row retains its
-original `method` label. By default, the script checks the archived `results/`
-directories, then the legacy experiment directories, then the new formal run
-directories under `output/`. To select a new run explicitly, pass
-`--results-dir output/primary_methods` or `--results-dir output/baselines`.
-
-```bash
-python scripts/rescore_igd_plus.py
-```
-
-For a different server layout, pass `--results-dir` and `--candidates-dir`.
-Both options can be repeated for separate input roots. Each results directory
-can contain run CSVs directly, under `csv/`, or in the archive layout above.
-
-```bash
-python scripts/rescore_igd_plus.py --results-dir /path/to/results --candidates-dir /path/to/candidates
-```
-
-Use `--max-workers 60` to rescore candidates in parallel on a node with enough
-allocated CPU cores. The parent process writes to the CSVs every 100 rescored
-rows and flushes the final partial batch. Rerun the same command to continue
-from the last committed batch. Keep the input CSVs and output checkpoint
-unchanged while a rescore is in progress. An older output without a checkpoint
-needs a different output path.
-
-The script verifies each candidate archive against the recorded `HVreal`,
-bounds, and reference point. For the exported `HVreal`, `IGDplus`, and
-`MSEsur_real`, it uses the same `candidate_metric_context` and
-`evaluate_final_candidates` functions as the formal primary runs. It derives
-normalization bounds from the complete official training pool and exports
-those bounds. The official-pool non-dominated front is used where the QI
-benchmark front is unavailable. `MSEsur_real` is NaN when the archive has only
-true objectives. Exports started under the old evaluation settings need a
-new output path when rescored with this version.
-If validation fails, completed batches remain available for resume. The
-explicit `OLD.csv RESCORED.csv` invocation is available for a single output CSV.
-
-To rescore the four traditional baselines from a QI-distortion server archive,
-pass its candidate directory to the same script.
-
-```bash
-python scripts/rescore_igd_plus.py \
-  --qi-solutions-dir /path/to/2026_QI_distortion/output/opt_solutions/main_experiment \
-  --output-dir "$PWD/output/rescore_qi_baselines" \
-  --max-workers 20
-```
-
-The main archive supplies `N=100`. Repeat `--qi-solutions-dir` with its sibling
-`dataset_size_sensitivity` directory to include `N=50,200,400,1000`. Use a
-separate output directory when changing the archive selection. Keep the QI
-project code, exported run tables, indexed candidate files, and
-`solution_index.sqlite3` in the original layout. The script uses the QI block
-IDs to read `f_true_*` and `f_pred_*`, then applies the shared evaluation and
-100-row checkpoint logic. The output identifies the original QI protocol.
 
 For primary ablation runs, `run_primary_methods.py --paired-resume` requires all
 requested methods and optimization seeds for each family and offline-data cell

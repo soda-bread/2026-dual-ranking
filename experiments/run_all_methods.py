@@ -29,6 +29,7 @@ from experiments.project_environment import (  # noqa: E402
     project_python,
 )
 from experiments.method_registry import (  # noqa: E402
+    D_BEST_METHOD,
     DEFAULT_DISABLED_METHODS,
     DR_METHODS,
     EBU_DR_METHODS,
@@ -48,6 +49,10 @@ METHOD_GROUPS = {
     "dl_mobo": tuple(DL_MOBO_METHODS),
     "generative": tuple(GENERATIVE_METHODS),
 }
+# Not a method: the best solutions already in the offline data, which
+# Off-MOO-Bench reports as a reference next to the methods.  It is scored with
+# the baselines and can be selected by name like one.
+REFERENCE_ENTRIES = (D_BEST_METHOD,)
 ALL_METHODS = tuple(
     method for methods in METHOD_GROUPS.values() for method in methods
 )
@@ -242,7 +247,7 @@ def parse_args(argv=None):
         )
     requested = requested or []
     args.methods = list(dict.fromkeys(requested))
-    unknown = sorted(set(args.methods) - set(ALL_METHODS))
+    unknown = sorted(set(args.methods) - set(ALL_METHODS) - set(REFERENCE_ENTRIES))
     if unknown:
         parser.error(f"unknown methods: {unknown}")
     if not args.methods and not args.list_methods:
@@ -250,7 +255,9 @@ def parse_args(argv=None):
 
     selected = set(args.methods)
     uses_primary = bool(selected.intersection(ALL_PRIMARY_METHODS))
-    uses_baselines = bool(selected.intersection(BASELINE_EXPERIMENT_METHODS))
+    uses_baselines = bool(
+        selected.intersection((*BASELINE_EXPERIMENT_METHODS, *REFERENCE_ENTRIES))
+    )
     if uses_primary and uses_baselines:
         parser.error(
             "primary methods and baselines must run separately; use "
@@ -277,12 +284,12 @@ def parse_args(argv=None):
             parser.error("discrete problems require --dataset-source official_pool")
         args.problems = ",".join(dict.fromkeys(problems)) or None
 
-    selected_non_main = set(args.methods) & set(
-        DL_MOBO_METHODS + GENERATIVE_METHODS
-    )
+    selected_non_main = set(args.methods) & {
+        *DL_MOBO_METHODS, *GENERATIVE_METHODS, D_BEST_METHOD,
+    }
     if args.dataset_source != "official_pool" and selected_non_main:
         parser.error(
-            "DL and generative methods require --dataset-source official_pool; "
+            "DL and generative methods and D(best) require --dataset-source official_pool; "
             f"incompatible methods: {sorted(selected_non_main)}"
         )
 
@@ -316,7 +323,7 @@ def selected_groups(methods):
     selected = set(methods)
     return {
         group: [method for method in group_methods if method in selected]
-        for group, group_methods in METHOD_GROUPS.items()
+        for group, group_methods in (*METHOD_GROUPS.items(), ("d_best", REFERENCE_ENTRIES))
         if selected.intersection(group_methods)
     }
 
@@ -330,6 +337,29 @@ def build_commands(args):
     # sibling project's environment can never be used accidentally.
     local_python = project_python(require_exists=False)
     python = str(local_python) if local_python.is_file() else sys.executable
+
+    if "d_best" in groups:
+        # Reads the offline subsets only, so it finishes before the sweeps start.
+        command = [
+            python,
+            str(HERE / "d_best.py"),
+            "--config",
+            str(args.main_config.resolve()),
+            "--output-dir",
+            str(args.output_dir),
+            "--subset-cache-dir",
+            str(args.subset_cache_dir),
+            resume_flag,
+        ]
+        _append_option(command, "--problems", args.problems)
+        _append_option(command, "--training-sizes", args.training_sizes)
+        _append_option(command, "--offline-seeds", args.offline_seeds)
+        _append_option(command, "--optimization-seeds", args.optimization_seeds)
+        _append_option(command, "--n-gen", args.n_gen)
+        _append_option(command, "--pop-size", args.pop_size)
+        if args.dry_run:
+            command.append("--dry-run")
+        commands.append(("d_best", command))
 
     if "main" in groups:
         command = [
@@ -441,6 +471,7 @@ def main(argv=None):
             ("ebu_only", EBU_ONLY_METHODS),
             ("ebu_only_sort", EBU_ONLY_SORT_METHODS),
             ("baselines", BASELINE_EXPERIMENT_METHODS),
+            ("reference", REFERENCE_ENTRIES),
         ):
             print(f"{group} ({len(methods)}):")
             for method in methods:

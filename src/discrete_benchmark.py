@@ -2,7 +2,6 @@
 
 import importlib.util
 import inspect
-import json
 import os
 import pickle
 import random
@@ -97,16 +96,6 @@ def check_official_discrete_data(problem_names):
         raise FileNotFoundError(
             f"Missing official Off-MOO-Bench files under {root}: {', '.join(missing)}"
         )
-
-
-@lru_cache(maxsize=None)
-def official_training_front_indices(name):
-    folder = DATA_FOLDERS[name]
-    path = offline_moo_root() / "data" / folder / f"{folder}_fronts.json"
-    with path.open(encoding="utf-8") as handle:
-        indices = np.sort(np.asarray(json.load(handle)[0], dtype=np.intp))
-    indices.setflags(write=False)
-    return indices
 
 
 class _LegacyCache:
@@ -221,6 +210,14 @@ class DiscreteBenchmarkProblem(Problem):
         if self.name in PERMUTATION_ASSETS:
             return self.oracle.get_pareto_front()
         return None
+
+    def get_nadir_point(self):
+        """Nadir point the upstream task reports for its HV reference."""
+        if self.name in LAMBO_ORACLE_FILES:
+            # ``self.oracle`` is the LaMBO task inside the upstream wrapper class,
+            # whose ``get_nadir_point`` returns the constant kept in the registry.
+            return np.asarray(get_problem_spec(self.name).nadir_point, dtype=float)
+        return np.asarray(self.oracle.get_nadir_point(), dtype=float).reshape(-1)
 
 
 def _lambo_oracle_path(name):

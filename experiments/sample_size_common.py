@@ -323,16 +323,17 @@ RESULT_FIELDS = (
     "configured_n_gen", "configured_pop_size", "training_size",
     "offline_sample_size", "fit_size", "test_size", "offline_seed", "lhs_seed",
     "model_seed", "opt_seed", "subset_indices_hash", "run_id", "MSEpre",
-    "MSEsur_real", "HVreal", "IGDplus",
+    "MSEsur_real", "HVreal", "HVreal_75th", "HVreal_50th",
     "surrogate_normalization_source", "objective_normalization_source",
     "objective_min", "objective_max", "hv_reference_point_normalized",
-    "igdplus_reference_source",
     "final_output_target", "submitted_solution_count",
     "number_of_feasible_solutions",
     "optimizer_generation_count", "surrogate_evaluation_count",
     "runtime_surrogate_training", "runtime_optimization", "status",
     "bnn_selected_steps", "bnn_cv_fold_best_steps",
     "bnn_cv_fold_best_losses", "error_message", "surrogate_fit_id", "candidate_file",
+    # JSON with the metrics of generations 1, 10, 20, ... of a primary run.
+    "generation_metrics",
 )
 PRIMARY_RESULT_FIELDS = tuple(field for field in RESULT_FIELDS if field != "MSEpre")
 
@@ -974,6 +975,14 @@ def _dataset_scalar(data, name, default):
     return np.asarray(value).reshape(-1)[0]
 
 
+def _hv_percentile_fields(detail):
+    """The 75th and 50th percentile hypervolume columns of one run."""
+    values = detail.get("hv_percentiles") or {}
+    return {
+        name: float(values.get(name, np.nan)) for name in ("HVreal_75th", "HVreal_50th")
+    }
+
+
 def _subset_indices_hash(data):
     indices = data.get("offline_indices")
     if indices is None:
@@ -1022,20 +1031,19 @@ def _base_row(
             f"offline{lhs_seed}|opt{opt_seed}"
         ),
         "MSEsur_real": np.nan, "HVreal": np.nan,
-        "IGDplus": np.nan,
+        "HVreal_75th": np.nan, "HVreal_50th": np.nan,
         "surrogate_normalization_source": (
             "selected_offline_subset_N_only"
             if dataset_source == "official_pool"
             else "model_fit_subset_only"
         ),
         "objective_normalization_source": (
-            "official_training_pool_evaluation_only"
+            "official_train_test_pool_evaluation_only"
             if dataset_source == "official_pool"
             else "current_surrogate_fit_subset"
         ),
         "objective_min": "", "objective_max": "",
         "hv_reference_point_normalized": "",
-        "igdplus_reference_source": "",
         "final_output_target": int(pop_size) if dataset_source == "official_pool" else np.nan,
         "submitted_solution_count": 0,
         "number_of_feasible_solutions": 0,
@@ -1095,11 +1103,8 @@ def _prepare_predictor_group(
             problem, problem_name, pair[0], pair[1], use_surrogate,
             data["X_test"], data["y_test"], models=pair))
     objective_values = data.get("metric_reference_values", data["y_train"])
-    hv, igd_plus, igd_plus_source, obj_min, obj_max = candidate_metric_context(
-        problem_name,
-        problem,
-        objective_values,
-        fallback_reference_values=data.get("igd_reference_values"),
+    hv, obj_min, obj_max = candidate_metric_context(
+        problem_name, problem, objective_values,
     )
     return {
         "data": data,
@@ -1115,8 +1120,6 @@ def _prepare_predictor_group(
         "obj_min": obj_min,
         "obj_max": obj_max,
         "normalized_ref_point": hv.ref_point,
-        "igd_plus": igd_plus,
-        "igd_plus_source": igd_plus_source,
         "bnn_cv": bnn_cv,
     }
 
@@ -1158,6 +1161,7 @@ def _run_prepared_predictor_method(
     """Run one survival method against an already-trained final surrogate."""
 
     from src.experiment import run_experiment
+    from src.generation_history import history_generations, history_to_json
 
     data = prepared["data"]
     problem = prepared["problem"]
@@ -1168,8 +1172,6 @@ def _run_prepared_predictor_method(
     obj_min = prepared["obj_min"]
     obj_max = prepared["obj_max"]
     normalized_ref_point = prepared["normalized_ref_point"]
-    igd_plus = prepared["igd_plus"]
-    igd_plus_source = prepared["igd_plus_source"]
     if survival_bundle is None:
         survival, survival_training_time = _survival(
             spec,
@@ -1244,16 +1246,17 @@ def _run_prepared_predictor_method(
                 final_output_size=(
                     int(pop_size) if dataset_source == "official_pool" else None
                 ),
-                igd_plus_indicator=igd_plus, igd_plus_source=igd_plus_source,
                 return_candidate_arrays=True,
+                history_generations=history_generations(n_gen),
                 **({"evaluation_timing": evaluation_timing} if evaluation_timing is not None else {}),
             )
             detail = results["run_details"][0]
             no_feasible = bool(detail.get("no_feasible_solution"))
+            hv_percentiles = _hv_percentile_fields(detail)
             required_metrics = (
                 detail["mse_sur_real"],
                 detail["hv_real"],
-                detail["igd_plus_real"],
+                *hv_percentiles.values(),
             )
             if mse_pre is not None:
                 required_metrics = (mse_pre, *required_metrics)
@@ -1270,13 +1273,13 @@ def _run_prepared_predictor_method(
             row.update({
                 "MSEsur_real": float(detail["mse_sur_real"]),
                 "HVreal": float(detail["hv_real"]),
-                "IGDplus": float(detail["igd_plus_real"]),
+                **hv_percentiles,
+                "generation_metrics": history_to_json(detail.get("generation_metrics")),
                 "objective_min": json.dumps(np.asarray(obj_min).tolist()),
                 "objective_max": json.dumps(np.asarray(obj_max).tolist()),
                 "hv_reference_point_normalized": json.dumps(
                     np.asarray(normalized_ref_point).tolist()
                 ),
-                "igdplus_reference_source": igd_plus_source,
                 "final_output_target": detail.get("final_output_target", np.nan),
                 "submitted_solution_count": int(
                     detail.get("submitted_solution_count", 0)
@@ -1681,16 +1684,14 @@ def _run_baseline_group(
         problem_name,
         problem,
         objective_values=data.get("metric_reference_values", data["y_train"]),
-        fallback_reference_values=data.get("igd_reference_values"),
     )
-    hv, _, metric_igd_source, metric_obj_min, metric_obj_max = metrics
+    hv, metric_obj_min, metric_obj_max = metrics
     metric_row = {
         "objective_min": json.dumps(np.asarray(metric_obj_min).tolist()),
         "objective_max": json.dumps(np.asarray(metric_obj_max).tolist()),
         "hv_reference_point_normalized": json.dumps(
             np.asarray(hv.ref_point).tolist()
         ),
-        "igdplus_reference_source": metric_igd_source,
     }
     config = {
         "sample_size": int(training_size), "train_seed": int(lhs_seed),
@@ -1786,11 +1787,12 @@ def _run_baseline_group(
                 ),
             })
         else:
+            hv_percentiles = _hv_percentile_fields(detail)
             required_metrics = (
                 detail.get("offline_test_mse"),
                 detail.get("mse_sur_real"),
                 detail.get("hv_real"),
-                detail.get("igd_plus_real"),
+                *hv_percentiles.values(),
             )
             metrics_finite = all(
                 value is not None and np.isfinite(float(value))
@@ -1800,7 +1802,7 @@ def _run_baseline_group(
                 "MSEpre": float(detail["offline_test_mse"]),
                 "MSEsur_real": float(detail["mse_sur_real"]),
                 "HVreal": float(detail["hv_real"]),
-                "IGDplus": float(detail.get("igd_plus_real", np.nan)),
+                **hv_percentiles,
                 "number_of_feasible_solutions": int(detail["solution_count"]),
                 "runtime_optimization": float(detail["time"]),
                 "status": "success" if metrics_finite else "failed",
@@ -1983,7 +1985,7 @@ def valid_success(row: dict) -> bool:
     if row.get("status") != "success":
         return False
     try:
-        names = ("MSEsur_real", "HVreal", "IGDplus")
+        names = ("MSEsur_real", "HVreal", "HVreal_75th", "HVreal_50th")
         spec = METHOD_REGISTRY.get(str(row.get("method", "")))
         if spec is None or spec.category not in PRIMARY_CATEGORIES:
             names = ("MSEpre", *names)

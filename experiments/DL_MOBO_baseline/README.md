@@ -37,8 +37,9 @@ small official-pool subsets:
   The true-bound search keeps a common feasible domain across methods and
   avoids test-set leakage;
 - final candidates are evaluated by the true problem only after optimization;
-- HV and IGD+ use the fixed full-training-pool normalization/reference data,
-  matching `experiments/config_official_pool.yaml`.
+- HV uses the fixed normalization bounds of the official training and test
+  pools and the Off-MOO-Bench reference point (2.2 times the normalized nadir
+  point), like every other runner in this repository.
 
 The upstream neural defaults remain 2048-2048 LeakyReLU MLPs, 200 epochs, and
 batch size 128. The comparison budget is intentionally changed from upstream's
