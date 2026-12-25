@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 import csv
+import json
 import multiprocessing as mp
 import os
 import tempfile
@@ -23,6 +24,17 @@ from experiments.sample_size_common import (
     current_protocol_version,
     reconcile_result_csvs,
 )
+from src.problem_specs import get_nadir_point
+
+
+def _reference_fields(problem):
+    """Bounds that put the nadir point at one, and the 2.2 reference they imply."""
+    nadir = get_nadir_point(problem)
+    return {
+        "objective_min": json.dumps((nadir - 1.0).tolist()),
+        "objective_max": json.dumps(nadir.tolist()),
+        "hv_reference_point_normalized": json.dumps([2.2] * len(nadir)),
+    }
 
 
 def _fake_qr_method_run(
@@ -102,9 +114,9 @@ class MainRunnerResumeTests(unittest.TestCase):
             "MSEpre": 1.0,
             "MSEsur_real": 1.0,
             "HVreal": 1.0,
-            "hv_reference_point_normalized": "[1.1, 1.1]",
-            "IGDplus": 1.0,
-            "igdplus_reference_source": "problem_pareto_front",
+            "HVreal_75th": 0.8,
+            "HVreal_50th": 0.6,
+            **_reference_fields("zdt1"),
             "status": status,
         }
 
@@ -126,8 +138,7 @@ class MainRunnerResumeTests(unittest.TestCase):
         args = self._args()
         args.output_dir = self.archive_dir
         args.problems = ["bitsp20"]
-        row = self._row("success")
-        row["problem"] = "bitsp20"
+        row = dict(self._row("success"), problem="bitsp20", **_reference_fields("bitsp20"))
         row["protocol_version"] = current_protocol_version("official_pool", "TGPR-MO", "bitsp20")
         append_rows(args.output_dir, [row])
         self.assertTrue((args.output_dir / "results_tgpr_mo.csv").is_file())
@@ -199,40 +210,29 @@ class MainRunnerResumeTests(unittest.TestCase):
             old["protocol_version"] = current_protocol_version("official_pool", method, "zdt1")
             self.assertEqual(run_all.build_plan(args), ([], 1))
 
-    def test_reference_update_can_replace_a_legacy_success(self):
-        from src.metrics import qi_igd_plus_source
-
-        with tempfile.TemporaryDirectory() as directory:
-            args = self._args()
-            args.output_dir = Path(directory)
-            args.problems = ["zdt3"]
-            old = dict(self._row("success"), problem="zdt3")
-            self.assertEqual(append_rows(args.output_dir, [old]), 1)
-            self.assertEqual(run_all.build_plan(args)[1], 0)
-
-            current = dict(old, IGDplus=0.5, igdplus_reference_source=qi_igd_plus_source("zdt3"))
-            self.assertEqual(append_rows(args.output_dir, [current]), 1)
-            self.assertEqual(append_rows(args.output_dir, [old, current]), 0)
-            self.assertEqual(run_all.build_plan(args), ([], 1))
-
     def test_hv_reference_update_can_replace_a_legacy_success(self):
         with tempfile.TemporaryDirectory() as directory:
             args = self._args()
             args.output_dir = Path(directory)
             current = self._row("success")
-            old = dict(current, hv_reference_point_normalized="[1.0, 1.0]")
+            # The reference point used before the Off-MOO-Bench one.
+            old = dict(current, hv_reference_point_normalized="[1.1, 1.1]")
             self.assertEqual(append_rows(args.output_dir, [old]), 1)
             self.assertEqual(run_all.build_plan(args)[1], 0)
             self.assertEqual(append_rows(args.output_dir, [current]), 1)
+            self.assertEqual(append_rows(args.output_dir, [old, current]), 0)
             self.assertEqual(run_all.build_plan(args), ([], 1))
 
-    def test_resume_accepts_the_official_pool_fallback(self):
+    def test_resume_checks_the_reference_against_the_recorded_bounds(self):
         args = self._args()
         args.problems = ["vlmop3"]
-        row = dict(self._row("success"), problem="vlmop3", hv_reference_point_normalized="[1.1, 1.1, 1.1]",
-                   igdplus_reference_source="official_training_pool_non_dominated_front")
+        row = dict(self._row("success"), problem="vlmop3", **_reference_fields("vlmop3"))
         with patch.object(run_all, "read_result_rows", return_value=[row]):
             self.assertEqual(run_all.build_plan(args), ([], 1))
+        # Other bounds move the normalized nadir point, so 2.2 is no longer its reference.
+        row["objective_max"] = json.dumps((get_nadir_point("vlmop3") + 1.0).tolist())
+        with patch.object(run_all, "read_result_rows", return_value=[row]):
+            self.assertEqual(run_all.build_plan(args)[1], 0)
 
     def test_ebu_only_supports_all_sizes_and_ten_optimization_seeds(self):
         from experiments.method_registry import EBU_ONLY_METHODS

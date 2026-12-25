@@ -30,7 +30,8 @@ from src.offline_moo_adapter import (
     get_offline_moo_repair,
     repair_offline_moo_decisions,
 )
-from src.metrics import evaluate_final_candidates, mse_or_nan
+from src.generation_history import CallbackChain, PopulationSnapshots, collect_history
+from src.metrics import HV_COLUMNS, HV_PERCENTILES, evaluate_final_candidates, mse_or_nan
 from src.evolution import polynomial_mutation
 from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS
 
@@ -511,6 +512,33 @@ def compute_surrogate_test_mse(
     return mse_or_nan(y_test, f_test_pred)
 
 
+def _feasible_output_rows(solution, violation, final_output_size):
+    """Feasible members of a population, at most the configured output size."""
+
+    target_size = int(final_output_size)
+    if target_size < 1:
+        raise ValueError("final_output_size must be positive.")
+    if violation is not None:
+        violation = np.asarray(violation, dtype=float).reshape(-1)
+        solution = solution[np.isfinite(violation) & (violation <= 0.0)]
+    solution = solution[:target_size]
+    if len(solution) == 0:
+        raise ValueError("final population contains no feasible solution")
+    return solution
+
+
+def _history_values(evaluation):
+    """Metrics of one scored population that are recorded per generation."""
+
+    if not len(evaluation["candidates"]):
+        raise ValueError("no finite feasible solution")
+    return {
+        "MSEsur_real": evaluation["MSEsur_real"],
+        **{name: evaluation[name] for name in HV_COLUMNS},
+        "solution_count": int(len(evaluation["candidates"])),
+    }
+
+
 def run_experiment(
     problem,
     problem_name,
@@ -532,13 +560,17 @@ def run_experiment(
     plot_seed_objectives=True,
     seed_result_callback=None,
     models=None,
-    igd_plus_indicator=None,
-    igd_plus_source=None,
     final_output_size=None,
     return_candidate_arrays=False,
     report_test_mse=True,
     evaluation_timing=None,
+    history_generations=None,
 ):
+    """Run the optimizer once per seed and score what it returns.
+
+    ``history_generations`` lists generations whose population is scored like
+    the final one after the run; the result is in ``detail["generation_metrics"]``.
+    """
 
     minimize_kwargs = dict(
         termination=get_termination("n_gen", n_gen),
@@ -558,9 +590,9 @@ def run_experiment(
             hv_indicator=hv,
         )
         minimize_kwargs["callback"] = callback_standard
+    plot_callback = minimize_kwargs.get("callback")
 
     hv_real_list = []
-    igd_plus_real_list = []
     hv_real_count_list = []
     mse_test_list = []
     sur_real_mse_list = []
@@ -626,6 +658,16 @@ def run_experiment(
             objective_transform=getattr(survival_function, "objective_transform", None),
         )
 
+        snapshots = None
+        if history_generations:
+            # One recorder per seed; it copies decisions only, so the search is unchanged.
+            snapshots = PopulationSnapshots(
+                history_generations, use_population=final_output_size is not None,
+            )
+            minimize_kwargs["callback"] = (
+                snapshots if plot_callback is None else CallbackChain(plot_callback, snapshots)
+            )
+
         start_time = time.time()
         algorithm = build_optimization_algorithm(
             optimizer_name=optimizer_name,
@@ -689,6 +731,18 @@ def run_experiment(
                     f"got {live_count}."
                 )
 
+        # Use the original surrogate objectives to measure prediction error.
+        prediction_key = (
+            "F_sur" if benchmark_problem_GPR.objective_transform is not None else "F"
+        )
+
+        def score_population(members):
+            """True-objective metrics of decisions, with the surrogate error at them."""
+            predicted = benchmark_problem_GPR.evaluate(members, return_values_of=[prediction_key])
+            return evaluate_final_candidates(
+                problem, members, (hv, obj_min, obj_max), surrogate_y=predicted,
+            )
+
         no_feasible_solution = False
         no_feasible_reason = None
         submitted_solution_count = 0
@@ -702,32 +756,14 @@ def run_experiment(
                 solution = solution.reshape(1, -1)
             submitted_solution_count = int(len(solution))
             if final_output_size is not None:
-                target_size = int(final_output_size)
-                if target_size < 1:
-                    raise ValueError("final_output_size must be positive.")
-                cv = opt.get("CV")
-                if cv is not None:
-                    cv = np.asarray(cv, dtype=float).reshape(-1)
-                    feasible = np.isfinite(cv) & (cv <= 0.0)
-                    solution = solution[feasible]
-                solution = solution[:target_size]
-                if len(solution) == 0:
-                    raise ValueError("final population contains no feasible solution")
-            # Use the original surrogate objectives to measure prediction error.
-            prediction_key = (
-                "F_sur" if benchmark_problem_GPR.objective_transform is not None else "F"
-            )
-            obj = benchmark_problem_GPR.evaluate(solution, return_values_of=[prediction_key])
-            evaluation = evaluate_final_candidates(
-                problem, solution, (hv, igd_plus_indicator, igd_plus_source, obj_min, obj_max),
-                surrogate_y=obj,
-            )
+                solution = _feasible_output_rows(solution, opt.get("CV"), final_output_size)
+            evaluation = score_population(solution)
             solution, obj, f_real = (evaluation[key] for key in ("candidates", "surrogate_y", "real_y"))
             if not len(solution):
                 raise ValueError("all final candidates are non-finite or infeasible")
             sur_real_mse = evaluation["MSEsur_real"]
             hv_real = evaluation["HVreal"]
-            igd_plus_real = evaluation["IGDplus"]
+            hv_percentiles = {name: evaluation[name] for name in HV_PERCENTILES}
             hv_bounds_check = objectives_within_hv_bounds(
                 obj,
                 f_real,
@@ -748,12 +784,11 @@ def run_experiment(
             f_real = np.empty((0, problem.n_obj))
             sur_real_mse = np.nan
             hv_real = np.nan
-            igd_plus_real = np.nan
+            hv_percentiles = dict.fromkeys(HV_PERCENTILES, np.nan)
             hv_bounds_check = False
             hv_real_count = 0
 
         hv_real_list.append(hv_real)
-        igd_plus_real_list.append(igd_plus_real)
         hv_real_count_list.append(hv_real_count)
         sur_real_mse_list.append(sur_real_mse)
         test_mse_message = ""
@@ -774,7 +809,8 @@ def run_experiment(
             f"{test_mse_message}"
             f"MSE_sur_real: {format_result_value(sur_real_mse)} | "
             f"HV_real: {format_result_value(hv_real)} | "
-            f"IGD+_real: {format_result_value(igd_plus_real)} | "
+            f"HV_real 75th/50th: "
+            f"{' / '.join(format_result_value(value) for value in hv_percentiles.values())} | "
             f"HV_bounds_check: {'yes' if hv_bounds_check else 'no'}"
         )
         if plot_seed_objectives and int(seed) == 1 and problem.n_obj == 2:
@@ -787,17 +823,37 @@ def run_experiment(
                 title=f"{problem_name} | {optimizer_name} | Seed {seed}",
             )
 
+        generation_metrics = None
+        if snapshots is not None:
+            # Scored after the run, outside the measured optimization time.
+            known = {}
+            last = snapshots.snapshots.get(int(n_gen))
+            if not no_feasible_solution and last is not None and opt is not None and (
+                np.array_equal(last["X"], np.asarray(opt.get("X"), dtype=float))
+            ):
+                known[int(n_gen)] = _history_values(evaluation)
+
+            def score_snapshot(snapshot):
+                members = snapshot["X"]
+                if final_output_size is not None:
+                    members = _feasible_output_rows(members, snapshot["CV"], final_output_size)
+                return _history_values(score_population(members))
+
+            generation_metrics = collect_history(
+                snapshots.snapshots, score_snapshot, known=known,
+            )
+
         detail = {
             "seed": seed,
             "time": end_time - start_time,
+            "generation_metrics": generation_metrics,
             "solution_count": hv_real_count,
             "submitted_solution_count": submitted_solution_count,
             "mse_sur_real": sur_real_mse,
             "sur_real_mse": sur_real_mse,
             "hv_bounds_check": hv_bounds_check,
             "hv_real": hv_real,
-            "igd_plus_real": igd_plus_real,
-            "igd_plus_source": igd_plus_source,
+            "hv_percentiles": hv_percentiles,
             "hv_real_count": hv_real_count,
             "final_output_target": final_output_size,
             "no_feasible_solution": no_feasible_solution,
@@ -828,7 +884,6 @@ def run_experiment(
 
     return {
         "hv_real_list": hv_real_list,
-        "igd_plus_real_list": igd_plus_real_list,
         "hv_real_count_list": hv_real_count_list,
         "mse_test_list": mse_test_list,
         "mse_sur_real_list": sur_real_mse_list,

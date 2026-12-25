@@ -179,7 +179,7 @@ class EvaluatePreRealCallback(Callback):
 
         hv_real = None
         if self.hv_indicator is not None and self.obj_min is not None and self.obj_max is not None:
-            hv_real, _ = score_objectives(real, self.hv_indicator, None, self.obj_min, self.obj_max)
+            hv_real = score_objectives(real, self.hv_indicator, self.obj_min, self.obj_max)
 
         self.gen_list.append(gen)
         self.hv_real_list.append(hv_real)

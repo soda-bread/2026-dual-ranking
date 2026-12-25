@@ -31,7 +31,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.evolution import polynomial_mutation  # noqa: E402
 from src.metrics import candidate_metric_context as _metric_context  # noqa: E402
-from src.metrics import evaluate_final_candidates, mse_or_nan  # noqa: E402
+from src.metrics import HV_PERCENTILES, evaluate_final_candidates, mse_or_nan  # noqa: E402
 from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS  # noqa: E402
 
 
@@ -754,8 +754,6 @@ def _evaluate_solution(
     solution,
     obj,
     hv,
-    igd_plus,
-    igd_plus_source,
     obj_min,
     obj_max,
     final_output_size=None,
@@ -771,8 +769,6 @@ def _evaluate_solution(
             "mse_sur_real": np.nan,
             "sur_real_mse": np.nan,
             "hv_real": np.nan,
-            "igd_plus_real": np.nan,
-            "igd_plus_source": igd_plus_source,
             "non_finite_candidate_count": int(non_finite_candidate_count),
             "no_feasible_solution": True,
             "no_feasible_reason": str(reason),
@@ -803,7 +799,7 @@ def _evaluate_solution(
 
     try:
         evaluation = evaluate_final_candidates(
-            benchmark_problem, solution, (hv, igd_plus, igd_plus_source, obj_min, obj_max),
+            benchmark_problem, solution, (hv, obj_min, obj_max),
             surrogate_y=obj,
         )
     except Exception as err:
@@ -823,8 +819,7 @@ def _evaluate_solution(
         "mse_sur_real": mse,
         "sur_real_mse": mse,
         "hv_real": evaluation["HVreal"],
-        "igd_plus_real": evaluation["IGDplus"],
-        "igd_plus_source": igd_plus_source,
+        "hv_percentiles": {name: evaluation[name] for name in HV_PERCENTILES},
         "non_finite_candidate_count": non_finite_candidate_count,
     }
     if getattr(benchmark_problem, "name", None) in DISCRETE_BENCHMARK_PROBLEMS:
@@ -871,8 +866,7 @@ def print_seed_result(result, seed, elapsed, problem_name, method_name):
         f"Time: {_format_result_value(elapsed)}s | "
         f"MSE_test: {_format_result_value(result.get('offline_test_mse', float('nan')))} | "
         f"MSE_sur_real: {_format_result_value(result.get('mse_sur_real', float('nan')))} | "
-        f"HV_real: {_format_result_value(result.get('hv_real', float('nan')))} | "
-        f"IGD+_real: {_format_result_value(result.get('igd_plus_real', float('nan')))}"
+        f"HV_real: {_format_result_value(result.get('hv_real', float('nan')))}"
     )
 
 
@@ -889,8 +883,7 @@ def _aggregate_seed_results(run_results):
                 "mse_sur_real": item.get("mse_sur_real", item.get("sur_real_mse")),
                 "sur_real_mse": item.get("mse_sur_real", item.get("sur_real_mse")),
                 "hv_real": item.get("hv_real"),
-                "igd_plus_real": item.get("igd_plus_real"),
-                "igd_plus_source": item.get("igd_plus_source"),
+                "hv_percentiles": item.get("hv_percentiles"),
                 "hv_bounds_check": item.get("hv_bounds_check"),
                 "solution_count": item.get("solution_count"),
                 "no_feasible_solution": item.get("no_feasible_solution", False),
@@ -905,9 +898,6 @@ def _aggregate_seed_results(run_results):
         )
     return {
         "hv_real_list": [item.get("hv_real", float("nan")) for item in run_results],
-        "igd_plus_real_list": [
-            item.get("igd_plus_real", float("nan")) for item in run_results
-        ],
         "mse_test_list": [item.get("offline_test_mse", float("nan")) for item in run_results],
         "mse_sur_real_list": [item.get("mse_sur_real", item.get("sur_real_mse", float("nan"))) for item in run_results],
         "sur_real_mse_list": [item.get("mse_sur_real", item.get("sur_real_mse", float("nan"))) for item in run_results],
@@ -1018,11 +1008,10 @@ def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds, *, me
     use_truss2d_repair = str(problem_name).lower() == "truss2d"
     if use_truss2d_repair:
         _install_prob_population_numeric_compatibility()
-    hv, igd_plus, igd_plus_source, obj_min, obj_max = metrics or _metric_context(
+    hv, obj_min, obj_max = metrics or _metric_context(
         problem_name,
         benchmark_problem,
         objective_values=config.get("metric_reference_values", y_data),
-        fallback_reference_values=config.get("igd_reference_values"),
     )
 
     run_results = []
@@ -1094,8 +1083,6 @@ def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds, *, me
                 final_solution,
                 final_obj,
                 hv,
-                igd_plus,
-                igd_plus_source,
                 obj_min,
                 obj_max,
                 final_output_size=population_size if official_pool_mode else None,
@@ -1176,11 +1163,10 @@ def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds, *, m
     )
     from desdeo_emo.EAs.ProbMOEAD import ProbMOEAD_v3
 
-    hv, igd_plus, igd_plus_source, obj_min, obj_max = metrics or _metric_context(
+    hv, obj_min, obj_max = metrics or _metric_context(
         problem_name,
         benchmark_problem,
         objective_values=config.get("metric_reference_values", y_data),
-        fallback_reference_values=config.get("igd_reference_values"),
     )
 
     run_results = []
@@ -1254,8 +1240,6 @@ def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds, *, m
                 evolver.population.individuals,
                 evolver.population.objectives,
                 hv,
-                igd_plus,
-                igd_plus_source,
                 obj_min,
                 obj_max,
                 final_output_size=population_size if official_pool_mode else None,
@@ -1332,11 +1316,10 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds, *, metr
         lambda x_test: _predict_desdeo_surrogate(surrogate_problem, x_test),
         problem_name=problem_name,
     )
-    hv, igd_plus, igd_plus_source, obj_min, obj_max = metrics or _metric_context(
+    hv, obj_min, obj_max = metrics or _metric_context(
         problem_name,
         benchmark_problem,
         objective_values=config.get("metric_reference_values", y_data),
-        fallback_reference_values=config.get("igd_reference_values"),
     )
 
     run_results = []
@@ -1405,8 +1388,6 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds, *, metr
                 final_solution,
                 final_obj,
                 hv,
-                igd_plus,
-                igd_plus_source,
                 obj_min,
                 obj_max,
                 final_output_size=population_size if official_pool_mode else None,
@@ -1545,11 +1526,10 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, m
         lambda x_test: surrogate_predict_with_ensemble(x_test, surrogate_pools),
         problem_name=problem_name,
     )
-    hv, igd_plus, igd_plus_source, obj_min, obj_max = metrics or _metric_context(
+    hv, obj_min, obj_max = metrics or _metric_context(
         problem_name,
         benchmark_problem,
         objective_values=config.get("metric_reference_values", f_init),
-        fallback_reference_values=config.get("igd_reference_values"),
     )
 
     run_results = []
@@ -1625,7 +1605,7 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, m
             # DDMOEAGANProblem.F is the critic-adjusted selection fitness.  It
             # must remain internal to optimization and is not a surrogate
             # objective prediction.  Recompute the ensemble mean at the fixed
-            # final candidates for MSE/HV/IGD+ evaluation.
+            # final candidates for MSE/HV evaluation.
             final_surrogate_objectives = surrogate_predict_with_ensemble(
                 final_x, surrogate_pools
             )
@@ -1634,8 +1614,6 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, m
                 final_x,
                 final_surrogate_objectives,
                 hv,
-                igd_plus,
-                igd_plus_source,
                 obj_min,
                 obj_max,
                 final_output_size=population_size if official_pool_mode else None,

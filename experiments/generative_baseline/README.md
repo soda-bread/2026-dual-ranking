@@ -18,7 +18,7 @@ directories, datasets, evaluation scripts, and duplicate network definitions.
 | Surrogate | ParetoFlow uses independent objective MLPs with exponential LR decay and validation-PCC checkpoints | Reuses the shared MLP/scaler/predictor components but follows ParetoFlow's own 0.98 LR-decay and validation-PCC checkpoint protocol by default; `trainer: dl_baseline` restores the previous trainer |
 | ParetoFlow network | Method directory contains separate `FlowMatching` and `VectorFieldNet` implementations | Reuses the existing implementations in `external/offline-moo` |
 | True function | Original scripts call it during their respective evaluation stages | Called once by the unified evaluator after final candidates are selected |
-| Metrics | Commonly task min-max normalization, a `1.1` reference point, and D-best | Fixed normalized HV reference of `1.1` per objective, official/full-pool normalization, and IGD+ |
+| Metrics | Commonly task min-max normalization, a `1.1` reference point, and D-best | Off-MOO-Bench HV: min-max normalization with the official training and test pools, reference point 2.2 times the normalized nadir point, 100th/75th/50th percentile; D(best) is scored once for all methods by `experiments/d_best.py` |
 | Failures and reproducibility | Recorded independently by each method | Configuration and subset hashes, failure rows, independent model/optimization seeds, and resume support |
 
 The adapters preserve the following core mechanisms:
@@ -32,8 +32,8 @@ The adapters preserve the following core mechanisms:
   and late-stage surrogate-gradient guidance.
 
 PCD is a direct conditional generator without a separate objective surrogate.
-Its `MSEpre` and `MSEsur_real` values are NaN. HV and IGD+ are computed
-from true objectives.
+Its `MSEpre` and `MSEsur_real` values are NaN. HV is computed from true
+objectives.
 
 ## Fidelity and Protocol Adaptations
 

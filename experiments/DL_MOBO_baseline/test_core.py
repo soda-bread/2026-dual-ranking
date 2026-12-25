@@ -69,29 +69,35 @@ class SharedEvaluationTests(unittest.TestCase):
         candidates = np.array([[.1], [.2], [.3], [.4]])
         truth = np.array([[.1, .9], [.2, .8], [.3, .7], [.4, np.inf]])
         prediction = np.array([[.2, .8], [.3, np.nan], [.4, .6], [.5, .5]])
+        # The VLMOP1 nadir point is (4, 4), so these bounds put it at one.
         metrics = candidate_metric_context("vlmop1", problem, np.array([[0., 0.], [4., 4.]]))
-        hv, igd, _, lower, upper = metrics
+        hv, lower, upper = metrics
         with (
             patch("src.offline_moo_adapter.evaluate_offline_moo_objectives_and_feasibility",
                   return_value=(truth, np.array([True, True, False, True]))),
             patch.object(hv, "do", wraps=hv.do) as compute_hv,
-            patch.object(igd, "do", wraps=igd.do) as compute_igd,
         ):
             paired = evaluate_final_candidates(problem, candidates, metrics, surrogate_y=prediction)
-            compute_hv.assert_called_once()
-            compute_igd.assert_called_once()
+            # The whole set, then what is left after its best 25% and 50% are removed.
+            self.assertEqual(compute_hv.call_count, 3)
             true_only = evaluate_final_candidates(problem, candidates, metrics)
 
         self.assertNotIn("HVsur", paired)
-        self.assertNotIn("IGDplus_sur", paired)
+        self.assertFalse([name for name in paired if "IGD" in name])
+        np.testing.assert_allclose(paired["normalized_ref"], [2.2, 2.2])
         np.testing.assert_array_equal(paired["candidates"], candidates[:1])
         np.testing.assert_array_equal(paired["real_y"], truth[:1])
         np.testing.assert_array_equal(paired["surrogate_y"], prediction[:1])
-        self.assertEqual((paired["HVreal"], paired["IGDplus"]), score_objectives(truth[:1], hv, igd, lower, upper))
+        self.assertEqual(paired["HVreal"], score_objectives(truth[:1], hv, lower, upper))
+        self.assertAlmostEqual(paired["HVreal"], (2.2 - .1 / 4) * (2.2 - .9 / 4))
+        # One surviving row: a quarter or a half of it rounds down to nothing removed.
+        self.assertEqual((paired["HVreal_75th"], paired["HVreal_50th"]), (paired["HVreal"],) * 2)
+        self.assertEqual(true_only["HVreal_75th"], true_only["HVreal"])
+        self.assertLess(true_only["HVreal_50th"], true_only["HVreal"])
         self.assertAlmostEqual(paired["MSEsur_real"], .01)
         np.testing.assert_array_equal(true_only["candidates"], candidates[:2])
         self.assertIsNone(true_only["surrogate_y"])
-        self.assertTrue(np.isfinite(true_only["IGDplus"]))
+        self.assertTrue(np.isfinite(true_only["HVreal"]))
 
     def test_baseline_loaders_reuse_the_configured_re22_task(self):
         from experiments.DL_MOBO_baseline import core
@@ -256,8 +262,10 @@ class ResumeTests(unittest.TestCase):
             "opt_seed": 2,
             "configured_n_gen": 3,
             "configured_pop_size": 10,
-            "igdplus_reference_source": "problem_pareto_front",
-            "hv_reference_point_normalized": "[1.1, 1.1]",
+            # Bounds that put the ZDT1 nadir point at one.
+            "objective_min": "[0.0, 0.0]",
+            "objective_max": "[1.0, 7.8250663]",
+            "hv_reference_point_normalized": "[2.2, 2.2]",
             "status": "success",
         }
         with tempfile.TemporaryDirectory() as directory:
@@ -271,11 +279,12 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual(read_success_keys(path), {result_key(previous), result_key(row)})
             with path.open(newline="") as handle:
                 reader = csv.DictReader(handle)
-                self.assertNotIn("HVsur", reader.fieldnames)
-                self.assertNotIn("IGDplus_sur", reader.fieldnames)
+                # Columns of indicators that are no longer reported are dropped.
+                self.assertFalse(
+                    [name for name in reader.fieldnames if name == "HVsur" or "IGD" in name]
+                )
                 previous_record = next(reader)
                 self.assertEqual(previous_record["HVreal"], "0.4")
-                self.assertEqual(previous_record["IGDplus"], "0.2")
 
 
 if __name__ == "__main__":

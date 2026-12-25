@@ -17,11 +17,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from experiments.method_registry import METHOD_REGISTRY  # noqa: E402
-from experiments.result_recording import LEGACY_SURROGATE_METRIC_FIELDS  # noqa: E402
+from experiments.result_recording import LEGACY_METRIC_FIELDS  # noqa: E402
 from experiments.sample_size_common import PRIMARY_CATEGORIES  # noqa: E402
 from experiments.sample_size_summary import (  # noqa: E402
     current_hv_mask,
-    current_igd_plus_mask,
     read_result_frame,
     result_paths,
 )
@@ -45,7 +44,7 @@ CELL_KEYS = (
     "configured_n_gen",
     "configured_pop_size",
 )
-MAXIMIZE_METRICS = {"HVreal"}
+MAXIMIZE_METRICS = {"HVreal", "HVreal_75th", "HVreal_50th"}
 
 
 def _cliffs_delta(left, right):
@@ -95,11 +94,9 @@ def _load_results(results_dir):
 
 
 def analyze(results, metric, controls):
-    if metric not in results or metric in LEGACY_SURROGATE_METRIC_FIELDS:
+    if metric not in results or metric in LEGACY_METRIC_FIELDS:
         raise ValueError(f"Result column is missing: {metric}")
     results = results.copy()
-    if metric == "IGDplus":
-        results = results.loc[current_igd_plus_mask(results)].copy()
     if metric in MAXIMIZE_METRICS:
         results = results.loc[current_hv_mask(results)].copy()
     results[metric] = pd.to_numeric(results[metric], errors="coerce")

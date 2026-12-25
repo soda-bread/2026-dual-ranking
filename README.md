@@ -121,31 +121,48 @@ f_real = problem.evaluate(solution, return_values_of=["F"])
 
 Metrics are then computed as:
 
-- `MSE_sur_real`: MSE between `obj` and `f_real`.
-- `HV_real`: hypervolume computed using true objectives.
-- `IGDplus`: IGD+ computed from true objectives.
+- `MSEsur_real`: MSE between `obj` and `f_real`.
+- `HVreal`: hypervolume of the true objectives of all returned solutions (the
+  100th percentile of Off-MOO-Bench).
+- `HVreal_75th`, `HVreal_50th`: hypervolume of what is left after the best 25%
+  and the best 50% of the returned solutions are removed.
 
 ### Metric Protocol
 
-For each offline dataset, objective values are min-max normalized with the
-training objectives only:
+The evaluation follows Off-MOO-Bench. Objective values are min-max normalized
+with the bounds of the official training and test objectives of the task, which
+are the same for every N, seed, and method:
 
 ```text
-y_norm = (y - y_train_min) / (y_train_max - y_train_min)
+y_norm = (y - y_min) / (y_max - y_min)
 ```
 
-HV uses a fixed reference of `1.1` per objective in normalized space, as in
-QI-distortion. No clipping is applied to final solutions. The same normalization
-is used for IGD+. The 27 benchmark reference
-sets from QI-distortion are bundled with per-front SHA-256 fingerprints. In
-official-pool mode, VLMOP3 and MO-Portfolio use a fixed non-dominated set from
-the full official training pool across every N, seed, and method. The two
-sources are distinguished in `igdplus_reference_source`. LHS runs without a
-benchmark front use the current offline non-dominated set.
+The HV reference point is the nadir point of the task, normalized in the same
+way and multiplied by 2.2. The nadir point is the one the upstream problem
+returns from `get_nadir_point()`. `src/problem_specs.py` lists the values and
+the data loader checks them against the upstream task. The normalized nadir
+point is not exactly one on every task, so the reference point differs between
+tasks: 2.2 per objective on most of them, about (0.56, 0.59) on VLMOP1. No
+clipping is applied to final solutions.
 
-The reference paper reports HV, not IGD/IGD+, for its benchmark results because
-true Pareto fronts are unavailable for many real tasks. IGD+ here is a
-paper-compatible extension rather than a reproduced paper metric.
+For the 75th and 50th percentile, the best solutions are chosen with the
+NSGA-II selection: whole non-dominated fronts in order, then the largest
+crowding distances in the last front. The number of removed solutions is
+rounded down.
+
+`D(best)` is the reference entry of Off-MOO-Bench: the best solutions that are
+already in the offline data. `experiments/d_best.py` applies the same selection
+to the N offline samples a method is trained on, keeps as many solutions as a
+method returns (`pop_size`), and scores their stored objective values.
+`run_baselines.py` writes it to `results_d_best.csv`, with one row per
+optimization seed so that the summary ranks it next to the methods. D(best) has
+no surrogate, so it has no MSE.
+
+Primary runs also record these metrics for the populations of generations 1,
+10, 20, ..., `n_gen` in the JSON column `generation_metrics`. Generation 1 is
+the initial population. The populations are scored after the run, outside the
+measured optimization time. The summary writes their means to
+`csv/generation_curves.csv` for plotting.
 
 ### Uncertainty Protocol
 
@@ -171,7 +188,7 @@ parameters as EBU-DR, but optimizes only the adjusted objective vector, without
 concatenating the original surrogate predictions. Non-dominated sorting,
 crowding distance, and mating dominance all use that vector. Reported
 `MSEsur_real` compares the original surrogate predictions with true objectives
-at the returned decisions. HV and IGD+ use true objectives.
+at the returned decisions. HV uses true objectives.
 All four categories share one final surrogate per offline-data cell and EBU-DR
 and EBU-only share the calibration cache. Existing categories' protocol keys
 are unchanged; adding EBU-only does not invalidate their completed results.

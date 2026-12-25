@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from experiments.d_best import PROTOCOL_VERSION as D_BEST_PROTOCOL_VERSION
+from experiments.method_registry import D_BEST_METHOD
 from experiments.sample_size_summary import summarize
 from experiments.sample_size_common import current_protocol_version
 from experiments.DL_MOBO_baseline.core import current_protocol_version as dl_protocol_version
@@ -28,9 +30,10 @@ def _row(method, **overrides):
         "MSEpre": 1.0,
         "MSEsur_real": 1.0,
         "HVreal": 1.0,
-        "hv_reference_point_normalized": "[1.1, 1.1]",
-        "IGDplus": 1.0,
-        "igdplus_reference_source": "problem_pareto_front",
+        # Bounds that put the ZDT1 nadir point at one; its reference is 2.2 times that.
+        "objective_min": "[0.0, 0.0]",
+        "objective_max": "[1.0, 7.8250663]",
+        "hv_reference_point_normalized": "[2.2, 2.2]",
         "status": "success",
     }
     row.update(overrides)
@@ -68,37 +71,72 @@ class CombinedSummaryTests(unittest.TestCase):
             self.assertEqual(problem.loc[problem["metric"] == "MSEpre", "method"].tolist(), [baseline])
             lhs, problem, _, _ = summarize(custom, root / "primary-summary", write_plots=False)
             self.assertNotIn("MSEpre", lhs.columns)
-            self.assertEqual(set(problem["metric"]), {"HVreal", "IGDplus", "MSEsur_real"})
+            self.assertEqual(set(problem["metric"]), {"HVreal", "MSEsur_real"})
             with self.assertWarnsRegex(RuntimeWarning, "Excluded 1 rows"):
                 lhs, problem, ranks, _ = summarize(
                     custom, root / "stale", write_plots=False, method_settings={},
                 )
             self.assertTrue(lhs.empty and problem.empty and ranks.empty)
 
-    def test_igd_ranks_use_only_shared_seed_pairs(self):
+    def test_hv_ranks_use_only_shared_seed_pairs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             rows = [
-                _row("A", opt_seed=1, IGDplus=0.1),
-                _row("B", opt_seed=2, IGDplus=0.5),
+                _row("A", opt_seed=1, HVreal=0.9),
+                _row("B", opt_seed=2, HVreal=0.1),
             ]
             path = root / "results_fixture.csv"
             pd.DataFrame(rows).to_csv(path, index=False)
             _, _, ranks, _ = summarize(root, root / "disjoint", write_plots=False)
-            self.assertNotIn("IGDplus", set(ranks["metric"]))
+            self.assertNotIn("HVreal", set(ranks["metric"]))
 
-            rows.extend([_row("A", opt_seed=3, IGDplus=0.8), _row("B", opt_seed=3, IGDplus=0.6)])
+            # Over all of its runs A has the larger mean; on the shared seed B wins.
+            rows.extend([_row("A", opt_seed=3, HVreal=0.2), _row("B", opt_seed=3, HVreal=0.6)])
             pd.DataFrame(rows).to_csv(path, index=False)
             _, _, ranks, _ = summarize(root, root / "paired", write_plots=False)
-            igd_ranks = ranks.loc[ranks["metric"] == "IGDplus"].set_index("method")["average_rank"]
-            self.assertEqual(igd_ranks.to_dict(), {"A": 2.0, "B": 1.0})
+            hv_ranks = ranks.loc[ranks["metric"] == "HVreal"].set_index("method")["average_rank"]
+            self.assertEqual(hv_ranks.to_dict(), {"A": 2.0, "B": 1.0})
+
+    def test_d_best_is_ranked_by_hv_next_to_the_methods(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            reference = {"protocol_version": D_BEST_PROTOCOL_VERSION, "MSEsur_real": None}
+            rows = [
+                _row("A", opt_seed=1, HVreal=0.9),
+                _row("A", opt_seed=2, HVreal=0.3),
+                _row(D_BEST_METHOD, opt_seed=1, HVreal=0.5, **reference),
+                _row(D_BEST_METHOD, opt_seed=2, HVreal=0.5, **reference),
+            ]
+            for row in rows[2:]:
+                row.pop("MSEpre")
+            pd.DataFrame(rows[:2]).to_csv(root / "results_fixture.csv", index=False)
+            path = root / "results_d_best.csv"
+            pd.DataFrame(rows[2:]).to_csv(path, index=False)
+            _, problem, ranks, _ = summarize(root, root / "summary", write_plots=False)
+            hv_ranks = ranks.loc[ranks["metric"] == "HVreal"].set_index("method")["average_rank"]
+            self.assertEqual(hv_ranks.to_dict(), {"A": 1.0, D_BEST_METHOD: 2.0})
+            # It has no surrogate, so it takes no part in the error metrics.
+            self.assertEqual(
+                set(problem.loc[problem["method"] == D_BEST_METHOD, "metric"]), {"HVreal"}
+            )
+            self.assertEqual(
+                set(ranks.loc[ranks["method"] == D_BEST_METHOD, "metric"]), {"HVreal"}
+            )
+
+            pd.DataFrame(
+                [dict(row, protocol_version="d_best_v0") for row in rows[2:]]
+            ).to_csv(path, index=False)
+            with self.assertWarnsRegex(RuntimeWarning, "Excluded 2 rows"):
+                lhs, _, _, _ = summarize(root, root / "stale", write_plots=False)
+            self.assertEqual(set(lhs["method"]), {"A"})
 
     def test_old_hv_is_excluded_without_discarding_other_metrics(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             rows = [
                 _row("A", HVreal=0.4),
-                _row("B", HVreal=99.0, hv_reference_point_normalized="[1.0, 1.0]"),
+                # The reference point used before the Off-MOO-Bench one.
+                _row("B", HVreal=99.0, hv_reference_point_normalized="[1.1, 1.1]"),
             ]
             pd.DataFrame(rows).to_csv(root / "results_fixture.csv", index=False)
             with self.assertWarnsRegex(RuntimeWarning, "Excluded 1 HV values"):
@@ -106,7 +144,7 @@ class CombinedSummaryTests(unittest.TestCase):
             self.assertNotIn("HVreal", set(ranks["metric"]))
             values = problem.set_index(["method", "metric"])["overall_mean"]
             self.assertTrue(pd.isna(values["B", "HVreal"]))
-            self.assertEqual(values["B", "IGDplus"], 1.0)
+            self.assertEqual(values["B", "MSEsur_real"], 1.0)
 
     def test_primary_dl_and_generative_columns_are_merged(self):
         with tempfile.TemporaryDirectory() as directory:

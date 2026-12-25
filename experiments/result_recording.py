@@ -13,9 +13,13 @@ except ImportError:
     fcntl = None
 
 
-LEGACY_SURROGATE_METRIC_FIELDS = {
+# Columns of metrics that are no longer reported: surrogate-space HV and every
+# IGD+ value.  They are dropped when an older result file is read or upgraded.
+LEGACY_METRIC_FIELDS = {
     "HVsur", "HV_sur", "HV_sur_mean", "HV_sur_std",
     "IGDplus_sur", "IGD_plus_sur", "IGD_plus_sur_mean", "IGD_plus_sur_std",
+    "IGDplus", "igdplus_reference_source",
+    "IGD_plus_real", "IGD_plus_source", "IGD_plus_real_mean", "IGD_plus_real_std",
 }
 
 
@@ -56,7 +60,7 @@ def append_csv_rows(path, fields, rows, *, keep_other_fields=False):
                 fields += tuple(
                     name for name in old_fields
                     if name not in fields
-                    and name not in LEGACY_SURROGATE_METRIC_FIELDS
+                    and name not in LEGACY_METRIC_FIELDS
                     and not name.endswith("_HV_sur")
                 )
             if not old_fields or old_fields == fields:
@@ -106,9 +110,6 @@ def _summary_rows(method_name, optimizer_names, problem_names, all_results):
                 results.get("mse_sur_real_list", results.get("sur_real_mse_list", []))
             )
             hv_real_mean, hv_real_std = _mean_std(results.get("hv_real_list", []))
-            igd_plus_real_mean, igd_plus_real_std = _mean_std(
-                results.get("igd_plus_real_list", [])
-            )
             rows.append(
                 {
                     "timestamp": timestamp,
@@ -121,8 +122,6 @@ def _summary_rows(method_name, optimizer_names, problem_names, all_results):
                     "MSE_sur_real_std": mse_sur_real_std,
                     "HV_real_mean": hv_real_mean,
                     "HV_real_std": hv_real_std,
-                    "IGD_plus_real_mean": igd_plus_real_mean,
-                    "IGD_plus_real_std": igd_plus_real_std,
                 }
             )
     return rows
@@ -149,8 +148,6 @@ def _seed_detail_rows(method_name, optimizer_names, problem_names, all_results):
                             detail.get("sur_real_mse"),
                         ),
                         "HV_real": detail.get("hv_real"),
-                        "IGD_plus_real": detail.get("igd_plus_real"),
-                        "IGD_plus_source": detail.get("igd_plus_source"),
                         "HV_bounds_check": detail.get("hv_bounds_check"),
                         "solution_count": (
                             detail.get("solution_count")
@@ -228,8 +225,6 @@ def append_seed_txt(method_name, optimizer_names, problem_names, all_results, ou
                 "seed={seed} | time={time} | MSE_test={MSE_test} | "
                 "MSE_sur_real={MSE_sur_real} | "
                 "HV_real={HV_real} | HV_bounds_check={HV_bounds_check} | "
-                "IGD_plus_real={IGD_plus_real} | "
-                "IGD_plus_source={IGD_plus_source} | "
                 "solution_count={solution_count}\n".format(
                     method=row["method"],
                     optimizer=row["optimizer"],
@@ -239,8 +234,6 @@ def append_seed_txt(method_name, optimizer_names, problem_names, all_results, ou
                     MSE_test=_raw_value(row["MSE_test"]),
                     MSE_sur_real=_raw_value(row["MSE_sur_real"]),
                     HV_real=_raw_value(row["HV_real"]),
-                    IGD_plus_real=_raw_value(row["IGD_plus_real"]),
-                    IGD_plus_source=row["IGD_plus_source"],
                     HV_bounds_check=row["HV_bounds_check"],
                     solution_count=row["solution_count"],
                 )
@@ -262,8 +255,6 @@ def append_single_seed_txt(method_name, optimizer_name, problem_name, detail, ou
         "MSE_test": detail.get("mse_test", detail.get("offline_test_mse")),
         "MSE_sur_real": detail.get("mse_sur_real", detail.get("sur_real_mse")),
         "HV_real": detail.get("hv_real"),
-        "IGD_plus_real": detail.get("igd_plus_real"),
-        "IGD_plus_source": detail.get("igd_plus_source"),
         "HV_bounds_check": detail.get("hv_bounds_check"),
         "solution_count": detail.get("solution_count"),
         "no_feasible_solution": detail.get("no_feasible_solution", False),
@@ -274,8 +265,6 @@ def append_single_seed_txt(method_name, optimizer_name, problem_name, detail, ou
         "seed={seed} | time={time} | MSE_test={MSE_test} | "
         "MSE_sur_real={MSE_sur_real} | "
         "HV_real={HV_real} | HV_bounds_check={HV_bounds_check} | "
-        "IGD_plus_real={IGD_plus_real} | "
-        "IGD_plus_source={IGD_plus_source} | "
         "solution_count={solution_count} | no_feasible_solution={no_feasible_solution} | "
         "no_feasible_reason={no_feasible_reason}\n"
     ).format(
@@ -288,8 +277,6 @@ def append_single_seed_txt(method_name, optimizer_name, problem_name, detail, ou
         MSE_test=_raw_value(row["MSE_test"]),
         MSE_sur_real=_raw_value(row["MSE_sur_real"]),
         HV_real=_raw_value(row["HV_real"]),
-        IGD_plus_real=_raw_value(row["IGD_plus_real"]),
-        IGD_plus_source=row["IGD_plus_source"],
         HV_bounds_check=row["HV_bounds_check"],
         solution_count=row["solution_count"],
         no_feasible_solution=row["no_feasible_solution"],

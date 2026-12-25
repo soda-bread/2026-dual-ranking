@@ -35,7 +35,10 @@ class DRAnalysisTests(unittest.TestCase):
                     "family": "gpr_rbf",
                     "category": category,
                     "HVreal": value,
-                    "hv_reference_point_normalized": "[1.1, 1.1]",
+                    # Bounds that put the ZDT1 nadir point at one.
+                    "objective_min": "[0.0, 0.0]",
+                    "objective_max": "[1.0, 7.8250663]",
+                    "hv_reference_point_normalized": "[2.2, 2.2]",
                 })
         cell, aggregate, paired = analyze(
             pd.DataFrame(rows),

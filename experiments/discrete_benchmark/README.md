@@ -43,7 +43,7 @@ Use `--problems` to run a subset, for example `--problems BiTSP20,TriTSP20,BiKP5
 
 ## Baselines
 
-Run all ten baselines on the same default tasks with `run_baselines.py --discrete`. The runner uses the existing baseline configs for the five offline sample sizes (50, 100, 200, 400, and 1000), the 100 matched seed combinations per size, and each method's training and search budget. Use `--methods` or `--problems` to select a subset.
+Run all ten baselines and the `D(best)` reference entry on the same default tasks with `run_baselines.py --discrete`. The runner uses the existing baseline configs for the five offline sample sizes (50, 100, 200, 400, and 1000), the 100 matched seed combinations per size, and each method's training and search budget. Use `--methods` or `--problems` to select a subset.
 
 ```bash
 python -u experiments/run_baselines.py --discrete --dry-run
@@ -58,7 +58,7 @@ The default output root is `output/discrete_benchmark/baselines/`. The raw resul
 
 ## Server files and Slurm submission
 
-Sync the current `src/` and `experiments/` source trees and the root `requirements.txt`. Include `src/reference_fronts/`, `experiments/discrete_benchmark/run_baselines.sbatch`, and the vendored Prob-RVEA/Prob-MOEA-D and TGPR-MO packages under `experiments/baseline/`. Copy the working-tree versions of the source files, including the new discrete adapter files.
+Sync the current `src/` and `experiments/` source trees and the root `requirements.txt`. Include `experiments/discrete_benchmark/run_baselines.sbatch` and the vendored Prob-RVEA/Prob-MOEA-D and TGPR-MO packages under `experiments/baseline/`. Copy the working-tree versions of the source files, including the new discrete adapter files.
 
 Use the pinned `external/offline-moo` checkout at `1f62a521a171b94ab90e73715a272931f42a1395`. If the server has a Git checkout of this project, run `git submodule update --init external/offline-moo` there. Otherwise copy the submodule code to the same relative path. The permutation `.pt` instances and the Regex and ZINC oracle `.pkl` files live in that checkout. Separately copy the official data folders listed above to `external/offline-moo/data/`, and the EvoXBench `database` and `data` directories to `external/offline-moo/off_moo_bench/problem/mo_nas/`. Git does not carry these three paths, because the upstream `.gitignore` excludes them. Each data folder contains the train and test `x` and `y` arrays and its `_fronts.json` file.
 
