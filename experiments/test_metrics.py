@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import io
 import json
@@ -33,6 +34,30 @@ FRONTS = np.array([
     [0.0, 4.0], [1.0, 2.0], [4.0, 0.0],
     [1.0, 5.0], [2.0, 3.0], [3.0, 2.5], [5.0, 1.0],
 ])
+
+
+# Upstream commit 03c0867 as text edits of ``utils.py``, for a submodule that
+# is pinned before it.
+UPSTREAM_FIX_03C0867 = (
+    (
+        "def get_N_nondominated_index(Y_all, num_ret, is_all_data=False) -> List[int]:\n"
+        "    if is_all_data:",
+        "def get_N_nondominated_index(Y_all, num_ret, is_all_data=False) -> List[int]:\n"
+        "    assert num_ret >= 0\n"
+        "    if num_ret == 0:\n"
+        "        return []\n"
+        "    if is_all_data:",
+    ),
+    ("indices_select += [int(i) for i in I]", "indices_select += [int(front[i]) for i in I]"),
+)
+
+
+def _function_definitions(source):
+    return {
+        node.name: ast.dump(node)
+        for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef)
+    }
 
 
 def _upstream_hv():
@@ -107,25 +132,52 @@ class ReferencePointTests(unittest.TestCase):
         self.assertFalse(hv_reference_is_current("no-such-problem", "[0.55, 1.1]", lower, upper))
 
 
+class UpstreamCopyTests(unittest.TestCase):
+    def test_selection_functions_are_the_upstream_ones(self):
+        from src import off_moo_selection
+        from src.offline_moo_adapter import offline_moo_root
+
+        try:
+            upstream = (offline_moo_root() / "utils.py").read_text(encoding="utf-8")
+        except (OSError, RuntimeError) as error:
+            self.skipTest(f"Off-MOO-Bench is not available: {error}")
+        if "int(front[i])" not in upstream:
+            for before, after in UPSTREAM_FIX_03C0867:
+                self.assertEqual(upstream.count(before), 1)
+                upstream = upstream.replace(before, after)
+        ours = _function_definitions(Path(off_moo_selection.__file__).read_text(encoding="utf-8"))
+        theirs = _function_definitions(upstream)
+        self.assertEqual(
+            set(ours),
+            {"calc_crowding_distance", "_get_fronts", "get_N_nondominated_index", "get_quantile_solutions"},
+        )
+        for name, definition in ours.items():
+            with self.subTest(function=name):
+                self.assertEqual(definition, theirs[name])
+
+
 class SelectionTests(unittest.TestCase):
     def test_best_solutions_follow_the_nsga2_selection(self):
+        def chosen(values, count):
+            return sorted(best_solution_indices(values, count).tolist())
+
         # Whole fronts first, then the least crowded rows of the last front.
-        np.testing.assert_array_equal(best_solution_indices(FRONTS, 2), [0, 2])
-        np.testing.assert_array_equal(best_solution_indices(FRONTS, 3), [0, 1, 2])
-        np.testing.assert_array_equal(best_solution_indices(FRONTS, 5), [0, 1, 2, 3, 6])
-        # Row 5 has the larger crowding distance of the two inner rows (1.25 against 1.125).
-        np.testing.assert_array_equal(best_solution_indices(FRONTS, 6), [0, 1, 2, 3, 5, 6])
-        np.testing.assert_array_equal(best_solution_indices(FRONTS, 7), np.arange(7))
-        np.testing.assert_array_equal(best_solution_indices(FRONTS, 50), np.arange(7))
+        self.assertEqual(chosen(FRONTS, 2), [0, 2])
+        self.assertEqual(chosen(FRONTS, 3), [0, 1, 2])
+        self.assertEqual(chosen(FRONTS, 5), [0, 1, 2, 3, 6])
+        # Row 5 has the larger crowding distance of the two inner rows.
+        self.assertEqual(chosen(FRONTS, 6), [0, 1, 2, 3, 5, 6])
+        self.assertEqual(chosen(FRONTS, 7), list(range(7)))
+        self.assertEqual(chosen(FRONTS, 50), list(range(7)))
         # The selection does not depend on the scale of an objective.
-        np.testing.assert_array_equal(
-            best_solution_indices(FRONTS * [1000.0, 0.001] + [5.0, -3.0], 6), [0, 1, 2, 3, 5, 6],
-        )
+        self.assertEqual(chosen(FRONTS * [1000.0, 0.001] + [5.0, -3.0], 6), [0, 1, 2, 3, 5, 6])
+        # Rows come back in the upstream order: front by front.
+        self.assertEqual(best_solution_indices(FRONTS, 5).tolist()[:3], [0, 1, 2])
 
     def test_repeated_objective_vectors_count_as_fully_crowded(self):
         values = np.vstack((FRONTS, FRONTS[[4]]))
         # The copy of row 4 is passed over although both inner rows are kept.
-        np.testing.assert_array_equal(best_solution_indices(values, 7), [0, 1, 2, 3, 4, 5, 6])
+        self.assertEqual(sorted(best_solution_indices(values, 7).tolist()), [0, 1, 2, 3, 4, 5, 6])
 
     def test_invalid_input_is_rejected(self):
         for values, count in ((FRONTS, 0), (FRONTS[:0], 1), (FRONTS[0], 1)):
@@ -139,14 +191,21 @@ class SelectionTests(unittest.TestCase):
         np.testing.assert_array_equal(
             percentile_solutions(values, 0.75), values[[1, 3, 4, 5, 6, 7]],
         )
-        # Half: the first front and the first extreme row of the second one.
+        # Half: the first front and one of the two extreme rows of the second
+        # one.  Both have an infinite crowding distance; upstream takes the
+        # one that its sort puts last.
         np.testing.assert_array_equal(
-            percentile_solutions(values, 0.50), values[[4, 5, 6, 7]],
+            percentile_solutions(values, 0.50), values[[3, 4, 5, 7]],
         )
         # As upstream, the number of removed rows is rounded down.
         np.testing.assert_array_equal(percentile_solutions(values[:3], 0.75), values[:3])
-        np.testing.assert_array_equal(percentile_solutions(values[:3], 0.50), values[[1, 2]])
+        self.assertEqual(len(percentile_solutions(values[:3], 0.50)), 2)
         self.assertEqual(len(percentile_solutions(values[:0], 0.5)), 0)
+        # The rows keep their order and their dtype.
+        single = values.astype(np.float32)
+        kept = percentile_solutions(single, 0.75)
+        self.assertEqual(kept.dtype, np.float32)
+        np.testing.assert_array_equal(kept, single[[1, 3, 4, 5, 6, 7]])
         with self.assertRaises(ValueError):
             percentile_solutions(values, 1.0)
 
@@ -161,12 +220,12 @@ class SelectionTests(unittest.TestCase):
         self.assertGreater(full, scores["HVreal_75th"])
         self.assertGreater(scores["HVreal_75th"], scores["HVreal_50th"])
         self.assertAlmostEqual(
-            scores["HVreal_50th"], score_objectives(values[[4, 5, 6, 7]], hv, lower, upper),
+            scores["HVreal_50th"], score_objectives(values[[3, 4, 5, 7]], hv, lower, upper),
         )
-        # Rows (2, 3), (3, 2.5) and (5, 1) against the reference point (22, 22).
+        # Rows (1, 5), (2, 3) and (3, 2.5) against the reference point (22, 22).
         self.assertAlmostEqual(
             scores["HVreal_50th"],
-            (20 * 19 + (22 - 3) * (3 - 2.5) + (22 - 5) * (2.5 - 1)) / 100,
+            ((22 - 1) * (22 - 5) + (22 - 2) * (5 - 3) + (22 - 3) * (3 - 2.5)) / 100,
         )
 
 

@@ -31,7 +31,7 @@ from experiments.method_registry import D_BEST_METHOD  # noqa: E402
 from src.problem_specs import PROBLEM_SPECS, canonical_problem_name  # noqa: E402
 
 
-PROTOCOL_VERSION = "d_best_v1_offline_subset_nsga2_selection"
+PROTOCOL_VERSION = "d_best_v2_offline_subset_off_moo_selection"
 RESULT_FILENAME = "results_d_best.csv"
 RESULT_FIELDS = (
     "problem", "method", "dataset_source", "protocol_version",

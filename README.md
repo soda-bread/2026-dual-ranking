@@ -148,7 +148,13 @@ clipping is applied to final solutions.
 For the 75th and 50th percentile, the best solutions are chosen with the
 NSGA-II selection: whole non-dominated fronts in order, then the largest
 crowding distances in the last front. The number of removed solutions is
-rounded down.
+rounded down. The selection is the upstream code itself:
+`src/off_moo_selection.py` holds `get_quantile_solutions` and the functions it
+calls, copied from `utils.py` of lamda-bbo/offline-moo at commit `64773b5`.
+The submodule is pinned before the upstream fix of this selection (`03c0867`),
+so the functions are copied instead of imported. The crowding distance is
+computed in single precision with PyTorch, as upstream does, here always on
+the CPU.
 
 `D(best)` is the reference entry of Off-MOO-Bench: the best solutions that are
 already in the offline data. `experiments/d_best.py` applies the same selection

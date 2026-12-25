@@ -4,7 +4,8 @@ Objectives are min-max normalized with the bounds of the official data, and
 the reference point is the normalized upstream nadir point times 2.2, as in
 ``off_moo_bench.evaluation.metrics.hv`` and the upstream experiment scripts.
 Like them, a returned set is scored three times: all of it (100th percentile),
-and what is left after its best 25% and its best 50% are removed.
+and what is left after its best 25% and its best 50% are removed.  The rows to
+remove are chosen by the upstream functions in ``src.off_moo_selection``.
 """
 
 from __future__ import annotations
@@ -13,7 +14,6 @@ import json
 
 import numpy as np
 from pymoo.indicators.hv import HV
-from pymoo.util.nds.non_dominated_sorting import NonDominatedSorting
 from sklearn.metrics import mean_squared_error
 
 from src.problem_specs import PROBLEM_SPECS, canonical_problem_name, get_nadir_point
@@ -203,55 +203,38 @@ def score_objectives(values, hv, obj_min, obj_max):
 
 
 def best_solution_indices(objective_values, count):
-    """Rows of the best ``count`` solutions under the NSGA-II selection.
+    """Rows of the best ``count`` solutions, as Off-MOO-Bench selects them.
 
-    Fronts are taken in non-dominated order, then the least crowded members of
-    the last front, where repeated objective vectors count as fully crowded.
-    Off-MOO-Bench uses this selection twice: on the training data for D(best),
-    the reference it reports next to the methods, and on a returned set to
-    remove its best solutions before the 75th and 50th percentile hypervolume.
+    The upstream function takes fronts in non-dominated order, then the least
+    crowded members of the last front, where repeated objective vectors count
+    as fully crowded.  Off-MOO-Bench uses this selection on the training data
+    for D(best), the reference it reports next to the methods, and on a
+    returned set to remove its best solutions before the 75th and 50th
+    percentile hypervolume.  Rows come back in the upstream order.
     """
 
-    from pymoo.operators.survival.rank_and_crowding.metrics import calc_crowding_distance
-    from pymoo.util.misc import find_duplicates
+    from src.off_moo_selection import get_N_nondominated_index
 
-    values = np.asarray(objective_values, dtype=float)
+    values = np.asarray(objective_values)
     if values.ndim != 2 or not len(values) or not np.isfinite(values).all():
         raise ValueError("Selection needs a nonempty finite 2D objective matrix.")
     count = int(count)
     if count < 1:
         raise ValueError("Selection must keep at least one solution.")
-    if count >= len(values):
-        return np.arange(len(values), dtype=np.intp)
-    selected = []
-    for front in NonDominatedSorting().do(values, n_stop_if_ranked=count):
-        front = np.asarray(front, dtype=np.intp)
-        remaining = count - len(selected)
-        if len(front) <= remaining:
-            selected.extend(front.tolist())
-        else:
-            unique = ~find_duplicates(values[front], epsilon=1e-32)
-            crowding = np.zeros(len(front))
-            crowding[unique] = calc_crowding_distance(values[front][unique])
-            # A stable order: larger crowding distance first, then the row index.
-            selected.extend(front[np.lexsort((front, -crowding))[:remaining]].tolist())
-        if len(selected) >= count:
-            break
-    return np.sort(np.asarray(selected, dtype=np.intp))
+    return np.asarray(get_N_nondominated_index(values, count), dtype=np.intp)
 
 
 def percentile_solutions(objective_values, quantile):
-    """Objective vectors left after the best ``1 - quantile`` share is removed."""
+    """Objective vectors left after the best ``1 - quantile`` share is removed.
 
-    values = np.asarray(objective_values, dtype=float)
+    This is ``get_quantile_solutions`` of the Off-MOO-Bench experiment scripts.
+    """
+
+    from src.off_moo_selection import get_quantile_solutions
+
     if not 0.0 < quantile < 1.0:
         raise ValueError("The kept share must lie strictly between zero and one.")
-    remove = int(len(values) * (1 - quantile))
-    if remove == 0:
-        return values
-    keep = np.ones(len(values), dtype=bool)
-    keep[best_solution_indices(values, remove)] = False
-    return values[keep]
+    return get_quantile_solutions(np.asarray(objective_values), quantile)
 
 
 def score_percentiles(values, hv, obj_min, obj_max):
