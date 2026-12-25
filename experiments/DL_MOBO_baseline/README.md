@@ -1,86 +1,139 @@
 # Off-MOO DL and MOBO baselines
 
-These methods belong only to the ten-baseline entry
-`.venv/bin/python experiments/run_baselines.py`. This directory's `run.py`
-remains the direct entry point for DL/MOBO-only runs.
+The default baseline entry runs four neural methods from
+[Off-MOO-Bench](https://github.com/lamda-bbo/offline-moo).
+The names retain the upstream spelling `Vallina`. The submodule is pinned to
+`1f62a521a171b94ab90e73715a272931f42a1395`.
 
-This directory adapts four methods from
-[`lamda-bbo/offline-moo`](https://github.com/lamda-bbo/offline-moo):
+- `End2End-Vallina` predicts all objectives with one MLP.
+- `MultiHead-Vallina` trains a shared feature extractor and one head per objective.
+- `MultipleModels-Vallina` trains a separate MLP per objective.
+- `MultipleModels-COM` trains a separate conservative model per objective.
 
-- `End2End-Vallina`: one MLP jointly predicts every objective;
-- `MultipleModels-Vallina`: one independently trained MLP per objective;
-- `MultipleModels-COM`: one conservative objective model per objective using
-  particle negatives and the COM Lagrangian;
-- `MOBO-Vallina` uses exact GPs with qNEHVI on continuous tasks and NSGA-II search of the GP lower confidence bound on discrete tasks.
+The fifth method, [MOBO-Vallina](#mobo-vallina), is available by explicit
+selection. This directory's `run.py` also supports all five methods directly.
 
-`Vallina` intentionally retains the spelling used by the upstream repository.
-The implementation was checked against upstream commit
-`1f62a521a171b94ab90e73715a272931f42a1395`, which is the submodule revision
-recorded by this repository.
+## Neural training and search
 
-## Protocol
+`official_neural.py` uses the upstream networks, trainers and data loader.
+All four neural methods receive the same N-row offline subset without pruning.
+The loader's `val_ratio: 0.9` assigns `int(0.9 * N)` rows to training and the
+remainder to validation. The two MultipleModels methods create a fresh split
+per objective, following the upstream training loop. The joint models use
+one split across objectives. Search uses the final epoch's weights.
 
-The implementation follows the upstream model, loss, optimizer, initialization,
-and default search budget, while adapting data handling to this repository's
-small official-pool subsets:
+The Vallina settings are 200 epochs, batch size 128 and Adam with an initial
+learning rate of 0.001 and cosine annealing. MultiHead uses the first entry
+of `neural.hidden_size` (2048) for both shared layers. The adapter passes
+every objective index to `MultiHeadModel` in dataset order for both NSGA-II
+and prediction error measurement.
 
-- nested random-prefix subsets for `N=50/100/200/400/1000`;
-- all selected `N` rows are used for model fitting. Upstream creates a 90/10
-  train/validation split and reports validation metrics, but the same run does
-  not reload a validation-selected checkpoint; the official test pool remains
-  evaluation-only here;
-- offline/model seeds and optimization seeds are independent;
-- neural methods use upstream NDS-ordered NSGA-II initialization; when
-  `N < pop_size`, LHS samples fill the shortage;
-- NSGA-II searches the true task bounds `[xl, xu]`. Upstream searches `[0, 1]`
-  after mapping through a dataset min-max envelope that includes its test pool.
-  The true-bound search keeps a common feasible domain across methods and
-  avoids test-set leakage;
-- final candidates are evaluated by the true problem only after optimization;
-- HV uses the fixed normalization bounds of the official training and test
-  pools and the Off-MOO-Bench reference point (2.2 times the normalized nadir
-  point), like every other runner in this repository.
+NSGA-II starts from the offline rows in Pareto-front order and eliminates
+duplicates. The default budget is 100 generations with a population of 100.
+Continuous designs and logits use the min-max bounds of the official train
+and test designs. Permutations stay in their original representation.
+Training uses only the selected offline subset. The final HV calculation
+uses the official train and test objective bounds and 2.2 times the
+normalized nadir point.
 
-The upstream neural defaults remain 2048-2048 LeakyReLU MLPs, 200 epochs, and
-batch size 128. The comparison budget is intentionally changed from upstream's
-50-generation/256-population run to 100 generations with population 100, so
-every method submits 100 solutions and neural NSGA-II methods use 10,000
-surrogate evaluations. Continuous MOBO also submits 100 solutions. Its CPU adaptation
-generates them in ten joint qNEHVI chunks of 10 rather than 100 sequential q=1
-optimizations. Completed chunks are registered as pending before the next
-chunk. It uses 32 MC samples, 64 raw samples, 4 restarts, at most 75 optimizer
-iterations, and baseline pruning. These settings replace the upstream 128 MC
-samples, 256 raw samples, 10 restarts, and 200 iterations because the complete
-small-data protocol evaluates 29 tasks, five N values, and paired offline and
-optimization seeds on CPU. The upstream non-dominated-first 256-row GP training
-cap is retained and becomes `min(256, N)` for small datasets. All DL/MOBO
-methods, including MOBO, use the same configured optimization seeds. This
-repository's non-dominated truncation differs from upstream
-`get_N_nondominated_index`: when the last Pareto front crosses the cap, the
-upstream helper mistakenly applies a front-local index as a global row index,
-whereas this adapter keeps the correctly addressed front order.
+### Where the search departs from the upstream code
 
-MOBO standardizes each GP objective with a z-score, whereas upstream applies a
-min-max transform. The qNEHVI reference point starts from the same raw-scale `1.1 * nadir` as
-upstream, then passes through the same objective z-score transform as the GP
-targets. This fixes an upstream scale mismatch in which a raw reference point
-is compared with normalized objectives. Likewise, this implementation scales
-designs once using the true problem bounds. Upstream first min-max normalizes
-them with the full dataset envelope (including its test pool) and then applies
-problem-bound normalization inside MOBO; on RE tasks whose bounds are not
-`[0, 1]`, that double normalization can map candidates outside the bounds.
-`ensure_dominated_reference: true` moves only invalid reference coordinates
-below the observed maximization values so qNEHVI remains defined on small
-subsets. On the six discrete tasks, MOBO uses Off-MOO's order or transformed
-categorical kernel on raw integer coordinates and searches the LCB with
-NSGA-II and the shared discrete operators. It uses the same GP training cap,
-objective standardization, population size, and generation budget as the
-rest of the discrete suite.
+The search follows upstream `MOEASolver` as `end2end/experiment.py` and
+`multiple_models/experiment.py` call it: `[0, 1]` of the dataset min-max
+envelope, pymoo's default operators on continuous designs and logits, order
+crossover, inversion mutation and start-from-zero repair on permutations,
+duplicate elimination, and a final population below 100 filled by repeating
+rows. The departures:
 
-The small-data adaptation deliberately disables upstream COM's additional 20%
-Pareto pruning so every method receives all selected `N` rows. COM keeps the
-same conservative loss, particle updates, and dual-alpha update; only the
-pruning-associated `1 / 0.2` global loss multiplier is omitted with pruning.
+- **Budget.** 100 generations with a population of 100; upstream runs 50
+  generations with a population of 256.
+- **Decoding of searched logits.** On the MO-NAS and sequence tasks upstream
+  converts the searched logits with `to_integers`. `to_logits` writes `k`
+  columns for a position with `k` classes, but `to_integers` reads `k - 1`
+  columns per position, so from the second position on it reads columns of
+  other positions. None of the 12,084 official C-10/MOP1 training designs is
+  recovered by `to_logits` followed by `to_integers` (58% of the positions
+  match). `aligned_to_integers` reads the columns that belong to each
+  position. `search.keep_upstream_to_integers: true` calls upstream's
+  function instead.
+- **Model inputs on permutation tasks.** Upstream trains on the raw
+  permutations (`normalize_xs: False`), but its surrogate problem passes every
+  searched permutation through `denormalize_x` (min-max) and `normalize_x`
+  (z-score) before the model. Here the model receives the permutation as it
+  was trained.
+- **Small data.** Upstream fills a population shortage with its `lhs`
+  function, which returns real numbers. On permutation tasks the shortage is
+  filled with random permutations.
+- **Infeasible architectures.** A search over logits can return C-10/MOP1
+  architectures that the benchmark rejects. The shared evaluator drops them
+  before scoring, as upstream does. In a trial at `N = 50` with 5 training
+  epochs, between 0 and 82 of the 100 returned architectures were feasible; a
+  run without a feasible architecture is recorded as failed.
+- **Portfolio repair.** As upstream, the repair acts on the normalized
+  designs during the search. The returned designs are repaired once more in
+  task coordinates, so that every submitted portfolio is valid.
+
+To select MultiHead alone, use
+`.venv/bin/python experiments/run_baselines.py --methods MultiHead-Vallina`.
+Its results are written to `results_multihead_vallina.csv` in the selected
+output directory.
+
+## MultipleModels-COM
+
+The COM adapter keeps the upstream model, optimizer, particle updates and
+conservative loss. Setting `com.data_pruning: false` disables both the
+top-20% filter and its fivefold loss multiplier. The official 90/10 split
+applies to all N rows. At N = 50, each model trains on 45 rows and validates
+on the other 5. All 50 rows remain available for search initialization.
+
+## MOBO-Vallina
+
+MOBO-Vallina is not part of the default baseline run. Select it with
+`--methods MOBO-Vallina` on `run_baselines.py` or on this directory's
+`run.py`. The reasons, found while aligning it with the upstream code:
+
+- **Upstream normalizes the designs twice.** `mobo/experiment.py` min-max
+  normalizes them, and `MOBOContinuous` normalizes the result again with the
+  raw problem bounds. On a task whose bounds are not `[0, 1]`, every candidate
+  is mapped outside the box and then clamped by `Task.predict`. On RE21 at
+  `N=50`, all 100 submitted solutions were the upper corner `(3, 3, 3, 3)` of
+  the box. ZDT1 and DTLZ2, whose bounds are `[0, 1]`, are not affected.
+- **Upstream compares a raw reference point with normalized objectives.** The
+  qNEHVI reference point is `1.1 * nadir` in raw objective units, while the
+  objectives are min-max normalized.
+- **Cost.** One run that selects 100 solutions took 1.6 minutes on RE21, 7
+  minutes on ZDT1 and 15 minutes on DTLZ2 at `N=50` on one Apple M1 thread.
+  A ZDT1 run at `N=1000` was stopped unfinished after 28 minutes. The
+  continuous tasks alone need 14,500 such runs.
+- **The upstream sequence branch stops with an error.** For the MO-NAS and
+  sequence tasks `mobo/experiment.py` unpacks three array dimensions from
+  logits that the official tasks return as two-dimensional arrays (checked on
+  C-10/MOP1 and Regex).
+
+What the implementation does:
+
+- Continuous tasks: `official_mobo.py` holds upstream's `MOBOContinuous`
+  class, copied without changes; a unit test compares it with the submodule.
+  The class fixes the qNEHVI settings (128 MC samples, 256 raw samples, 10
+  restarts, 200 L-BFGS-B iterations, 100 solutions selected sequentially) and
+  the GP training cap of 256 rows in NSGA-II order. The module supplies the
+  data as `mobo/experiment.py` does: min-max normalized designs and
+  objectives, the problem bounds and `1.1 * nadir`.
+  `mobo.keep_upstream_normalization: false` normalizes the designs once and
+  expresses the reference point in normalized objective units instead.
+- BoTorch 0.10 does not accept the `partitioning` argument that the upstream
+  class passes to qNEHVI. BoTorch 0.8.5, which upstream pins, accepts and
+  ignores it, so the argument is dropped.
+- Discrete tasks: `discrete_mobo.py` follows `MOBOPermutation` and
+  `MOBOSequence`: the same GP training rows, min-max objectives, fixed noise
+  levels, marginal likelihoods and lower confidence bound, with 200 NSGA-II
+  generations and duplicate elimination. Designs stay integer coordinates.
+  The order kernel computes the upstream kernel in vectorized form (a unit
+  test compares the two). The categorical kernel divides the number of
+  differing positions by the number of positions, as the upstream docstring
+  states; the upstream code divides by the number of rows of its first
+  argument, which is constant in an upstream run but not here. The search
+  uses the operators of `experiments/discrete_benchmark/`.
 
 ## Installation
 
@@ -119,11 +172,11 @@ Small End2End smoke run:
   --device cpu
 ```
 
-Run all four methods for one paired subset:
+The following command includes MOBO-Vallina alongside the four neural baselines.
 
 ```bash
 .venv/bin/python experiments/DL_MOBO_baseline/run.py \
-  --methods End2End-Vallina,MultipleModels-Vallina,MultipleModels-COM,MOBO-Vallina \
+  --methods End2End-Vallina,MultiHead-Vallina,MultipleModels-Vallina,MultipleModels-COM,MOBO-Vallina \
   --problems zdt1 \
   --training-sizes 100 \
   --offline-seeds 1 \
@@ -166,6 +219,10 @@ Successful runs are skipped by default. Use `--no-resume` to run them again.
 Runs write one `results_<method>.csv` per method directly under the selected
 output directory and store candidate objectives under `candidates/<method>/`.
 Resume reads both the per-method files and an existing `dl_baselines.csv`.
+
+The `+com_unpruned_90_10_v1` revision in `protocol_version` separates COM
+results from earlier runs with pruning or no validation holdout. Resume
+and summary selection use the current method revision.
 
 Protocol v3 fixes the LHS-fill seed used by neural methods when `N < 256`.
 Existing neural results for `N=50/100/200` must therefore be rerun. Neural

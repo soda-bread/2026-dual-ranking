@@ -25,7 +25,7 @@ from experiments.generative_baseline.common import (
 )
 
 
-def _fit(method, problem, data, method_config, proxy_config, model_seed, device):
+def _fit(method, problem, data, method_config, proxy_config, model_seed, device, task):
     if method == "PCD":
         from experiments.generative_baseline.pcd import fit_pcd
 
@@ -35,8 +35,9 @@ def _fit(method, problem, data, method_config, proxy_config, model_seed, device)
     if method == "ParetoFlow":
         from experiments.generative_baseline.paretoflow import fit_paretoflow
 
+        # Upstream trains on the whole official training pool, ``task.x``.
         return fit_paretoflow(
-            data, method_config, proxy_config, model_seed, device
+            data, method_config, proxy_config, model_seed, device, len(task.x)
         )
     raise ValueError(f"Unknown generative baseline: {method!r}.")
 
@@ -140,6 +141,7 @@ def run_group(
             proxy_config,
             offline_seed,
             device,
+            task,
         )
         training_time = time.perf_counter() - training_started
         mse_pre = _proxy_mse(method, model, data)

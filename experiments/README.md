@@ -14,11 +14,18 @@ Run the two configured experiment groups separately from the repository root:
 .venv/bin/python experiments/run_primary_methods.py --dry-run
 .venv/bin/python experiments/run_primary_methods.py --resume
 
-# Ten baselines: four classical main-registry baselines, four Off-MOO DL/MOBO
-# baselines, PCD, and ParetoFlow.
+# Ten baselines: four classical main-registry baselines, four Off-MOO DL
+# baselines, PCD, and ParetoFlow. MOBO-Vallina is left out of the default run
+# and can be added with --methods (see DL_MOBO_baseline/README.md).
 .venv/bin/python experiments/run_baselines.py --dry-run
 .venv/bin/python experiments/run_baselines.py --resume
 ```
+
+Each entry covers the whole problem suite in one run: the 29 problems listed
+in `config_official_pool.yaml` and the 27 discrete Off-MOO-Bench tasks, 56 in
+all. Molecule and RFP are registered but left out; select Molecule with
+`--problems`. The four ranking variants run on every problem. `--problems`
+restricts a run to any mix of continuous and discrete problems.
 
 Both entries accept the same problem, sample-size, seed, output, resume, and
 dry-run options. An explicit `--methods` selection must remain inside that
@@ -37,7 +44,7 @@ uses only that repository-local interpreter for real runs; it never inherits a
 virtual environment belonging to a sibling project.
 
 `run_all_methods.py` is an internal dispatcher for these two fixed entries. It
-exposes only the 26 active experiment methods and rejects mixed
+dispatches 26 default optimization methods plus optional methods and rejects mixed
 primary/baseline runs.
 XGBoost, Weighted Ensemble L2, and TabPFN remain in the low-level model
 registry but are intentionally absent from the unified entries and cannot be
@@ -341,17 +348,13 @@ data_subsets/{problem}/offline_seed_{seed}/
 Every `indices_N*.npy` is a prefix of the same permutation, so the configured
 offline datasets are nested. Here, `N` always means the number of selected
 official training-pool rows; it is distinct from the optimizer population size,
-which is configured separately as `pop_size=100`. Every surrogate and baseline
-fits all N selected rows.
-Optimization-seeded initial
-populations are also drawn from the complete selected N rows. When N=50 and
-`pop_size=100`, the deterministic draw uses replacement and preserves all 100
-initial-population entries. The complete
-official test pool is used only for prediction-reliability evaluation and for
-the HV normalization bounds; it is not used by training, surrogate
-normalization, uncertainty construction, or optimization. Offline/model
-seed and optimization seed are recorded separately, and optimization-seeded
-initial populations are shared across methods.
+which is configured separately as `pop_size=100`. End2End-Vallina,
+MultiHead-Vallina, MultipleModels-Vallina and MultipleModels-COM use the
+upstream 90/10 training and validation split on the unpruned subset. They
+initialize NSGA-II using all N rows in Pareto-front order, filling any shortage.
+For continuous designs and logits the search bounds use the official train
+and test designs. Test objectives contribute to evaluation only. The offline
+and optimization seeds are recorded separately.
 
 In official-pool mode, NSGA-II, Prob-RVEA, Prob-MOEA/D, TGPR-MO, and
 DDMOEA-GAN all use the configured `n_gen` with the same convention: the initial

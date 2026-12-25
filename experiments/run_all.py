@@ -27,7 +27,9 @@ from experiments.worker_runtime import (  # noqa: E402
 )
 from experiments.progress import ProgressReporter  # noqa: E402
 from experiments.method_registry import (  # noqa: E402
+    DR_METHODS,
     EBU_DR_METHODS,
+    EBU_ONLY_METHODS,
     EBU_ONLY_SORT_METHODS,
     METHOD_REGISTRY as STANDARD_METHODS,
     NORMAL_METHODS,
@@ -154,6 +156,26 @@ def comma_values(value, cast=str):
     return [cast(item.strip()) for item in value.split(",") if item.strip()]
 
 
+# The four ranking variants of every surrogate run on continuous and discrete
+# problems alike.
+DISCRETE_PRIMARY_METHODS = (*NORMAL_METHODS, *DR_METHODS, *EBU_DR_METHODS, *EBU_ONLY_METHODS)
+
+
+def method_supports_problem(method, problem):
+    """Discrete tasks run the four ranking variants and the baselines."""
+
+    if problem not in DISCRETE_BENCHMARK_PROBLEMS:
+        return True
+    if method in DISCRETE_PRIMARY_METHODS:
+        return True
+    spec = STANDARD_METHODS.get(method)
+    return spec is not None and spec.category == "baseline"
+
+
+def methods_for_problem(args, problem):
+    return [method for method in args.methods if method_supports_problem(method, problem)]
+
+
 def parse_args(argv=None, *, other_moea=False, discrete_benchmark=False):
     experiment = "discrete_benchmark" if discrete_benchmark else ("other_MOEA" if other_moea else None)
     if discrete_benchmark:
@@ -255,7 +277,7 @@ def parse_args(argv=None, *, other_moea=False, discrete_benchmark=False):
     }
     disabled_methods.update(EBU_ONLY_SORT_METHODS)
     if discrete_benchmark:
-        available_methods = (*NORMAL_METHODS, *EBU_DR_METHODS)
+        available_methods = DISCRETE_PRIMARY_METHODS
     else:
         available_methods = OTHER_MOEA_METHODS if other_moea else STANDARD_METHODS
     args.methods = requested_methods or [
@@ -318,10 +340,12 @@ def parse_args(argv=None, *, other_moea=False, discrete_benchmark=False):
     if set(args.problems).intersection(DISCRETE_BENCHMARK_PROBLEMS):
         if args.dataset_source != "official_pool":
             parser.error("discrete problems require --dataset-source official_pool")
-        supported = set(NORMAL_METHODS) | set(EBU_DR_METHODS) | {
-            name for name, spec in STANDARD_METHODS.items() if spec.category == "baseline"
-        }
-        unsupported = sorted(set(args.methods) - supported)
+        # A run over continuous and discrete problems keeps every method and
+        # schedules each one on the problems it supports.
+        unsupported = sorted(
+            method for method in args.methods
+            if not any(method_supports_problem(method, problem) for problem in args.problems)
+        )
         if unsupported:
             parser.error(f"methods without discrete benchmark support: {unsupported}")
     if args.max_workers < 1:
@@ -404,10 +428,13 @@ def build_plan(args):
                     args.dataset_source, current_protocol_version(args.dataset_source, method, problem),
                     args.n_gen, args.pop_size, problem, method, size, lhs_seed, seed,
                 ) for seed in args.opt_seeds
-            } for method in args.methods
+            } for method in methods_for_problem(args, problem)
         }
         paired_pending = set()
         for methods in primary_methods.values():
+            methods = [method for method in methods if method in keys]
+            if not methods:
+                continue
             fit_ids = {successful.get(key) for method in methods for key in keys[method].values()}
             if len(fit_ids) != 1 or not next(iter(fit_ids), None):
                 paired_pending.update(methods)
@@ -685,8 +712,9 @@ def _payload_progress_label(payload, kind):
 
 def main(argv=None, *, other_moea=False, discrete_benchmark=False):
     args = parse_args(argv, other_moea=other_moea, discrete_benchmark=discrete_benchmark)
-    total = (len(args.problems) * len(args.train_sizes) * len(args.lhs_seeds) *
-             len(args.opt_seeds) * len(args.methods))
+    runs_per_pair = len(args.train_sizes) * len(args.lhs_seeds) * len(args.opt_seeds)
+    method_counts = [len(methods_for_problem(args, problem)) for problem in args.problems]
+    total = runs_per_pair * sum(method_counts)
     if not args.dry_run:
         discrete_problems = [name for name in args.problems if name in DISCRETE_BENCHMARK_PROBLEMS]
         if discrete_problems:
@@ -728,9 +756,14 @@ def main(argv=None, *, other_moea=False, discrete_benchmark=False):
         print(
             f"Optimizer: max_gen={args.n_gen} | population_size={args.pop_size}"
         )
-        print(f"Total optimization tasks: {total} = {len(args.problems)} problems × "
+        # Discrete problems run fewer methods, so list each problem count.
+        pairs = " + ".join(
+            f"{method_counts.count(count)} problems × {count} methods"
+            for count in sorted(set(method_counts), reverse=True)
+        )
+        print(f"Total optimization tasks: {total} = ({pairs}) × "
               f"{len(args.train_sizes)} sizes × {len(args.lhs_seeds)} offline seeds × "
-              f"{len(args.opt_seeds)} optimizer seeds × {len(args.methods)} methods")
+              f"{len(args.opt_seeds)} optimizer seeds")
         worker_groups = sum(len(stage["payloads"]) for stage in execution_stages)
         shared_groups = sum(
             len(stage["payloads"])

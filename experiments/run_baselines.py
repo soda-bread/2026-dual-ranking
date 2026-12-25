@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Run the ten active baseline methods and the D(best) reference entry."""
+"""Run the ten active baseline methods and the D(best) reference entry.
+
+MOBO-Vallina is not part of the default run; ``--methods MOBO-Vallina`` selects it.
+"""
 
 from __future__ import annotations
 
@@ -13,6 +16,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from experiments.run_all_methods import (  # noqa: E402
     BASELINE_EXPERIMENT_METHODS,
+    OPTIONAL_BASELINE_METHODS,
     REFERENCE_ENTRIES,
     fixed_group_main,
 )
@@ -23,6 +27,7 @@ def main(argv=None):
         "baselines",
         (*BASELINE_EXPERIMENT_METHODS, *REFERENCE_ENTRIES),
         argv,
+        optional_methods=OPTIONAL_BASELINE_METHODS,
     )
 
 

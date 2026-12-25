@@ -1,8 +1,11 @@
-"""Reproducible adapters for four baselines from lamda-bbo/offline-moo.
+"""Reproducible adapters for five baselines from lamda-bbo/offline-moo.
 
 The upstream experiment entry points mix data loading, tracking, model fitting,
 optimization, and evaluation.  This module keeps the algorithms but plugs them
-into this repository's paired official-pool protocol.  Heavy optional imports
+into this repository's paired official-pool protocol.  The four DNN baselines
+are trained by the upstream trainer classes (``official_neural.py``) and
+searched as upstream ``MOEASolver`` does; MOBO-Vallina runs the upstream
+classes (``official_mobo.py``, ``discrete_mobo.py``).  Heavy optional imports
 are intentionally lazy so ``run.py --dry-run`` works before the DL environment
 is installed.
 """
@@ -22,11 +25,48 @@ from typing import Any, Callable, Iterable, Sequence
 import numpy as np
 import yaml
 
-from experiments.DL_MOBO_baseline import BASELINE_NAMES, PROTOCOL_VERSION
+from experiments.DL_MOBO_baseline import BASELINE_NAMES, PROTOCOL_VERSION, VALLINA_NAMES
 from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS, canonical_problem_name
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OFFLINE_MOO_ROOT = REPO_ROOT / "external" / "offline-moo"
+
+# Shared keys of the three upstream neural Vallina configurations.
+VALLINA_ALGORITHM_KEYS = (
+    "data_pruning",
+    "n_epochs",
+    "batch_size",
+    "forward_lr",
+    "forward_lr_decay",
+)
+# Keys of upstream ``configs/algorithm/MultipleModels-COM.yaml``.
+COM_ALGORITHM_KEYS = (
+    "data_pruning",
+    "data_preserved_ratio",
+    "n_epochs",
+    "batch_size",
+    "forward_lr",
+    "forward_lr_decay",
+    "alpha",
+    "alpha_lr",
+    "overestimation_limit",
+    "particle_lr",
+    "particle_gradient_steps",
+    "entropy_coefficient",
+    "noise_std",
+)
+# Constants written in upstream ``end2end/experiment.py`` and
+# ``multiple_models/experiment.py``.
+NEURAL_EXPERIMENT_KEYS = ("hidden_size", "val_ratio")
+# Keys of upstream ``configs/algorithm/MOBO-Vallina.yaml``.
+MOBO_ALGORITHM_KEYS = ("train_gp_data_size", "permutation_n_gen", "sequence_n_gen")
+# Revisions of the methods; a change invalidates the saved rows of a method.
+METHOD_REVISIONS = {
+    **dict.fromkeys(VALLINA_NAMES, "upstream_vallina_v1"),
+    "MultipleModels-COM": "com_unpruned_90_10_v1",
+    "MOBO-Vallina": "upstream_mobo_v1",
+}
+DEFAULT_SEARCH_CONFIG = {"keep_upstream_to_integers": False}
 
 
 RESULT_FIELDS = (
@@ -120,50 +160,38 @@ class Predictor:
     device: Any
     joint: bool
     encode_x: Callable[[np.ndarray], np.ndarray] | None = None
+    # Offline rows the upstream solver starts from (None: all of them).
+    search_rows: np.ndarray | None = None
+    # Rows in the training split when it is not the whole offline dataset.
+    fit_size: int | None = None
+    # MultiHeadModel requires explicit objective indices, in dataset order.
+    forward_objs: tuple[int, ...] | None = None
 
     def predict(self, x: np.ndarray) -> np.ndarray:
         x = _matrix(x, "x")
         if self.encode_x is None:
-            return self._predict_features(x)
+            return self.predict_features(x)
         # Encode and predict in blocks to bound memory on the full test pool.
         return np.concatenate([
-            self._predict_features(self.encode_x(x[start:start + 1024]))
+            self.predict_features(self.encode_x(x[start:start + 1024]))
             for start in range(0, len(x), 1024)
         ])
 
-    def _predict_features(self, x: np.ndarray) -> np.ndarray:
+    def predict_features(self, x: np.ndarray) -> np.ndarray:
+        """Predict from model inputs before scaling (logits on encoded tasks)."""
+
         import torch
 
         x_scaled = self.x_scaler.transform(x)
         tensor = torch.as_tensor(x_scaled, dtype=torch.float32, device=self.device)
         with torch.no_grad():
-            if self.joint:
+            if self.forward_objs is not None:
+                prediction = self.models[0](tensor, forward_objs=self.forward_objs)
+            elif self.joint:
                 prediction = self.models[0](tensor)
             else:
                 prediction = torch.cat([model(tensor) for model in self.models], dim=1)
         return self.y_scaler.inverse(prediction.detach().cpu().numpy())
-
-
-@dataclass
-class MoboPredictor:
-    model: Any
-    x_scaler: BoundsScaler
-    y_scaler: Standardizer
-    device: Any
-    dtype: Any
-    baseline_x: Any
-    baseline_y: Any
-
-    def predict(self, x: np.ndarray) -> np.ndarray:
-        import torch
-
-        scaled = self.x_scaler.transform(_matrix(x, "x"))
-        tensor = torch.as_tensor(scaled, device=self.device, dtype=self.dtype)
-        self.model.eval()
-        with torch.no_grad():
-            prediction = self.model.posterior(tensor).mean
-        # The model is trained on negated standardized minimization objectives.
-        return self.y_scaler.inverse(-prediction.detach().cpu().numpy())
 
 
 def _matrix(values: np.ndarray, name: str) -> np.ndarray:
@@ -205,25 +233,43 @@ def load_config(path: Path) -> dict[str, Any]:
         raise ValueError(
             "DL/MOBO baselines currently require dataset_source=official_pool."
         )
-    mobo = config.get("mobo") or {}
-    positive_mobo_settings = (
-        "train_gp_data_size",
-        "acquisition_batch_size",
-        "mc_samples",
-        "raw_samples",
-        "num_restarts",
-        "batch_limit",
-        "maxiter",
-    )
-    missing_mobo = [name for name in positive_mobo_settings if name not in mobo]
-    if missing_mobo:
-        raise ValueError(f"MOBO configuration is missing keys: {missing_mobo}.")
-    invalid_mobo = [
-        name for name in positive_mobo_settings if int(mobo[name]) < 1
-    ]
-    if invalid_mobo:
-        raise ValueError(f"MOBO settings must be positive: {invalid_mobo}.")
+    check_neural_config(config.get("neural") or {})
+    check_com_config(config.get("com") or {})
+    check_mobo_config(config.get("mobo") or {})
     return config
+
+
+def check_neural_config(neural: dict[str, Any]) -> None:
+    required = (*VALLINA_ALGORITHM_KEYS, *NEURAL_EXPERIMENT_KEYS)
+    missing = [key for key in required if key not in neural]
+    if missing:
+        raise ValueError(f"Vallina configuration is missing keys: {missing}.")
+    if neural["data_pruning"] and "data_preserved_ratio" not in neural:
+        raise ValueError("neural.data_pruning needs neural.data_preserved_ratio.")
+    if not 0.0 < float(neural["val_ratio"]) < 1.0:
+        raise ValueError("neural.val_ratio must be in (0, 1).")
+
+
+def check_com_config(com: dict[str, Any]) -> None:
+    missing = [
+        key for key in (*COM_ALGORITHM_KEYS, *NEURAL_EXPERIMENT_KEYS) if key not in com
+    ]
+    if missing:
+        raise ValueError(f"COM configuration is missing keys: {missing}.")
+    if not 0.0 < float(com["data_preserved_ratio"]) <= 1.0:
+        raise ValueError("com.data_preserved_ratio must be in (0, 1].")
+    if not 0.0 < float(com["val_ratio"]) < 1.0:
+        raise ValueError("com.val_ratio must be in (0, 1).")
+
+
+def check_mobo_config(mobo: dict[str, Any]) -> None:
+    required = (*MOBO_ALGORITHM_KEYS, "keep_upstream_normalization")
+    missing = [key for key in required if key not in mobo]
+    if missing:
+        raise ValueError(f"MOBO configuration is missing keys: {missing}.")
+    invalid = [key for key in MOBO_ALGORITHM_KEYS if int(mobo[key]) < 1]
+    if invalid:
+        raise ValueError(f"MOBO settings must be positive: {invalid}.")
 
 
 def set_seed(seed: int) -> None:
@@ -276,123 +322,6 @@ def load_data(
     )
 
 
-def _make_mlp(input_size: int, output_size: int, hidden_sizes: Sequence[int]):
-    import torch
-
-    layers: list[Any] = []
-    width = int(input_size)
-    for hidden in hidden_sizes:
-        layers.extend((torch.nn.Linear(width, int(hidden)), torch.nn.LeakyReLU()))
-        width = int(hidden)
-    layers.append(torch.nn.Linear(width, int(output_size)))
-    return torch.nn.Sequential(*layers)
-
-
-def _loader(x: np.ndarray, y: np.ndarray, batch_size: int, seed: int):
-    import torch
-
-    generator = torch.Generator(device="cpu")
-    generator.manual_seed(int(seed))
-    dataset = torch.utils.data.TensorDataset(
-        torch.as_tensor(x, dtype=torch.float32),
-        torch.as_tensor(y, dtype=torch.float32),
-    )
-    return torch.utils.data.DataLoader(
-        dataset,
-        batch_size=min(int(batch_size), len(dataset)),
-        shuffle=True,
-        drop_last=False,
-        generator=generator,
-    )
-
-
-def _fit_vallina_model(model, loader, epochs: int, learning_rate: float, device):
-    import torch
-
-    model.to(device=device, dtype=torch.float32)
-    optimizer = torch.optim.Adam(model.parameters(), lr=float(learning_rate))
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(1, int(epochs)), eta_min=0.0
-    )
-    for _ in range(int(epochs)):
-        model.train()
-        for batch_x, batch_y in loader:
-            batch_x, batch_y = batch_x.to(device), batch_y.to(device)
-            optimizer.zero_grad(set_to_none=True)
-            prediction = model(batch_x)
-            # Matches the upstream Vallina trainer's batch-summed MSE.
-            loss = torch.sum(torch.mean((prediction - batch_y) ** 2, dim=1))
-            loss.backward()
-            optimizer.step()
-        scheduler.step()
-    model.eval()
-
-
-def _fit_com_model(model, loader, epochs: int, config: dict[str, Any], device):
-    """Train one objective with the upstream COM Lagrangian and particles."""
-
-    import torch
-    import torch.nn.functional as functional
-
-    model.to(device=device, dtype=torch.float32)
-    optimizer = torch.optim.Adam(
-        model.parameters(), lr=float(config["learning_rate"])
-    )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(1, int(epochs)), eta_min=0.0
-    )
-    log_alpha = torch.nn.Parameter(
-        torch.log(torch.tensor(float(config["alpha"]), device=device))
-    )
-    alpha_optimizer = torch.optim.Adam(
-        [log_alpha], lr=float(config["alpha_learning_rate"])
-    )
-    input_width = int(loader.dataset.tensors[0].shape[1])
-    particle_lr = float(config["particle_learning_rate"]) * np.sqrt(input_width)
-    particle_steps = int(config["particle_gradient_steps"])
-    entropy_coefficient = float(config["entropy_coefficient"])
-    noise_std = float(config["noise_std"])
-    overestimation_limit = float(config["overestimation_limit"])
-
-    for _ in range(int(epochs)):
-        model.train()
-        for batch_x, batch_y in loader:
-            batch_x, batch_y = batch_x.to(device), batch_y.to(device)
-            positive_x = batch_x + noise_std * torch.randn_like(batch_x)
-            positive_prediction = model(positive_x)
-
-            negative_x = positive_x.detach().clone()
-            for _ in range(particle_steps):
-                negative_x.requires_grad_(True)
-                shuffled = negative_x[torch.randperm(len(negative_x), device=device)]
-                entropy = torch.mean((negative_x - shuffled) ** 2)
-                score = model(negative_x)
-                particle_objective = (
-                    entropy_coefficient * entropy * len(score) + score.sum()
-                )
-                gradient = torch.autograd.grad(particle_objective, negative_x)[0]
-                negative_x = (negative_x - particle_lr * gradient).detach()
-
-            negative_prediction = model(negative_x)
-            overestimation = (
-                positive_prediction[:, 0] - negative_prediction[:, 0]
-            ).mean()
-            mse = functional.mse_loss(positive_prediction, batch_y)
-
-            alpha = torch.exp(log_alpha)
-            alpha_loss = alpha * (overestimation_limit - overestimation.detach())
-            alpha_optimizer.zero_grad(set_to_none=True)
-            alpha_loss.backward()
-            alpha_optimizer.step()
-
-            model_loss = mse + alpha.detach() * overestimation
-            optimizer.zero_grad(set_to_none=True)
-            model_loss.backward()
-            optimizer.step()
-        scheduler.step()
-    model.eval()
-
-
 def fit_neural_predictor(
     method: str,
     data: dict[str, np.ndarray],
@@ -402,182 +331,126 @@ def fit_neural_predictor(
     device,
     *,
     encode_x: Callable[[np.ndarray], np.ndarray] | None = None,
+    normalize_x: bool = True,
 ) -> Predictor:
-    import torch
+    """Fit one of the four DNN baselines with the upstream trainer class.
 
-    set_seed(model_seed)
-    x_train = _matrix(data["X_train"], "X_train")
-    y_train = _matrix(data["y_train"], "y_train")
-    if encode_x is not None:
-        x_train = encode_x(x_train)
-    x_scaler = Standardizer.fit(x_train)
-    y_scaler = Standardizer.fit(y_train)
-    x_scaled = x_scaler.transform(x_train)
-    y_scaled = y_scaler.transform(y_train)
-    hidden_sizes = tuple(int(value) for value in neural_config["hidden_sizes"])
-    epochs = int(neural_config["epochs"])
-    batch_size = int(neural_config["batch_size"])
-
-    if method == "End2End-Vallina":
-        model = _make_mlp(x_train.shape[1], y_train.shape[1], hidden_sizes)
-        loader = _loader(x_scaled, y_scaled, batch_size, model_seed)
-        _fit_vallina_model(
-            model,
-            loader,
-            epochs,
-            float(neural_config["learning_rate"]),
-            device,
-        )
-        models = (model,)
-        joint = True
-    else:
-        models_list = []
-        for objective_index in range(y_train.shape[1]):
-            objective_seed = int(model_seed) + 10_000 * objective_index
-            set_seed(objective_seed)
-            model = _make_mlp(x_train.shape[1], 1, hidden_sizes)
-            loader = _loader(
-                x_scaled,
-                y_scaled[:, objective_index : objective_index + 1],
-                batch_size,
-                objective_seed,
-            )
-            if method == "MultipleModels-COM":
-                _fit_com_model(model, loader, epochs, com_config, device)
-            else:
-                _fit_vallina_model(
-                    model,
-                    loader,
-                    epochs,
-                    float(neural_config["learning_rate"]),
-                    device,
-                )
-            models_list.append(model)
-        models = tuple(models_list)
-        joint = False
-
-    return Predictor(
-        models=models,
-        x_scaler=x_scaler,
-        y_scaler=y_scaler,
-        device=device,
-        joint=joint,
-        encode_x=encode_x,
-    )
-
-
-def _nondominated_training_indices(y: np.ndarray, limit: int) -> np.ndarray:
-    from pymoo.util.nds.non_dominated_sorting import NonDominatedSorting
-
-    y = _matrix(y, "y_train")
-    limit = min(int(limit), len(y))
-    fronts = NonDominatedSorting().do(y)
-    ordered = np.concatenate([np.asarray(front, dtype=int) for front in fronts])
-    return ordered[:limit]
-
-
-def upstream_nds_initial_population(
-    x_train: np.ndarray,
-    y_train: np.ndarray,
-    population_size: int,
-    opt_seed: int,
-    problem,
-) -> np.ndarray:
-    """Reproduce Off-MOO's NDS initialization and fill any population shortage.
-
-    Upstream takes offline designs in Pareto-front order and fills a population
-    shortage with Latin-hypercube samples.  As a deliberate deviation, this
-    adapter samples the true problem bounds.  Upstream instead samples the
-    dataset min-max envelope in [0, 1], which also includes its test pool.
+    ``normalize_x`` follows the upstream task configuration (see
+    ``official_neural.fit_official_predictor``).
     """
 
-    from pymoo.operators.sampling.lhs import LHS
+    from experiments.DL_MOBO_baseline.official_neural import fit_official_predictor
 
-    from src.offline_moo_adapter import repair_offline_moo_decisions
-
-    x_train = _matrix(x_train, "x_train")
-    y_train = _matrix(y_train, "y_train")
-    if len(x_train) != len(y_train):
-        raise ValueError("x_train and y_train must contain the same number of rows.")
-    population_size = int(population_size)
-    if population_size < 2:
-        raise ValueError("population_size must be at least 2.")
-
-    ordered = _nondominated_training_indices(y_train, len(y_train))
-    initial = x_train[ordered[:population_size]].copy()
-    shortage = population_size - len(initial)
-    if shortage > 0 and getattr(problem, "name", None) in DISCRETE_BENCHMARK_PROBLEMS:
-        from src.discrete_benchmark import sample_discrete_decisions
-
-        extra = sample_discrete_decisions(problem, shortage, np.random.default_rng(opt_seed))
-        initial = np.vstack((initial, extra))
-    elif shortage > 0:
-        saved_state = np.random.get_state()
-        np.random.seed(int(opt_seed))
-        try:
-            # pymoo 0.5 uses NumPy's global RNG and silently ignores ``seed``.
-            # Passing that same RNG explicitly also preserves this behavior on
-            # pymoo 0.6+, where an omitted random_state creates a fresh RNG.
-            lhs = LHS().do(problem, shortage, random_state=np.random).get("X")
-        finally:
-            np.random.set_state(saved_state)
-        initial = np.vstack((initial, np.asarray(lhs, dtype=float)))
-    return np.asarray(
-        repair_offline_moo_decisions(problem, initial), dtype=float
+    method_config = com_config if method == "MultipleModels-COM" else neural_config
+    return fit_official_predictor(
+        method, data, method_config, model_seed, device,
+        encode_x=encode_x, normalize_x=normalize_x,
     )
 
 
-def fit_mobo_predictor(
-    data: dict[str, np.ndarray],
-    mobo_config: dict[str, Any],
-    model_seed: int,
-    device,
-    x_lower: np.ndarray,
-    x_upper: np.ndarray,
-) -> MoboPredictor:
-    import torch
-    from botorch import fit_gpytorch_mll
-    from botorch.models import SingleTaskGP
-    from gpytorch.mlls import ExactMarginalLogLikelihood
+@dataclass(frozen=True)
+class SearchSpace:
+    """Variables that upstream's NSGA-II searches on one task.
 
-    set_seed(model_seed)
-    x_train = _matrix(data["X_train"], "X_train")
-    y_train = _matrix(data["y_train"], "y_train")
-    gp_limit = mobo_config.get("train_gp_data_size")
-    indices = (
-        np.arange(len(y_train), dtype=int)
-        if gp_limit is None
-        else _nondominated_training_indices(y_train, int(gp_limit))
-    )
-    # Deviation from upstream: normalize designs once using the true problem
-    # bounds.  Upstream first uses the full dataset min-max envelope (including
-    # its test pool) and then applies problem-bound normalization inside MOBO;
-    # that double transform can map RE-task candidates outside their bounds.
-    # Our NDS cap also keeps final-front order, whereas upstream uses crowding
-    # distance when the last admitted front must be truncated.
-    x_scaler = BoundsScaler.fit(x_lower, x_upper)
-    # Fit the objective z-score on the selected offline dataset and use this
-    # same transform for both GP targets and the raw-scale reference point.
-    y_scaler = Standardizer.fit(y_train)
-    dtype = torch.double
-    train_x = torch.as_tensor(
-        x_scaler.transform(x_train[indices]), dtype=dtype, device=device
-    )
-    train_y = torch.as_tensor(
-        -y_scaler.transform(y_train[indices]), dtype=dtype, device=device
-    )
-    model = SingleTaskGP(train_x, train_y)
-    likelihood = ExactMarginalLogLikelihood(model.likelihood, model)
-    fit_gpytorch_mll(likelihood)
-    model.eval()
-    return MoboPredictor(
-        model=model,
-        x_scaler=x_scaler,
-        y_scaler=y_scaler,
-        device=device,
-        dtype=dtype,
-        baseline_x=train_x,
-        baseline_y=train_y,
+    ``lower`` and ``span`` describe the min-max envelope of the official
+    dataset, which upstream maps to ``[0, 1]``.  Both are ``None`` on the
+    permutation tasks, whose designs are searched as they are
+    (``normalize_xs: False`` in the upstream task files).  ``decode`` turns
+    searched logits into designs on the MO-NAS and sequence tasks.
+    """
+
+    lower: np.ndarray | None = None
+    span: np.ndarray | None = None
+    decode: Callable[[np.ndarray], np.ndarray] | None = None
+
+
+def aligned_to_integers(dataset, logits: np.ndarray) -> np.ndarray:
+    """Invert upstream ``DiscreteDataset.to_logits`` position by position.
+
+    ``to_logits`` adds a dummy class and writes ``k`` columns for a position
+    with ``k`` classes.  Upstream ``to_integers`` reads ``k - 1`` columns per
+    position, so from the second position on it reads columns of other
+    positions.  This function reads the ``k`` columns that belong to each
+    position and applies the same rule (largest logit, the first class having
+    logit zero).
+    """
+
+    logits = np.asarray(logits, dtype=float)
+    designs = []
+    start = 0
+    for classes in dataset.num_classes_on_each_position:
+        classes = int(classes)
+        block = np.pad(logits[:, start:start + classes], [[0, 0], [1, 0]])
+        # The dummy class is not a design value.
+        designs.append(np.minimum(np.argmax(block, axis=1), classes - 1))
+        start += classes
+    if start != logits.shape[1]:
+        raise ValueError(
+            f"Logits have {logits.shape[1]} columns; the dataset describes {start}."
+        )
+    return np.stack(designs, axis=1).astype(np.int64)
+
+
+def official_search_space(
+    problem_name: str,
+    task,
+    encode_x: Callable[[np.ndarray], np.ndarray] | None = None,
+    *,
+    keep_upstream_to_integers: bool = False,
+) -> SearchSpace:
+    """Return the upstream neural baselines' NSGA-II search space.
+
+    Upstream searches ``[0, 1]`` and maps it through the min-max statistics of
+    its dataset, which ``DatasetBuilder.get_xy_min_max`` takes from the
+    training and the test pool together.  The same pools give the envelope
+    here, so the box does not depend on ``N`` or on the offline seed.
+    """
+
+    from src.discrete_benchmark import PERMUTATION_ASSETS
+
+    if canonical_problem_name(problem_name) in PERMUTATION_ASSETS:
+        return SearchSpace()
+    lower = upper = None
+    for pool in (task.x, task.x_test):
+        pool = np.asarray(pool)
+        for start in range(0, len(pool), 4096):
+            block = pool[start:start + 4096]
+            block = np.asarray(
+                block if encode_x is None else encode_x(block), dtype=float
+            )
+            low, high = block.min(axis=0), block.max(axis=0)
+            lower = low if lower is None else np.minimum(lower, low)
+            upper = high if upper is None else np.maximum(upper, high)
+    # Upstream divides by ``x_max - x_min`` as it is; a constant column would
+    # give NaN there.  The official pools hold no constant column.
+    span = np.where(upper > lower, upper - lower, 1.0)
+    decode = None
+    if encode_x is not None:
+        if keep_upstream_to_integers:
+            decode = task.to_integers
+        else:
+            dataset = task.dataset
+
+            def decode(logits):
+                return aligned_to_integers(dataset, logits)
+
+    return SearchSpace(lower=lower, span=span, decode=decode)
+
+
+def fit_mobo_predictor(data, mobo_config, model_seed, device, task, output_size):
+    """Fit the GP of upstream ``MOBOContinuous`` on the offline dataset."""
+
+    from experiments.DL_MOBO_baseline import official_mobo
+
+    return official_mobo.fit_mobo_predictor(
+        data,
+        mobo_config,
+        model_seed,
+        device,
+        task.problem.xl,
+        task.problem.xu,
+        task.nadir_point,
+        output_size,
     )
 
 
@@ -589,27 +462,177 @@ def optimize_neural(
     n_gen: int,
     pop_size: int,
     opt_seed: int,
+    space: SearchSpace,
 ):
-    initial = upstream_nds_initial_population(
-        x_train, y_train, pop_size, opt_seed, task.problem
+    """Search the surrogate as upstream ``MOEASolver`` does.
+
+    The calls are those of ``end2end/experiment.py`` and
+    ``multiple_models/experiment.py``: the initial population holds the rows
+    that upstream passes to the solver in Pareto-front order (the kept rows
+    under data pruning), a shortage is filled by upstream's ``lhs`` function,
+    NSGA-II eliminates duplicates, and a final population below ``pop_size``
+    is filled up by repeating rows.  Continuous designs and logits are
+    searched in ``[0, 1]`` of the dataset min-max envelope with pymoo's
+    default operators; permutations are searched as they are with upstream's
+    order crossover, inversion mutation and start-from-zero repair.
+    """
+
+    from pymoo.core.problem import Problem
+    from pymoo.core.repair import Repair
+    from pymoo.util.nds.non_dominated_sorting import NonDominatedSorting
+
+    from src.offline_moo_adapter import (
+        get_offline_moo_repair,
+        repair_offline_moo_decisions,
     )
-    return _optimize_surrogate_nsga2(
-        predictor.predict, task.problem, initial, n_gen, opt_seed,
+
+    true_problem = task.problem
+    if predictor.search_rows is not None:
+        x_train = x_train[predictor.search_rows]
+        y_train = y_train[predictor.search_rows]
+    x_train = _matrix(x_train, "x_train")
+    y_train = _matrix(y_train, "y_train")
+    pop_size = int(pop_size)
+    if pop_size < 2:
+        raise ValueError("pop_size must be at least 2.")
+    order = np.concatenate(NonDominatedSorting().do(y_train))[:pop_size]
+    shortage = pop_size - len(order)
+
+    if space.lower is None:
+        from src.discrete_benchmark import (
+            discrete_nsga2_operators,
+            integer_decisions,
+            sample_discrete_decisions,
+        )
+
+        initial = integer_decisions(x_train[order])
+        if shortage > 0:
+            # Upstream's lhs returns real numbers, which are not permutations.
+            extra = sample_discrete_decisions(
+                true_problem, shortage, np.random.default_rng(opt_seed)
+            )
+            initial = np.vstack((initial, extra))
+        operators = discrete_nsga2_operators(true_problem)
+        n_var = int(true_problem.n_var)
+        lower_bound = np.asarray(true_problem.xl, dtype=float)
+        upper_bound = np.asarray(true_problem.xu, dtype=float)
+        predict = predictor.predict
+    else:
+        features = x_train[order]
+        if predictor.encode_x is not None:
+            features = predictor.encode_x(features)
+        initial = (np.asarray(features, dtype=float) - space.lower) / space.span
+        if shortage > 0:
+            ensure_import_paths()
+            from off_moo_baselines.mo_solver.external import lhs as upstream_lhs
+
+            saved_state = np.random.get_state()
+            np.random.seed(int(opt_seed))
+            try:
+                extra = upstream_lhs(initial.shape[1], shortage)
+            finally:
+                np.random.set_state(saved_state)
+            initial = np.vstack((initial, extra))
+        operators = {}
+        if get_offline_moo_repair(true_problem) is not None:
+
+            class UnitRepair(Repair):
+                # Upstream applies the task repair to the normalized designs.
+                def _do(self, problem, x, **kwargs):
+                    return repair_offline_moo_decisions(true_problem, x)
+
+            operators["repair"] = UnitRepair()
+        n_var = int(initial.shape[1])
+        lower_bound, upper_bound = 0.0, 1.0
+
+        def predict(unit):
+            return predictor.predict_features(space.lower + unit * space.span)
+
+    class SurrogateProblem(Problem):
+        def __init__(self):
+            super().__init__(
+                n_var=n_var, n_obj=int(true_problem.n_obj),
+                xl=lower_bound, xu=upper_bound,
+            )
+
+        def _evaluate(self, x, out, *args, **kwargs):
+            out["F"] = predict(x)
+
+    population, evaluations = _run_nsga2(
+        SurrogateProblem(), initial, operators, n_gen, opt_seed,
+        eliminate_duplicates=True, fill_population=True,
     )
+    if space.lower is None:
+        return np.asarray(population, dtype=float), evaluations
+    designs = space.lower + np.asarray(population, dtype=float) * space.span
+    if space.decode is not None:
+        from src.discrete_benchmark import project_discrete_decisions
+
+        designs = project_discrete_decisions(
+            true_problem, np.asarray(space.decode(designs.astype(np.float32)))
+        )
+    else:
+        designs = repair_offline_moo_decisions(true_problem, designs)
+    return np.asarray(designs, dtype=float), evaluations
+
+
+def _run_nsga2(
+    problem,
+    initial,
+    operators,
+    n_gen,
+    opt_seed,
+    *,
+    eliminate_duplicates,
+    fill_population=False,
+):
+    """Run pymoo's NSGA-II from ``initial`` and return its final population."""
+
+    set_seed(opt_seed)
+    from pymoo.algorithms.moo.nsga2 import NSGA2
+    from pymoo.optimize import minimize
+
+    pop_size = len(initial)
+    algorithm = NSGA2(
+        pop_size=int(pop_size),
+        sampling=initial,
+        eliminate_duplicates=bool(eliminate_duplicates),
+        **operators,
+    )
+    result = minimize(
+        problem,
+        algorithm,
+        termination=("n_gen", int(n_gen)),
+        seed=int(opt_seed),
+        verbose=False,
+        save_history=False,
+    )
+    candidates = result.algorithm.pop.get("X")
+    evaluations = int(result.algorithm.evaluator.n_eval)
+    expected_evaluations = int(n_gen) * int(pop_size)
+    # Removed duplicates are not evaluated, so the budget is an upper bound then.
+    if evaluations > expected_evaluations or (
+        not eliminate_duplicates and evaluations != expected_evaluations
+    ):
+        raise RuntimeError(f"Expected {expected_evaluations} surrogate evaluations, got {evaluations}.")
+    if fill_population and len(candidates) < pop_size:
+        # MOEASolver.solve: "fill the solution in case less than batch size".
+        indices = np.concatenate(
+            [
+                np.arange(len(candidates)),
+                np.random.choice(np.arange(len(candidates)), pop_size - len(candidates)),
+            ]
+        )
+        candidates = np.array(candidates)[indices]
+    return candidates, evaluations
 
 
 def _optimize_surrogate_nsga2(predict, true_problem, initial, n_gen, opt_seed):
-    set_seed(opt_seed)
-    from pymoo.algorithms.moo.nsga2 import NSGA2
+    """NSGA-II on integer designs, as upstream MOBO runs it on discrete tasks."""
+
     from pymoo.core.problem import Problem
-    from pymoo.core.repair import Repair
-    from pymoo.optimize import minimize
 
-    from src.offline_moo_adapter import repair_offline_moo_decisions
-
-    class OfflineRepair(Repair):
-        def _do(self, problem, x, **kwargs):
-            return repair_offline_moo_decisions(true_problem, x)
+    from src.discrete_benchmark import discrete_nsga2_operators, integer_decisions
 
     class SurrogateProblem(Problem):
         def __init__(self):
@@ -623,78 +646,21 @@ def _optimize_surrogate_nsga2(predict, true_problem, initial, n_gen, opt_seed):
         def _evaluate(self, x, out, *args, **kwargs):
             out["F"] = predict(x)
 
-    operators = {"repair": OfflineRepair()}
-    if getattr(true_problem, "name", None) in DISCRETE_BENCHMARK_PROBLEMS:
-        from src.discrete_benchmark import discrete_nsga2_operators, integer_decisions
-
-        initial = integer_decisions(initial)
-        operators = discrete_nsga2_operators(true_problem)
-    pop_size = len(initial)
-    algorithm = NSGA2(
-        pop_size=int(pop_size),
-        sampling=initial,
-        eliminate_duplicates=False,
-        **operators,
+    candidates, evaluations = _run_nsga2(
+        SurrogateProblem(), integer_decisions(initial),
+        discrete_nsga2_operators(true_problem), n_gen, opt_seed,
+        eliminate_duplicates=True,
     )
-    result = minimize(
-        SurrogateProblem(),
-        algorithm,
-        termination=("n_gen", int(n_gen)),
-        seed=int(opt_seed),
-        verbose=False,
-        save_history=False,
-    )
-    candidates = result.algorithm.pop.get("X")
-    evaluations = int(result.algorithm.evaluator.n_eval)
-    expected_evaluations = int(n_gen) * int(pop_size)
-    if evaluations != expected_evaluations:
-        raise RuntimeError(f"Expected {expected_evaluations} surrogate evaluations, got {evaluations}.")
     return np.asarray(candidates, dtype=float), evaluations
 
 
-def _optimize_mobo_batches(
-    acquisition,
-    bounds,
-    output_size: int,
-    config: dict[str, Any],
-    optimize_acqf,
-):
-    """Generate a fixed-size portfolio in joint qNEHVI chunks.
+def discrete_mobo_generations(problem_name: str, mobo_config: dict[str, Any]) -> int:
+    """Generations of the NSGA-II that upstream MOBO runs on a discrete task."""
 
-    Earlier chunks are registered as pending observations before optimizing the
-    next chunk. This preserves diversity across chunks while replacing the
-    previous 100 separate greedy q=1 optimizations with a configurable number
-    of joint batch optimizations.
-    """
+    from src.discrete_benchmark import PERMUTATION_ASSETS
 
-    import torch
-
-    output_size = int(output_size)
-    acquisition_batch_size = min(
-        int(config["acquisition_batch_size"]), output_size
-    )
-    sequential = bool(config.get("sequential", False))
-    selected_batches = []
-    selected_count = 0
-    while selected_count < output_size:
-        if selected_batches:
-            acquisition.set_X_pending(torch.cat(selected_batches, dim=-2))
-        current_q = min(acquisition_batch_size, output_size - selected_count)
-        batch, _ = optimize_acqf(
-            acq_function=acquisition,
-            bounds=bounds,
-            q=current_q,
-            num_restarts=int(config["num_restarts"]),
-            raw_samples=int(config["raw_samples"]),
-            options={
-                "batch_limit": int(config["batch_limit"]),
-                "maxiter": int(config["maxiter"]),
-            },
-            sequential=sequential,
-        )
-        selected_batches.append(batch.detach())
-        selected_count += len(batch)
-    return torch.cat(selected_batches, dim=-2)
+    key = "permutation_n_gen" if problem_name in PERMUTATION_ASSETS else "sequence_n_gen"
+    return int(mobo_config[key])
 
 
 def _optimize_discrete_mobo(predictor, problem, pop_size, n_gen, opt_seed):
@@ -706,89 +672,17 @@ def _optimize_discrete_mobo(predictor, problem, pop_size, n_gen, opt_seed):
     )
 
 
-def optimize_mobo(
-    predictor: MoboPredictor,
-    task,
-    raw_reference_point: np.ndarray,
-    pop_size: int,
-    opt_seed: int,
-    config: dict[str, Any],
-):
-    import inspect
-    import torch
-    from botorch.acquisition.multi_objective.monte_carlo import (
-        qNoisyExpectedHypervolumeImprovement,
-    )
-    from botorch.optim import optimize_acqf
-    from botorch.sampling.normal import SobolQMCNormalSampler
-    from botorch.utils.multi_objective.box_decompositions.non_dominated import (
-        FastNondominatedPartitioning,
-    )
+def optimize_mobo(predictor, task, opt_seed: int):
+    """One run of upstream ``MOBOContinuous`` for one optimization seed."""
 
+    from experiments.DL_MOBO_baseline import official_mobo
     from src.offline_moo_adapter import repair_offline_moo_decisions
 
-    set_seed(opt_seed)
-    dtype, device = predictor.dtype, predictor.device
-    train_x = predictor.baseline_x
-    train_y = predictor.baseline_y
-    requested_ref = -predictor.y_scaler.transform(
-        np.asarray(raw_reference_point, dtype=float).reshape(1, -1)
-    )[0]
-    # The raw reference is upstream's 1.1*nadir, but unlike upstream we apply
-    # the GP target's z-score transform before comparing it with normalized Y.
-    # The optional small-data safeguard moves only invalid coordinates below
-    # observed maximization values so qNEHVI remains well-defined.
-    if bool(config.get("ensure_dominated_reference", True)):
-        requested_ref = np.minimum(
-            requested_ref,
-            train_y.detach().cpu().numpy().min(axis=0) - 1e-6,
-        )
-    ref_point = torch.as_tensor(requested_ref, dtype=dtype, device=device)
-
-    sampler = SobolQMCNormalSampler(
-        sample_shape=torch.Size([int(config["mc_samples"])])
-    )
-    acquisition_kwargs = {
-        "model": predictor.model,
-        "ref_point": ref_point.tolist(),
-        "X_baseline": train_x,
-        "sampler": sampler,
-        "prune_baseline": bool(config.get("prune_baseline", True)),
-        # Make the performance-critical behavior explicit instead of relying
-        # on BoTorch version-specific defaults.
-        "cache_pending": True,
-        "incremental_nehvi": True,
-        "cache_root": True,
-    }
-    # Some older Off-MOO/BoTorch combinations accepted an explicit partitioning.
-    if "partitioning" in inspect.signature(
-        qNoisyExpectedHypervolumeImprovement.__init__
-    ).parameters:
-        with torch.no_grad():
-            posterior_mean = predictor.model.posterior(train_x).mean
-        acquisition_kwargs["partitioning"] = FastNondominatedPartitioning(
-            ref_point=torch.zeros_like(ref_point), Y=posterior_mean
-        )
-    acquisition = qNoisyExpectedHypervolumeImprovement(**acquisition_kwargs)
-
-    bounds = torch.stack(
-        (
-            torch.zeros(train_x.shape[1], dtype=dtype, device=device),
-            torch.ones(train_x.shape[1], dtype=dtype, device=device),
-        )
-    )
-    candidates = _optimize_mobo_batches(
-        acquisition,
-        bounds,
-        output_size=int(pop_size),
-        config=config,
-        optimize_acqf=optimize_acqf,
-    )
-    raw_candidates = predictor.x_scaler.inverse(candidates.detach().cpu().numpy())
-    raw_candidates = repair_offline_moo_decisions(task.problem, raw_candidates)
-    # Acquisition optimization makes many posterior calls internally, so the
-    # NSGA-style surrogate evaluation count is not defined for this method.
-    return np.asarray(raw_candidates, dtype=float), float("nan")
+    candidates = official_mobo.optimize_mobo(predictor, opt_seed)
+    candidates = repair_offline_moo_decisions(task.problem, candidates)
+    # The acquisition function is optimized by L-BFGS-B, so the NSGA-II
+    # surrogate evaluation count is not defined for this method.
+    return np.asarray(candidates, dtype=float), float("nan")
 
 
 def evaluate_candidates(
@@ -838,9 +732,7 @@ def result_key(row: dict[str, Any]) -> tuple[Any, ...]:
 def current_protocol_version(method, problem):
     from src.problem_specs import problem_search_protocol
 
-    version = PROTOCOL_VERSION
-    if method != "MOBO-Vallina":
-        version = f"{version}+nsga2_fixed_eval_budget_v1"
+    version = f"{PROTOCOL_VERSION}+{METHOD_REVISIONS[method]}"
     from src.discrete_benchmark import PERMUTATION_ASSETS
 
     # Revision 3 covers MOBO and every categorical (sequence or architecture) task.
@@ -854,14 +746,20 @@ def method_configuration_hash(
     neural_config: dict[str, Any],
     com_config: dict[str, Any],
     mobo_config: dict[str, Any],
+    search_config: dict[str, Any] | None = None,
 ) -> str:
     """Return the run identity hash for one DL/MOBO method."""
 
+    vallina = method in VALLINA_NAMES
     relevant_config = {
         "method": method,
-        "neural": neural_config if method != "MOBO-Vallina" else None,
+        "neural": neural_config if vallina else None,
         "com": com_config if method == "MultipleModels-COM" else None,
         "mobo": mobo_config if method == "MOBO-Vallina" else None,
+        "search": (
+            None if method == "MOBO-Vallina"
+            else {**DEFAULT_SEARCH_CONFIG, **(search_config or {})}
+        ),
     }
     return hashlib.sha256(
         json.dumps(relevant_config, sort_keys=True).encode("utf-8")
@@ -955,6 +853,7 @@ def run_group(
     device_name: str,
     completed: set[tuple[Any, ...]],
     on_result: Callable[[dict[str, Any]], None] | None = None,
+    search_config: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Fit once and emit each finished seed before starting the next one.
 
@@ -971,8 +870,9 @@ def run_group(
         all_training_sizes,
         subset_cache_dir,
     )
+    search_config = {**DEFAULT_SEARCH_CONFIG, **(search_config or {})}
     configuration_hash = method_configuration_hash(
-        method, neural_config, com_config, mobo_config
+        method, neural_config, com_config, mobo_config, search_config
     )
     pending = []
     for opt_seed in opt_seeds:
@@ -1002,12 +902,7 @@ def run_group(
             predictor = fit_discrete_mobo_predictor(problem, data, mobo_config, offline_seed, device)
         elif method == "MOBO-Vallina":
             predictor = fit_mobo_predictor(
-                data,
-                mobo_config,
-                offline_seed,
-                device,
-                task.problem.xl,
-                task.problem.xu,
+                data, mobo_config, offline_seed, device, task, pop_size
             )
         else:
             encode_x = None
@@ -1018,6 +913,8 @@ def run_group(
                     logits = task.to_logits(integer_decisions(x))
                     return logits.reshape(len(x), -1)
 
+            from src.discrete_benchmark import PERMUTATION_ASSETS
+
             predictor = fit_neural_predictor(
                 method,
                 data,
@@ -1026,6 +923,14 @@ def run_group(
                 offline_seed,
                 device,
                 encode_x=encode_x,
+                # normalize_xs is False in the upstream permutation task files.
+                normalize_x=problem not in PERMUTATION_ASSETS,
+            )
+            space = official_search_space(
+                problem, task, encode_x,
+                keep_upstream_to_integers=bool(
+                    search_config["keep_upstream_to_integers"]
+                ),
             )
         training_time = time.perf_counter() - training_started
         mse_pre = test_mse(predictor, data)
@@ -1066,23 +971,20 @@ def run_group(
         )
         if method == "MOBO-Vallina":
             row["fit_size"] = int(len(predictor.baseline_x))
+        elif getattr(predictor, "fit_size", None) is not None:
+            row["fit_size"] = int(predictor.fit_size)
         row["runtime_surrogate_training"] = training_time
         row["MSEpre"] = mse_pre
         optimization_started = time.perf_counter()
         try:
             if method == "MOBO-Vallina" and discrete:
+                generation_count = discrete_mobo_generations(problem, mobo_config)
                 candidates, evaluation_count = _optimize_discrete_mobo(
-                    predictor, task.problem, pop_size, n_gen, opt_seed,
+                    predictor, task.problem, pop_size, generation_count, opt_seed,
                 )
-                generation_count = n_gen
             elif method == "MOBO-Vallina":
                 candidates, evaluation_count = optimize_mobo(
-                    predictor,
-                    task,
-                    1.1 * np.asarray(task.nadir_point, dtype=float),
-                    pop_size,
-                    opt_seed,
-                    mobo_config,
+                    predictor, task, opt_seed
                 )
                 generation_count = 1
             else:
@@ -1094,6 +996,7 @@ def run_group(
                     n_gen,
                     pop_size,
                     opt_seed,
+                    space,
                 )
                 generation_count = n_gen
             evaluation = evaluate_candidates(

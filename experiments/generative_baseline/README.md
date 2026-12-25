@@ -15,8 +15,8 @@ directories, datasets, evaluation scripts, and duplicate network definitions.
 | Aspect | ICLR `model_generative` | dual-ranking implementation |
 | --- | --- | --- |
 | Data | Each method loads, filters, or normalizes data independently | Fixed subsets and train/test splits from `src.official_pool` |
-| Surrogate | ParetoFlow uses independent objective MLPs with exponential LR decay and validation-PCC checkpoints | Reuses the shared MLP/scaler/predictor components but follows ParetoFlow's own 0.98 LR-decay and validation-PCC checkpoint protocol by default; `trainer: dl_baseline` restores the previous trainer |
-| ParetoFlow network | Method directory contains separate `FlowMatching` and `VectorFieldNet` implementations | Reuses the existing implementations in `external/offline-moo` |
+| Surrogate | ParetoFlow uses independent objective MLPs with exponential LR decay and validation-PCC checkpoints | Trained by the proxy trainer class of `external/offline-moo` |
+| ParetoFlow network | Method directory contains separate `FlowMatching` and `VectorFieldNet` implementations | Built, trained and sampled by the implementations in `external/offline-moo` |
 | True function | Original scripts call it during their respective evaluation stages | Called once by the unified evaluator after final candidates are selected |
 | Metrics | Commonly task min-max normalization, a `1.1` reference point, and D-best | Off-MOO-Bench HV: min-max normalization with the official training and test pools, reference point 2.2 times the normalized nadir point, 100th/75th/50th percentile; D(best) is scored once for all methods by `experiments/d_best.py` |
 | Failures and reproducibility | Recorded independently by each method | Configuration and subset hashes, failure rows, independent model/optimization seeds, and resume support |
@@ -37,27 +37,81 @@ objectives.
 
 ## Fidelity and Protocol Adaptations
 
-ParetoFlow directly calls the implementation vendored under
-`external/offline-moo`. Its task adapter exposes only the selected
-official-pool subset: D-best initialization comes from that subset, and
-intermediate predictions and internal diagnostic HV use the shared surrogate
-instead of the true oracle. Final true objectives are still queried only by
-the unified evaluator. The returned archive is repaired against the true task
-bounds, scored by the shared surrogate, and reduced to the requested output
-size by rank and crowding. Flow training draws mini-batches with replacement
-for at most 10,000 optimizer steps. Early stopping is retained, but cannot stop
-training before 1,000 steps. To make validation comparable on validation sets
-as small as 10 rows, its CFM loss reuses fixed prior samples, time samples, and
-path noise (common random numbers) at every checkpoint; it is evaluated every
-100 steps, averaged over four fixed draws, and the best checkpoint is restored.
-Upstream instead validates with a much more expensive NLL based on `log_prob`,
-1000-step reverse Euler, and a Hutchinson trace estimate over a much larger
-dataset. If there are fewer than twice `min_validation_rows`, validation and
-early stopping are disabled and all configured steps run. The proxy still
-reserves a proportional split, decays its learning rate by 0.98 each epoch, and
-reloads the checkpoint with the highest validation PCC. Setting
-`proxy.trainer: dl_baseline` restores the previous cosine-scheduled
-no-validation proxy behavior.
+### ParetoFlow
+
+ParetoFlow runs the implementation vendored under
+`external/offline-moo/off_moo_baselines/paretoflow`. `paretoflow.py` issues
+the calls of upstream `paretoflow_experiments.py` on the `N` offline rows:
+
+1. Designs and objectives are z-scored with the statistics of the `N` rows.
+2. **Proxies** (`train_proxies`): upstream `MultipleModels`, `get_dataloader`
+   and `SingleModelBaseTrainer`. One 2048-2048 MLP per objective, 200 epochs,
+   batch size 128, Adam at 0.001 decayed by 0.98 per epoch, a random 90%/10%
+   split. Sampling uses the checkpoint with the highest validation PCC.
+3. **Flow model** (`train_flow_matching`): upstream `VectorFieldNet`,
+   `FlowMatching` and `training`. Adam at 0.001, batch size 128, at most 1,000
+   epochs. An epoch is as many optimizer steps as upstream makes in one pass
+   over its dataset of the problem, 461 for a 60,000-row dataset. After every
+   epoch the validation NLL is computed with `log_prob`; training stops when
+   it has not improved for more than 20 epochs, and sampling uses the
+   checkpoint with the lowest validation NLL.
+4. **Sampling** (`sampling`): upstream `FlowMatching.paretoflow_sample` with
+   the upstream arguments (1,000 steps, 5 offspring, `n_obj + 1` neighbours,
+   guidance scale 2 from `t = 0.8`, D-best initialization).
+5. **Selection**: as the end of `paretoflow_sample`. Upstream
+   `remove_duplicates` drops repeated designs, the rest is denormalized, and
+   `output_size` designs are kept by non-dominated rank and crowding distance
+   of the proxy predictions, with the Off-MOO-Bench selection code.
+
+The `proxy` and `paretoflow` blocks of `config.yaml` carry upstream's argument
+names and values; a unit test compares them with upstream
+`paretoflow_args.py`. A second unit test checks that the trained proxies and
+flow model equal those of the upstream statements bit for bit, given the same
+rows, seed and batches.
+
+What differs from an upstream run, besides the common protocol below:
+
+- **Validation rows of the flow model.** Upstream holds out the last 1,000
+  rows of its dataset. The offline datasets here hold 50 to 1,000 rows, so
+  the last 10% of the `N` rows are held out (`validation_fraction`).
+- **Passes per epoch.** Upstream's epoch is one pass over its dataset without
+  the validation rows: `ceil((rows - 1000) / 128)` optimizer steps. That is
+  461 steps for the 60,000-row datasets, 368 for ZINC, 344 for Bi-CVRP, 321
+  for Regex, 198 for C-10/MOP2, 146 for C-10/MOP3 and 87 for C-10/MOP1. An
+  epoch here has the same number of steps, so the validations and the early
+  stopping come after as many steps as upstream; early stopping needs at
+  least 22 epochs, which is 10,142 steps at 461 per epoch. The 45 to 900
+  training rows are passed over again, in a new shuffled order, whenever
+  they run out within an epoch. With one pass per epoch the flow model
+  stopped after 22 optimizer steps at `N = 50` and after 272 at `N = 1000`
+  on ZDT1.
+- **Cost.** On ZDT1 with offline seed 1 the flow model stopped after 81
+  epochs (37,341 steps) at `N = 50` and after 23 epochs (10,603 steps) at
+  `N = 1000`. Proxies and flow model took 189 s and 202 s to train on one
+  Apple M1 thread. The validation NLL keeps the graph of its 1,000
+  integration steps in memory: the run peaked at 1.1 GB at `N = 50` and at
+  1.9 GB at `N = 1000`.
+- **Start designs.** The sampler starts from one offline design per weight
+  vector, 300 or more. A dataset with fewer rows is repeated.
+- **No true evaluations inside the sampler.** Upstream's sampler calls the
+  true problem for a hypervolume that it prints. Here that call returns proxy
+  predictions; the true objectives are queried only by the shared evaluator.
+- **Selection inputs.** Upstream's `get_N_non_dominated_solutions` gives the
+  proxies denormalized designs, although they were trained on normalized
+  ones, and ranks the negated predictions as if they were minimized. By
+  default the proxies predict from normalized designs and the predictions are
+  ranked as minimized objectives. `keep_upstream_selection: true` calls the
+  upstream function as it is.
+- **Discrete tasks.** Upstream's ParetoFlow stops with an error on the MO-NAS
+  and sequence tasks (it unpacks three array dimensions from two-dimensional
+  logits) and has no decoding for permutations. Here the integer designs are
+  modelled as real vectors and the returned designs are decoded by
+  `project_discrete_decisions`.
+- **Bounds inside the sampler.** The pinned upstream revision clips samples
+  to the task bounds on the DTLZ and synthetic tasks only; upstream `main`
+  clips on every continuous task.
+
+### PCD
 
 PCD follows the official dominance-count weighting, fixed 30-bin density
 weighting, residual MLP denoiser, EMA sampling weights, cosine learning-rate
@@ -83,6 +137,8 @@ through epoch-wise shuffled data, and LayerNorm weights are excluded from
 weight decay by the local parameter-name grouping (the upstream grouping may
 decay `ln.weight`).
 
+### Common protocol
+
 The common protocol intentionally requests 100 outputs rather than the
 upstream 256, fits x/y standardization on the selected official-pool subset
 rather than the full dataset, and applies final task-bound clipping plus the
@@ -90,8 +146,9 @@ repository's portfolio repair. PCD conditions are not clipped in objective
 space. Protocol v2 invalidates results produced by the earlier simplified
 ParetoFlow and PCD adapters, so those rows must be rerun.
 
-ParetoFlow rows created under the earlier epoch/CFM-early-stopping protocol are
-invalidated automatically by the configuration hash. The fixed PCD reference
+ParetoFlow rows created before the upstream training functions and selection
+were adopted are invalidated automatically by the configuration hash, because
+the `proxy` and `paretoflow` settings changed. The fixed PCD reference
 direction seed likewise changes PCD's configuration hash, so older PCD rows are
 not resumed. The shared protocol version is intentionally not increased
 because invalidation is method-specific.

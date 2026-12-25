@@ -35,6 +35,7 @@ def baseline_result_path(output_dir, method):
         "TGPR-MO": "tgpr_mo",
         "DDMOEA-GAN": "ddmoea_gan",
         "End2End-Vallina": "end2end_vallina",
+        "MultiHead-Vallina": "multihead_vallina",
         "MultipleModels-Vallina": "multiplemodels_vallina",
         "MultipleModels-COM": "multiplemodels_com",
         "MOBO-Vallina": "mobo_vallina",

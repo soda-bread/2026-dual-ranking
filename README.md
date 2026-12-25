@@ -222,8 +222,8 @@ An independent Off-MOO-Bench training-pool small-data mode is configured in
 uses nested random prefixes for sample sizes 50/100/200/400/1000, and caches
 the shared subset indices under `experiments/data_subsets/`. Here N is the selected
 offline-dataset cardinality, while the optimizer population size is separately
-fixed at 100. Every surrogate and baseline fits all N selected offline rows in
-unified runs.
+fixed at 100. The four Off-MOO neural baselines split all N selected rows
+into 90% training and 10% validation without pruning.
 Optimizer initial populations use the complete selected N rows. The default
 official-pool optimization seeds are 1..10, matching the default LHS mode and
 remaining independently controlled from offline/model seeds 1..10. When N=50
@@ -255,7 +255,10 @@ The active suite is split into two fixed experiment entries. The primary
 entry runs 16 GPR, QR, and BNN methods: four variants in each of `normal`,
 `dr`, `ebu_dr`, and `ebu_only`.
 The baseline entry runs TGPR-MO, DDMOEA-GAN, Prob-RVEA, Prob-MOEA/D, the four
-Off-MOO DL/MOBO baselines, PCD, and ParetoFlow:
+Off-MOO neural baselines (End2End-Vallina, MultiHead-Vallina,
+MultipleModels-Vallina, MultipleModels-COM), PCD, and ParetoFlow. The default
+run also scores D(best). Use `--methods MOBO-Vallina` to select MOBO separately.
+See the [neural and MOBO protocols](experiments/DL_MOBO_baseline/README.md).
 
 ```bash
 python3 experiments/run_primary_methods.py --list-methods
@@ -263,6 +266,10 @@ python3 experiments/run_baselines.py --list-methods
 .venv/bin/python experiments/run_primary_methods.py --resume
 .venv/bin/python experiments/run_baselines.py --resume
 ```
+
+Each entry runs all 56 problems by default: the 29 problems listed in
+`experiments/config_official_pool.yaml` and the 27 discrete Off-MOO-Bench
+tasks. Use `--problems` for a subset.
 
 Each fixed entry accepts `--methods` only for a subset of its own group. The
 internal dispatcher rejects requests that mix primary methods and baselines.

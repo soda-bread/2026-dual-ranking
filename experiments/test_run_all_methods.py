@@ -32,11 +32,11 @@ class UnifiedDispatcherTest(unittest.TestCase):
         self.assertTrue(project_environment._includes_nas("nb201_test"))
 
     def test_unified_registry_includes_the_opt_in_sorting_ablations(self):
-        self.assertEqual(len(run_all_methods.ALL_METHODS), 30)
-        self.assertEqual(len(set(run_all_methods.ALL_METHODS)), 30)
+        self.assertEqual(len(run_all_methods.ALL_METHODS), 31)
+        self.assertEqual(len(set(run_all_methods.ALL_METHODS)), 31)
         self.assertEqual(
             {key: len(value) for key, value in run_all_methods.METHOD_GROUPS.items()},
-            {"main": 24, "dl_mobo": 4, "generative": 2},
+            {"main": 24, "dl_mobo": 5, "generative": 2},
         )
         self.assertTrue(
             set(run_all_methods.ALL_METHODS).isdisjoint(
@@ -65,6 +65,10 @@ class UnifiedDispatcherTest(unittest.TestCase):
         baselines = set(run_all_methods.BASELINE_EXPERIMENT_METHODS)
         self.assertEqual(len(primary), 16)
         self.assertEqual(len(baselines), 10)
+        self.assertIn("MultiHead-Vallina", baselines)
+        # Left out of the default run on the user's decision; still selectable.
+        self.assertEqual(run_all_methods.OPTIONAL_BASELINE_METHODS, ("MOBO-Vallina",))
+        self.assertNotIn("MOBO-Vallina", baselines)
         self.assertTrue(primary.isdisjoint(baselines))
         self.assertEqual(primary | baselines, set(run_all_methods.DEFAULT_METHODS))
         self.assertEqual(
@@ -189,6 +193,61 @@ class UnifiedDispatcherTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             run_all_methods.parse_args(["--methods", D_BEST_METHOD, "--dataset-source", "lhs"])
 
+    def test_default_run_covers_continuous_and_discrete_problems(self):
+        configured = run_all_methods.configured_problem_names(
+            run_all_methods.HERE / "config_official_pool.yaml"
+        )
+        self.assertEqual(len(configured), 29)
+        suite = [*configured, *DISCRETE_DEFAULT_PROBLEMS]
+        self.assertEqual(len(suite), 56)
+        # Left out on the user's decision; both stay selectable by name.
+        self.assertFalse({"molecule", "rfp"} & set(suite))
+
+        for methods, folder, groups in (
+            (run_all_methods.PRIMARY_EXPERIMENT_METHODS, "primary_methods", {"main"}),
+            (
+                (*run_all_methods.BASELINE_EXPERIMENT_METHODS, *run_all_methods.REFERENCE_ENTRIES),
+                "baselines",
+                {"d_best", "main", "dl_mobo", "generative"},
+            ),
+        ):
+            with self.subTest(folder=folder):
+                args = run_all_methods.parse_args(["--methods", ",".join(methods), "--dry-run"])
+                self.assertEqual(args.problems.split(","), suite)
+                self.assertEqual(args.output_dir, run_all_methods.REPO_ROOT / "output" / folder)
+                commands = dict(run_all_methods.build_commands(args))
+                self.assertEqual(set(commands), groups)
+                for command in commands.values():
+                    self.assertEqual(command[command.index("--problems") + 1], args.problems)
+
+        # A selection is forwarded as given, and the LHS protocol keeps each runner's default.
+        chosen = run_all_methods.parse_args(
+            ["--methods", "GPR-RBF + NSGA-II", "--problems", "ZDT1,BiTSP20", "--dry-run"]
+        )
+        self.assertEqual(chosen.problems, "zdt1,bitsp20")
+        lhs = run_all_methods.parse_args(
+            ["--methods", "GPR-RBF + NSGA-II", "--dataset-source", "lhs", "--dry-run"]
+        )
+        self.assertIsNone(lhs.problems)
+
+    def test_problem_names_are_read_from_block_and_inline_lists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text(
+                "# comment\nn_gen: 100\nproblem_names:\n  - zdt1  # first\n  - 'mo-portfolio'\n"
+                "  # molecule is left out\nbnn:\n  - not-a-problem\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(run_all_methods.configured_problem_names(path), ["zdt1", "mo-portfolio"])
+            path.write_text("problem_names: [zdt1, \"re21\"]\n", encoding="utf-8")
+            self.assertEqual(run_all_methods.configured_problem_names(path), ["zdt1", "re21"])
+            path.write_text("n_gen: 100\n", encoding="utf-8")
+            self.assertEqual(run_all_methods.configured_problem_names(path), [])
+            with self.assertRaises(SystemExit):
+                run_all_methods.parse_args(
+                    ["--methods", "GPR-RBF + NSGA-II", "--main-config", str(path), "--dry-run"]
+                )
+
     @patch("experiments.run_all_methods.main", return_value=0)
     def test_discrete_baselines_forward_the_default_tasks_to_every_runner(self, unified_main):
         run_baselines.main(["--discrete", "--dry-run"])
@@ -208,6 +267,38 @@ class UnifiedDispatcherTest(unittest.TestCase):
             self.assertEqual(command[command.index("--problems") + 1], args.problems)
             size_option = "--train-sizes" if group == "main" else "--training-sizes"
             self.assertNotIn(size_option, command)
+
+    @patch("experiments.run_all_methods.main", return_value=0)
+    def test_mobo_is_selectable_but_not_in_the_default_baseline_run(self, unified_main):
+        run_baselines.main(["--dry-run"])
+        default = run_all_methods.parse_args(unified_main.call_args.args[0])
+        self.assertNotIn("MOBO-Vallina", default.methods)
+        dl_command = dict(run_all_methods.build_commands(default))["dl_mobo"]
+        self.assertEqual(
+            dl_command[dl_command.index("--methods") + 1],
+            "End2End-Vallina,MultiHead-Vallina,MultipleModels-Vallina,MultipleModels-COM",
+        )
+
+        run_baselines.main(["--methods", "MOBO-Vallina", "--dry-run"])
+        chosen = run_all_methods.parse_args(unified_main.call_args.args[0])
+        self.assertEqual(chosen.methods, ["MOBO-Vallina"])
+        self.assertEqual(set(dict(run_all_methods.build_commands(chosen))), {"dl_mobo"})
+
+    @patch("experiments.run_all_methods.main", return_value=0)
+    def test_multihead_can_run_alone(self, unified_main):
+        from experiments.result_recording import baseline_result_path
+
+        method = "MultiHead-Vallina"
+        run_baselines.main(["--methods", method, "--problems", "zdt1,regex"])
+        args = run_all_methods.parse_args(unified_main.call_args.args[0])
+        commands = dict(run_all_methods.build_commands(args))
+        self.assertEqual(set(commands), {"dl_mobo"})
+        command = commands["dl_mobo"]
+        self.assertEqual(command[command.index("--methods") + 1], method)
+        self.assertEqual(command[command.index("--problems") + 1], "zdt1,regex")
+        self.assertIn("torch", project_environment.METHOD_MODULES[method].values())
+        self.assertEqual(baseline_result_path(args.output_dir, method).name,
+                         "results_multihead_vallina.csv")
 
     def test_discrete_dl_and_generative_resume_checks_candidate_archive(self):
         from experiments.DL_MOBO_baseline import core as dl

@@ -7,10 +7,19 @@ import numpy as np
 from pymoo.core.problem import Problem
 
 from experiments.generative_baseline.paretoflow import (
+    FLOW_ARGUMENT_KEYS,
+    PROXY_ARGUMENT_KEYS,
+    FixedStepLoader,
+    _OfficialPoolTaskAdapter,
+    _quiet,
     fit_paretoflow,
     generate_paretoflow,
+    select_solutions,
+    upstream_modules,
+    upstream_steps_per_epoch,
+    validation_row_count,
 )
-from experiments.generative_baseline.common import configuration_hash
+from experiments.generative_baseline.common import configuration_hash, set_seed
 from experiments.generative_baseline.pcd import (
     _ema_decay_at_step,
     _resolved_config,
@@ -18,10 +27,32 @@ from experiments.generative_baseline.pcd import (
     fit_pcd,
     generate_pcd,
 )
-from experiments.generative_baseline.proxy import (
-    compute_pcc,
-    fit_paretoflow_proxy,
-)
+
+
+def paretoflow_config(**changes):
+    config = {
+        "fm_hidden_size": 16,
+        "fm_sigma": 0.0,
+        "fm_prob_path": "icfm",
+        "fm_lr": 0.001,
+        "fm_epochs": 2,
+        "fm_patience": 1,
+        "fm_batch_size": 8,
+        "fm_validation_size": 16,
+        "fm_sampling_steps": 4,
+        "fm_gamma": 2.0,
+        "fm_threshold": 0.5,
+        "fm_O": 2,
+        "fm_K": 0,
+        "fm_gt": 0.1,
+        "fm_distance_metrics": "cosine",
+        "fm_init_method": "d_best",
+        "fm_adaptive": False,
+        "validation_fraction": 0.25,
+        "keep_upstream_selection": False,
+    }
+    config.update(changes)
+    return config
 
 
 class ToyProblem(Problem):
@@ -39,6 +70,11 @@ class SingleVariableToyProblem(Problem):
     def _evaluate(self, x, out, *args, **kwargs):
         values = np.asarray(x, dtype=float).reshape(-1, 1)
         out["F"] = np.column_stack((values[:, 0] ** 2, (1.0 - values[:, 0]) ** 2))
+
+
+# Row count of the stand-in for the upstream dataset.  With
+# ``paretoflow_config()`` an upstream epoch is ceil((56 - 16) / 8) = 5 steps.
+OFFICIAL_ROWS = 56
 
 
 def objectives(x):
@@ -59,14 +95,12 @@ class ModelSmokeTest(unittest.TestCase):
         }
         cls.task = SimpleNamespace(problem=ToyProblem())
         cls.proxy = {
-            "trainer": "paretoflow_upstream",
-            "hidden_sizes": [16, 16],
-            "epochs": 2,
-            "batch_size": 8,
-            "learning_rate": 0.001,
-            "lr_decay": 0.98,
-            "validation_fraction": 0.25,
-            "min_validation_rows": 4,
+            "hidden_size": [16, 16],
+            "proxies_epochs": 2,
+            "proxies_lr": 0.001,
+            "proxies_lr_decay": 0.98,
+            "proxies_batch_size": 8,
+            "proxies_val_ratio": 0.25,
         }
 
     def test_pcd_fit_and_generate(self):
@@ -151,31 +185,38 @@ class ModelSmokeTest(unittest.TestCase):
             _ema_decay_at_step(100_000, 100, 0.995, 2.0 / 3.0), 0.995
         )
 
+    def test_paretoflow_settings_are_the_upstream_arguments(self):
+        import sys
+        from pathlib import Path
+        from unittest.mock import patch
+
+        import yaml
+
+        upstream_modules("cpu")
+        from off_moo_baselines.paretoflow.paretoflow_args import parse_args
+
+        with patch.object(sys, "argv", ["paretoflow"]):
+            upstream = vars(parse_args())
+        config_path = Path(__file__).resolve().parents[1] / "config.yaml"
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        for key in FLOW_ARGUMENT_KEYS:
+            self.assertEqual(config["paretoflow"][key], upstream[key], key)
+        for key in PROXY_ARGUMENT_KEYS:
+            self.assertEqual(config["proxy"][key], upstream[key], key)
+
     def test_paretoflow_fit_and_generate(self):
-        config = {
-            "hidden_size": 16,
-            "sigma": 0.0,
-            "probability_path": "icfm",
-            "learning_rate": 0.001,
-            "train_steps": 2,
-            "min_train_steps": 1,
-            "batch_size": 8,
-            "validation_fraction": 0.25,
-            "min_validation_rows": 4,
-            "validation_interval": 1,
-            "validation_repeats": 2,
-            "patience": 1,
-            "sampling_steps": 4,
-            "guidance_scale": 2.0,
-            "guidance_threshold": 0.5,
-            "offspring_count": 2,
-            "neighborhood_size": 0,
-            "stochastic_step": 0.1,
-            "distance": "cosine",
-            "init_method": "d_best",
-            "adaptive": False,
-        }
-        model = fit_paretoflow(self.data, config, self.proxy, 1, "cpu")
+        config = paretoflow_config()
+        model = fit_paretoflow(
+            self.data, config, self.proxy, 1, "cpu", OFFICIAL_ROWS
+        )
+        self.assertEqual(model.epochs_trained, 2)
+        # Two epochs of five steps each; one pass over the 18 training rows
+        # in batches of 8 would be three steps.
+        self.assertEqual(model.steps_per_epoch, 5)
+        self.assertEqual(model.training_steps, 10)
+        self.assertEqual(
+            model.best_validation_loss, min(model.validation_loss_history)
+        )
         x, y = generate_paretoflow(model, self.data, config, 2, 4, self.task)
         self.assertEqual(x.shape, (4, 3))
         self.assertEqual(y.shape, (4, 2))
@@ -190,150 +231,301 @@ class ModelSmokeTest(unittest.TestCase):
             "X_test": x[18:],
             "y_test": y[18:],
         }
-        config = {
-            "hidden_size": 16,
-            "sigma": 0.0,
-            "probability_path": "icfm",
-            "learning_rate": 0.001,
-            "train_steps": 2,
-            "min_train_steps": 1,
-            "batch_size": 8,
-            "validation_fraction": 0.25,
-            "min_validation_rows": 4,
-            "validation_interval": 1,
-            "validation_repeats": 2,
-            "patience": 1,
-            "sampling_steps": 4,
-            "guidance_scale": 2.0,
-            "guidance_threshold": 0.5,
-            "offspring_count": 2,
-            "neighborhood_size": 0,
-            "stochastic_step": 0.1,
-            "distance": "cosine",
-            "init_method": "d_best",
-            "adaptive": False,
-        }
+        config = paretoflow_config()
         task = SimpleNamespace(problem=SingleVariableToyProblem())
 
-        model = fit_paretoflow(data, config, self.proxy, 1, "cpu")
+        model = fit_paretoflow(data, config, self.proxy, 1, "cpu", OFFICIAL_ROWS)
         generated_x, generated_y = generate_paretoflow(
             model, data, config, 2, 4, task
         )
 
-        self.assertEqual(generated_x.shape, (4, 1))
-        self.assertEqual(generated_y.shape, (4, 2))
+        self.assertEqual(generated_x.shape[1], 1)
+        self.assertLessEqual(len(generated_x), 4)
+        self.assertEqual(generated_y.shape, (len(generated_x), 2))
         self.assertTrue(np.all(np.isfinite(generated_x)))
 
-    def test_paretoflow_early_stopping_waits_for_minimum_steps(self):
-        config = {
-            "hidden_size": 16,
-            "sigma": 0.0,
-            "probability_path": "icfm",
-            # A zero rate makes the deterministic validation loss constant:
-            # step 5 is best, then patience is exhausted after steps 6 and 7.
-            "learning_rate": 0.0,
-            "train_steps": 20,
-            "min_train_steps": 5,
-            "batch_size": 8,
-            "validation_fraction": 0.25,
-            "min_validation_rows": 4,
-            "validation_interval": 1,
-            "validation_repeats": 2,
-            "patience": 1,
-            "sampling_steps": 4,
-        }
-        model = fit_paretoflow(self.data, config, self.proxy, 3, "cpu")
-        self.assertTrue(model.validation_enabled)
-        self.assertEqual(model.training_steps, 7)
-        self.assertTrue(np.isnan(model.epochs_trained))
-        self.assertLessEqual(
-            model.best_validation_loss, model.last_validation_loss
+    def test_paretoflow_training_equals_the_upstream_calls(self):
+        """The statements of upstream ``train_proxies``, ``train_flow_matching``
+        and the loading part of ``sampling``, on the same rows and seed.
+
+        The flow model's loader is the one difference: every epoch takes the
+        next ``steps`` batches of the upstream loader, which is passed over
+        again whenever it ends.
+        """
+
+        import os
+        import tempfile
+
+        import torch
+        from torch.utils.data import DataLoader
+
+        from experiments.DL_MOBO_baseline.official_neural import upstream_z_score
+
+        config = paretoflow_config(fm_epochs=4, fm_patience=20)
+        proxy_config = dict(self.proxy, proxies_epochs=4)
+        seed = 5
+        model = fit_paretoflow(
+            self.data, config, proxy_config, seed, "cpu", OFFICIAL_ROWS
         )
+        steps = 5
 
-    def test_paretoflow_small_data_fallback_runs_all_steps(self):
-        config = {
-            "hidden_size": 16,
-            "sigma": 0.0,
-            "probability_path": "icfm",
-            "learning_rate": 0.001,
-            "train_steps": 4,
-            "min_train_steps": 2,
-            "batch_size": 8,
-            "validation_fraction": 0.25,
-            "min_validation_rows": 20,
-            "validation_interval": 1,
-            "validation_repeats": 2,
-            "patience": 1,
-            "sampling_steps": 4,
-        }
-        model = fit_paretoflow(self.data, config, self.proxy, 3, "cpu")
-        self.assertFalse(model.validation_enabled)
-        self.assertEqual(model.training_steps, 4)
-        self.assertTrue(np.isnan(model.best_validation_loss))
+        upstream = upstream_modules("cpu")
+        nets, utils = upstream.nets, upstream.utils
+        args = SimpleNamespace(
+            seed=seed,
+            **proxy_config,
+            **{key: config[key] for key in FLOW_ARGUMENT_KEYS},
+        )
+        X = upstream_z_score(self.data["X_train"]).transform(self.data["X_train"])
+        y = upstream_z_score(self.data["y_train"]).transform(self.data["y_train"])
+        n_obj = y.shape[1]
+        data_size, n_dim = tuple(X.shape)
+        with tempfile.TemporaryDirectory() as store, _quiet():
+            # train_proxies
+            set_seed(args.seed)
+            proxies = utils.MultipleModels(
+                n_dim=n_dim,
+                n_obj=n_obj,
+                train_mode="Vallina",
+                hidden_size=args.hidden_size,
+                save_dir=store,
+                save_prefix="MultipleModels-Vallina",
+            )
+            proxies.set_kwargs(**utils.tkwargs)
+            for which_obj in range(n_obj):
+                y0 = y[:, which_obj].copy().reshape(-1, 1)
+                trainer = utils.SingleModelBaseTrainer(
+                    model=list(proxies.obj2model.values())[which_obj],
+                    which_obj=which_obj,
+                    args=args,
+                )
+                train_loader, val_loader = utils.get_dataloader(
+                    X,
+                    y0,
+                    val_ratio=(1 - args.proxies_val_ratio),
+                    batch_size=args.proxies_batch_size,
+                )
+                trainer.launch(train_loader, val_loader)
+            # train_flow_matching, with the validation rows of this repository
+            set_seed(args.seed)
+            flow_rows = data_size - validation_row_count(data_size, 0.25)
+            upstream_loader = DataLoader(
+                utils.DesignDataset(X[:flow_rows]),
+                batch_size=args.fm_batch_size,
+                shuffle=True,
+            )
+            pass_batches = iter(())
 
-    def test_paretoflow_proxy_reloads_maximum_validation_pcc(self):
+            def next_batch():
+                nonlocal pass_batches
+                try:
+                    return next(pass_batches)
+                except StopIteration:
+                    pass_batches = iter(upstream_loader)
+                    return next(pass_batches)
+
+            class Epoch:
+                def __len__(self):
+                    return steps
+
+                def __iter__(self):
+                    for _ in range(steps):
+                        yield next_batch()
+
+            training_loader = Epoch()
+            val_loader = DataLoader(
+                utils.DesignDataset(X[flow_rows:]),
+                batch_size=args.fm_batch_size,
+                shuffle=False,
+            )
+            net = nets.VectorFieldNet(n_dim, args.fm_hidden_size)
+            flow = nets.FlowMatching(
+                net, args.fm_sigma, n_dim, args.fm_sampling_steps,
+                prob_path=args.fm_prob_path,
+            )
+            optimizer = torch.optim.Adam(
+                [p for p in flow.parameters() if p.requires_grad], lr=args.fm_lr
+            )
+            nll_val = utils.training(
+                name=os.path.join(store, "reference"),
+                max_patience=args.fm_patience,
+                num_epochs=args.fm_epochs,
+                model=flow,
+                optimizer=optimizer,
+                training_loader=training_loader,
+                val_loader=val_loader,
+            )
+            # sampling: the saved flow model and the saved proxies
+            flow_best = torch.load(
+                os.path.join(store, "reference") + ".model", weights_only=False
+            )
+            classifiers = []
+            for which_obj in range(n_obj):
+                classifier = utils.SingleModel(
+                    input_size=n_dim,
+                    which_obj=which_obj,
+                    hidden_size=args.hidden_size,
+                    save_dir=store,
+                    save_prefix="MultipleModels-Vallina",
+                )
+                classifier.load()
+                classifiers.append(classifier)
+
+        self.assertEqual(model.training_steps, len(nll_val) * steps)
+        np.testing.assert_array_equal(model.validation_loss_history, nll_val)
+        for ours, reference in zip(
+            model.flow.state_dict().values(), flow_best.state_dict().values()
+        ):
+            self.assertTrue(torch.equal(ours, reference))
+        for ours, reference in zip(model.proxy.models, classifiers):
+            for a, b in zip(ours.state_dict().values(), reference.state_dict().values()):
+                self.assertTrue(torch.equal(a, b))
+
+    def test_an_epoch_has_the_optimizer_steps_of_an_upstream_epoch(self):
+        import yaml
+        from pathlib import Path
+        from torch.utils.data import DataLoader
+
+        upstream = upstream_modules("cpu")
+        config_path = Path(__file__).resolve().parents[1] / "config.yaml"
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))["paretoflow"]
+        # Row counts of the official training pools in this benchmark.
+        for official_rows in (60000, 48000, 45000, 42048, 12084):
+            # Upstream ``train_flow_matching``: the dataset without its last
+            # ``fm_validation_size`` rows, in a shuffled loader.
+            training_rows = np.zeros((official_rows - 1000, 1), dtype=np.float32)
+            upstream_loader = DataLoader(
+                upstream.utils.DesignDataset(training_rows),
+                batch_size=128,
+                shuffle=True,
+            )
+            self.assertEqual(
+                upstream_steps_per_epoch(official_rows, config), len(upstream_loader)
+            )
+        self.assertEqual(upstream_steps_per_epoch(60000, config), 461)
+        with self.assertRaises(ValueError):
+            upstream_steps_per_epoch(1000, config)
+
+    def test_fixed_step_loader_continues_the_passes_over_the_rows(self):
+        import torch
+        from torch.utils.data import DataLoader
+
+        rows = torch.arange(18, dtype=torch.float32).reshape(-1, 1)
+        torch.manual_seed(3)
+        loader = FixedStepLoader(DataLoader(rows, batch_size=8, shuffle=True), 5)
+        self.assertEqual(len(loader), 5)
+        epochs = [list(loader) for _ in range(3)]
+        self.assertEqual([len(epoch) for epoch in epochs], [5, 5, 5])
+        # A pass over 18 rows is three batches of 8, 8 and 2 rows; the fifteen
+        # batches of the three epochs are five passes.
+        batches = [batch for epoch in epochs for batch in epoch]
+        self.assertEqual([len(batch) for batch in batches], [8, 8, 2] * 5)
+        for start in range(0, 15, 3):
+            one_pass = torch.cat(batches[start:start + 3]).reshape(-1)
+            self.assertEqual(sorted(one_pass.tolist()), list(range(18)))
+        self.assertFalse(
+            torch.equal(torch.cat(batches[:3]), torch.cat(batches[3:6]))
+        )
+        with self.assertRaises(ValueError):
+            FixedStepLoader(DataLoader(rows, batch_size=8), 0)
+
+    def test_flow_validation_rows_scale_with_the_offline_dataset(self):
+        self.assertEqual(
+            [validation_row_count(n, 0.1) for n in (50, 100, 200, 400, 1000)],
+            [5, 10, 20, 40, 100],
+        )
+        self.assertEqual(validation_row_count(5, 0.1), 1)
+        with self.assertRaises(ValueError):
+            validation_row_count(1, 0.1)
+
+    def test_start_designs_follow_the_upstream_selection_and_repeat_small_data(self):
+        from src.off_moo_selection import get_N_nondominated_index
+
+        proxy = SimpleNamespace(x_scaler=None, y_scaler=None, device="cpu")
+        adapter = _OfficialPoolTaskAdapter(self.task, self.data, proxy)
+        y = self.data["y_train"]
+        x_10, y_10 = adapter.get_N_non_dominated_solutions(N=10)
+        expected = get_N_nondominated_index(y, 10)
+        np.testing.assert_array_equal(y_10, y[expected])
+        np.testing.assert_array_equal(x_10, self.data["X_train"][expected])
+        x_60, _ = adapter.get_N_non_dominated_solutions(N=60)
+        self.assertEqual(len(x_60), 60)
+        self.assertEqual(len(np.unique(x_60, axis=0)), len(y))
+
+    def test_selection_removes_duplicates_and_ranks_minimized_predictions(self):
         import torch
 
-        rng = np.random.default_rng(21)
-        x = rng.normal(size=(48, 3))
-        y = np.column_stack((2.0 * x[:, 0] - x[:, 1], x[:, 2] + x[:, 0]))
-        data = {
-            "X_train": x,
-            "y_train": y,
-        }
-        config = {
-            "hidden_sizes": [16, 16],
-            "epochs": 40,
-            "batch_size": 8,
-            "learning_rate": 0.001,
-            "lr_decay": 0.98,
-            "validation_fraction": 0.25,
-            "min_validation_rows": 4,
-        }
-        predictor = fit_paretoflow_proxy(data, config, 5, "cpu")
-        indices = predictor.validation_indices
-        x_validation = torch.as_tensor(
-            predictor.x_scaler.transform(x[indices]), dtype=torch.float32
-        )
-        y_validation = torch.as_tensor(
-            predictor.y_scaler.transform(y[indices]), dtype=torch.float32
-        )
-        for objective, model in enumerate(predictor.models):
-            with torch.no_grad():
-                restored_pcc = float(
-                    compute_pcc(
-                        model(x_validation),
-                        y_validation[:, objective : objective + 1],
-                    ).item()
-                )
-            history = predictor.validation_pcc_history[objective]
-            self.assertAlmostEqual(restored_pcc, max(history), places=6)
-            self.assertAlmostEqual(
-                predictor.best_validation_pcc[objective], max(history), places=6
-            )
+        from experiments.DL_MOBO_baseline.core import Predictor, Standardizer
 
-    def test_paretoflow_new_keys_change_configuration_hash(self):
-        old = {
-            "algorithm": {"epochs": 1000, "patience": 20},
-            "proxy": {"epochs": 200},
-        }
-        new = {
-            "algorithm": {
-                "train_steps": 10000,
-                "min_train_steps": 1000,
-                "validation_interval": 100,
-                "validation_repeats": 4,
-                "patience": 20,
-            },
-            "proxy": {
-                "epochs": 200,
-                "trainer": "paretoflow_upstream",
-                "lr_decay": 0.98,
-            },
-        }
+        class Column(torch.nn.Module):
+            def __init__(self, index, sign):
+                super().__init__()
+                self.index, self.sign = index, sign
+                self.anchor = torch.nn.Parameter(torch.zeros(1))
+
+            def forward(self, x):
+                return self.sign * x[:, self.index:self.index + 1]
+
+        # Objective 1 is x0 and objective 2 is 1 - x0 (shifted): every design
+        # is non-dominated except those that a third coordinate makes worse.
+        class Shifted(Column):
+            def forward(self, x):
+                return 1.0 - x[:, :1] + x[:, 1:2]
+
+        identity = Standardizer(mean=np.zeros(2), scale=np.ones(2))
+        x_scaler = Standardizer(mean=np.array([10.0, 0.0]), scale=np.array([2.0, 1.0]))
+
+        class First(Column):
+            def forward(self, x):
+                return x[:, :1] + x[:, 1:2]
+
+        proxy = Predictor(
+            models=(First(0, 1.0), Shifted(0, 1.0)),
+            x_scaler=x_scaler,
+            y_scaler=identity,
+            device=torch.device("cpu"),
+            joint=False,
+        )
+        upstream = upstream_modules("cpu")
+        # Standardized archive: three good designs, one duplicate of the first
+        # and two designs that the second coordinate makes dominated.
+        archive = np.array(
+            [[0.1, 0.0], [0.5, 0.0], [0.9, 0.0], [0.1, 0.0], [0.5, 0.4], [0.9, 0.8]],
+            dtype=np.float32,
+        )
+        selected = select_solutions(upstream, archive, proxy, 3, False)
+        expected = x_scaler.inverse(archive[:3].astype(float))
+        np.testing.assert_allclose(
+            selected[np.argsort(selected[:, 0])], expected, atol=1e-6
+        )
+        # More requested than unique designs: the five unique designs remain.
+        self.assertEqual(len(select_solutions(upstream, archive, proxy, 10, False)), 5)
+
+        # keep_upstream_selection calls the upstream function as it is.
+        unique = x_scaler.inverse(archive[[0, 1, 2, 4, 5]].astype(float))
+        reference, _ = upstream.nets.FlowMatching.get_N_non_dominated_solutions(
+            unique, np.zeros((5, 2)), 3, list(proxy.models)
+        )
+        np.testing.assert_array_equal(
+            select_solutions(upstream, archive, proxy, 3, True), reference
+        )
+
+    def test_paretoflow_settings_change_the_configuration_hash(self):
+        old = {"algorithm": {"train_steps": 10000}, "proxy": {"epochs": 200}}
+        new = {"algorithm": paretoflow_config(), "proxy": dict(self.proxy)}
         self.assertNotEqual(
             configuration_hash("ParetoFlow", old),
             configuration_hash("ParetoFlow", new),
+        )
+        self.assertNotEqual(
+            configuration_hash("ParetoFlow", new),
+            configuration_hash(
+                "ParetoFlow",
+                {
+                    "algorithm": paretoflow_config(keep_upstream_selection=True),
+                    "proxy": dict(self.proxy),
+                },
+            ),
         )
 
 

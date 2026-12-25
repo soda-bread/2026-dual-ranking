@@ -56,7 +56,15 @@ REFERENCE_ENTRIES = (D_BEST_METHOD,)
 ALL_METHODS = tuple(
     method for methods in METHOD_GROUPS.values() for method in methods
 )
-DEFAULT_METHODS = tuple(method for method in ALL_METHODS if method not in EBU_ONLY_SORT_METHODS)
+# Selectable by name but not part of the default baseline run.  The upstream
+# MOBO code returns one repeated point on tasks whose bounds are not [0, 1] and
+# is the most expensive baseline; see experiments/DL_MOBO_baseline/README.md.
+OPTIONAL_BASELINE_METHODS = ("MOBO-Vallina",)
+DEFAULT_METHODS = tuple(
+    method
+    for method in ALL_METHODS
+    if method not in (*EBU_ONLY_SORT_METHODS, *OPTIONAL_BASELINE_METHODS)
+)
 PRIMARY_METHOD_GROUPS = {
     "normal": NORMAL_METHODS,
     "dr": DR_METHODS,
@@ -75,7 +83,7 @@ MAIN_BASELINE_METHODS = (
 )
 BASELINE_EXPERIMENT_METHODS = (
     *MAIN_BASELINE_METHODS,
-    *DL_MOBO_METHODS,
+    *(method for method in DL_MOBO_METHODS if method not in OPTIONAL_BASELINE_METHODS),
     *GENERATIVE_METHODS,
 )
 
@@ -91,15 +99,51 @@ def _append_option(command, option, value):
         command.extend((option, str(value)))
 
 
+def configured_problem_names(path):
+    """The top-level ``problem_names`` list of a runner configuration.
+
+    Read without PyYAML so that a dry run works before the dependencies are
+    installed.
+    """
+
+    names, inside = [], False
+    for raw in Path(path).read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            key, _, value = line.partition(":")
+            inside = key.strip() == "problem_names"
+            if inside and value.strip().startswith("["):
+                names.extend(value.strip().strip("[]").split(","))
+        elif inside and line.strip().startswith("-"):
+            names.append(line.strip()[1:])
+    return [name.strip().strip("'\"") for name in names if name.strip()]
+
+
+def default_problems(main_config):
+    """Every problem of the default suite: the configured ones and the discrete ones."""
+
+    from src.problem_specs import DISCRETE_DEFAULT_PROBLEMS, canonical_problem_name
+
+    configured = [canonical_problem_name(name) for name in configured_problem_names(main_config)]
+    if not configured:
+        raise ValueError(f"main configuration lists no problem_names: {main_config}")
+    return list(dict.fromkeys((*configured, *DISCRETE_DEFAULT_PROBLEMS)))
+
+
 def fixed_group_main(group_name, methods, argv=None, *, optional_methods=()):
     """Run one fixed experiment family while allowing an in-family subset."""
 
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--list-methods" in argv:
-        available = (*methods, *optional_methods)
-        print(f"{group_name} ({len(available)}):")
-        for method in available:
+        print(f"{group_name} ({len(methods)}):")
+        for method in methods:
             print(f"  {method}")
+        if optional_methods:
+            print(f"not in the default run, selectable with --methods ({len(optional_methods)}):")
+            for method in optional_methods:
+                print(f"  {method}")
         return 0
 
     requested = None
@@ -140,10 +184,19 @@ def parse_args(argv=None):
         action="store_true",
         help="check the repository-local .venv and selected method dependencies",
     )
-    parser.add_argument("--problems", help="comma-separated canonical problem names")
+    parser.add_argument(
+        "--problems",
+        help=(
+            "comma-separated canonical problem names (default with official_pool: "
+            "the problems of the main configuration and the discrete tasks)"
+        ),
+    )
     parser.add_argument(
         "--discrete", action="store_true",
-        help="run baselines on the default Off-MOO-Bench discrete tasks",
+        help=(
+            "run baselines on the discrete tasks only and write them to "
+            "output/discrete_benchmark/baselines"
+        ),
     )
     parser.add_argument(
         "--training-sizes",
@@ -256,13 +309,38 @@ def parse_args(argv=None):
     selected = set(args.methods)
     uses_primary = bool(selected.intersection(ALL_PRIMARY_METHODS))
     uses_baselines = bool(
-        selected.intersection((*BASELINE_EXPERIMENT_METHODS, *REFERENCE_ENTRIES))
+        selected.intersection(
+            (*BASELINE_EXPERIMENT_METHODS, *OPTIONAL_BASELINE_METHODS, *REFERENCE_ENTRIES)
+        )
     )
     if uses_primary and uses_baselines:
         parser.error(
             "primary methods and baselines must run separately; use "
             "run_primary_methods.py and run_baselines.py"
         )
+
+    if args.main_config is None:
+        filename = (
+            "config_official_pool.yaml"
+            if args.dataset_source == "official_pool"
+            else "config.yaml"
+        )
+        args.main_config = HERE / filename
+
+    for label, path in (
+        ("main", args.main_config),
+        ("DL/MOBO", args.dl_mobo_config),
+        ("generative", args.generative_config),
+    ):
+        if not path.is_file():
+            parser.error(f"{label} configuration does not exist: {path}")
+
+    if args.problems is None and not args.discrete and args.dataset_source == "official_pool":
+        # One run covers the continuous and the discrete problems.
+        try:
+            args.problems = ",".join(default_problems(args.main_config))
+        except ValueError as error:
+            parser.error(str(error))
 
     if args.discrete or args.problems:
         from src.problem_specs import (
@@ -292,22 +370,6 @@ def parse_args(argv=None):
             "DL and generative methods and D(best) require --dataset-source official_pool; "
             f"incompatible methods: {sorted(selected_non_main)}"
         )
-
-    if args.main_config is None:
-        filename = (
-            "config_official_pool.yaml"
-            if args.dataset_source == "official_pool"
-            else "config.yaml"
-        )
-        args.main_config = HERE / filename
-
-    for label, path in (
-        ("main", args.main_config),
-        ("DL/MOBO", args.dl_mobo_config),
-        ("generative", args.generative_config),
-    ):
-        if not path.is_file():
-            parser.error(f"{label} configuration does not exist: {path}")
 
     if args.output_dir is None:
         group = "baselines" if uses_baselines else "primary_methods"
@@ -471,6 +533,7 @@ def main(argv=None):
             ("ebu_only", EBU_ONLY_METHODS),
             ("ebu_only_sort", EBU_ONLY_SORT_METHODS),
             ("baselines", BASELINE_EXPERIMENT_METHODS),
+            ("optional_baselines", OPTIONAL_BASELINE_METHODS),
             ("reference", REFERENCE_ENTRIES),
         ):
             print(f"{group} ({len(methods)}):")

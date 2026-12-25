@@ -413,6 +413,47 @@ class MainRunnerResumeTests(unittest.TestCase):
                     self.assertEqual(len(list(csv.DictReader(handle))), 1)
 
 
+class MixedProblemPlanTests(unittest.TestCase):
+    def test_the_four_ranking_variants_run_on_discrete_problems(self):
+        for method in (
+            "GPR-RBF + NSGA-II", "QR + NSGA-II + DR", "BNN + NSGA-II + EBU-DR",
+            "GPR-Matern + NSGA-II + EBU-only", "Prob-RVEA",
+        ):
+            with self.subTest(method=method):
+                self.assertTrue(run_all.method_supports_problem(method, "bitsp20"))
+        self.assertFalse(run_all.method_supports_problem("TabPFN + NSGA-II", "bitsp20"))
+        self.assertTrue(run_all.method_supports_problem("TabPFN + NSGA-II", "zdt1"))
+
+    def test_one_plan_holds_continuous_and_discrete_problems(self):
+        with tempfile.TemporaryDirectory() as directory:
+            common = [
+                "--config", str(Path(run_all.__file__).with_name("config_official_pool.yaml")),
+                "--dataset-source", "official_pool", "--train-sizes", "50",
+                "--offline-seeds", "1", "--opt-seeds", "1,2", "--output-dir", directory,
+                "--no-resume", "--dry-run",
+            ]
+            methods = "GPR-RBF + NSGA-II,GPR-RBF + NSGA-II + DR,TabPFN + NSGA-II"
+            args = run_all.parse_args([*common, "--problems", "zdt1,BiTSP20", "--methods", methods])
+            groups, skipped = run_all.build_plan(args)
+            self.assertEqual(skipped, 0)
+            planned = {(problem, method) for problem, _, _, method, _ in groups}
+            self.assertEqual(
+                planned,
+                {
+                    ("zdt1", "GPR-RBF + NSGA-II"), ("zdt1", "GPR-RBF + NSGA-II + DR"),
+                    ("zdt1", "TabPFN + NSGA-II"),
+                    ("bitsp20", "GPR-RBF + NSGA-II"), ("bitsp20", "GPR-RBF + NSGA-II + DR"),
+                },
+            )
+            # A method that fits none of the requested problems is still an error.
+            with self.assertRaises(SystemExit):
+                run_all.parse_args([*common, "--problems", "bitsp20", "--methods", "TabPFN + NSGA-II"])
+            # The discrete entry runs the same four variants as the unified one.
+            discrete = run_all.parse_args(common, discrete_benchmark=True)
+            self.assertEqual(discrete.methods, list(run_all.DISCRETE_PRIMARY_METHODS))
+            self.assertEqual(len(discrete.methods), 16)
+
+
 class SharedSurrogateSchedulingTests(unittest.TestCase):
     METHODS = (
         "GPR-RBF + NSGA-II",

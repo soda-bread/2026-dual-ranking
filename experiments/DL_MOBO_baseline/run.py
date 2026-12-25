@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Off-MOO End2End, MultipleModels, COM, and MOBO baselines."""
+"""Run Off-MOO End2End, MultiHead, MultipleModels, COM, and MOBO baselines."""
 
 from __future__ import annotations
 
@@ -113,7 +113,8 @@ def parse_args(argv=None):
         else config["optimizer"]["pop_size"]
     )
     if args.epochs is not None:
-        config["neural"]["epochs"] = int(args.epochs)
+        config["neural"]["n_epochs"] = int(args.epochs)
+        config["com"]["n_epochs"] = int(args.epochs)
     args.max_workers = int(
         args.max_workers
         if args.max_workers is not None
@@ -327,7 +328,8 @@ def main(argv=None) -> int:
 
     def configuration_hash_for(method):
         return method_configuration_hash(
-            method, config["neural"], config["com"], config["mobo"]
+            method, config["neural"], config["com"], config["mobo"],
+            config.get("search"),
         )
 
     def pending_seeds(task):
@@ -372,6 +374,7 @@ def main(argv=None) -> int:
             "neural_config": config["neural"],
             "com_config": config["com"],
             "mobo_config": config["mobo"],
+            "search_config": config.get("search"),
             "device_name": args.device,
             "completed": completed,
         }

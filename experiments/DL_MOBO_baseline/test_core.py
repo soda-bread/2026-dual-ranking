@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 import tempfile
 import unittest
@@ -12,17 +13,34 @@ from unittest.mock import patch
 import numpy as np
 
 from experiments.DL_MOBO_baseline.core import (
+    COM_ALGORITHM_KEYS,
+    VALLINA_ALGORITHM_KEYS,
+    MOBO_ALGORITHM_KEYS,
+    OFFLINE_MOO_ROOT,
     BoundsScaler,
     PROTOCOL_VERSION,
     Standardizer,
-    _optimize_mobo_batches,
+    SearchSpace,
+    _run_nsga2,
     append_row,
     current_protocol_version,
     load_config,
     read_success_keys,
     result_key,
-    upstream_nds_initial_population,
+    optimize_neural,
 )
+
+
+def _initial_population(x, y, size, seed, problem):
+    """Capture the rows COM passes to NSGA-II without running the search."""
+    predictor = SimpleNamespace(search_rows=np.arange(len(x)), encode_x=None)
+    with patch("experiments.DL_MOBO_baseline.core._run_nsga2") as search:
+        search.side_effect = lambda problem, initial, *args, **kwargs: (initial, 0)
+        initial, _ = optimize_neural(
+            predictor, SimpleNamespace(problem=problem), x, y, 1, size, seed,
+            SearchSpace(lower=problem.xl, span=problem.xu - problem.xl),
+        )
+    return initial
 
 
 class DiscreteMoboTests(unittest.TestCase):
@@ -58,7 +76,19 @@ class DiscreteMoboTests(unittest.TestCase):
         self.assertTrue(current_protocol_version("End2End-Vallina", "bitsp20").endswith("discrete_benchmark_v2"))
         self.assertTrue(current_protocol_version("End2End-Vallina", "bicvrp100").endswith("discrete_benchmark_v2"))
         self.assertTrue(current_protocol_version("End2End-Vallina", "c10mop1").endswith("discrete_benchmark_v3"))
-        self.assertEqual(current_protocol_version("MOBO-Vallina", "zdt1"), PROTOCOL_VERSION)
+        self.assertEqual(
+            current_protocol_version("MOBO-Vallina", "zdt1"),
+            f"{PROTOCOL_VERSION}+upstream_mobo_v1",
+        )
+        self.assertEqual(
+            current_protocol_version("MultipleModels-COM", "zdt1"),
+            f"{PROTOCOL_VERSION}+com_unpruned_90_10_v1",
+        )
+        for method in ("End2End-Vallina", "MultiHead-Vallina", "MultipleModels-Vallina"):
+            self.assertEqual(
+                current_protocol_version(method, "zdt1"),
+                f"{PROTOCOL_VERSION}+upstream_vallina_v1",
+            )
 
 
 class SharedEvaluationTests(unittest.TestCase):
@@ -168,53 +198,56 @@ class UpstreamCompatibilityTests(unittest.TestCase):
         config = load_config(Path(__file__).with_name("config.yaml"))
         self.assertEqual(PROTOCOL_VERSION, "off_moo_dl_baselines_official_pool_v3")
         self.assertEqual(config["optimizer"], {"n_gen": 100, "pop_size": 100})
-        self.assertEqual(config["mobo"]["train_gp_data_size"], 256)
-        self.assertEqual(config["mobo"]["acquisition_batch_size"], 10)
-        self.assertEqual(config["mobo"]["mc_samples"], 32)
-        self.assertEqual(config["mobo"]["raw_samples"], 64)
-        self.assertEqual(config["mobo"]["num_restarts"], 4)
-        self.assertEqual(config["mobo"]["maxiter"], 75)
 
-    def test_mobo_portfolio_is_built_in_pending_aware_joint_chunks(self):
-        import torch
+    def test_upstream_settings_except_com_data_selection(self):
+        import yaml
 
-        class FakeAcquisition:
-            def __init__(self):
-                self.pending_sizes = []
+        config = load_config(Path(__file__).with_name("config.yaml"))
+        folder = OFFLINE_MOO_ROOT / "configs" / "algorithm"
+        if not folder.exists():
+            self.skipTest("Off-MOO-Bench is not available.")
+        for block, keys, name in (
+            ("neural", VALLINA_ALGORITHM_KEYS, "MultiHead-Vallina.yaml"),
+            ("com", COM_ALGORITHM_KEYS, "MultipleModels-COM.yaml"),
+            ("mobo", MOBO_ALGORITHM_KEYS, "MOBO-Vallina.yaml"),
+        ):
+            upstream = yaml.safe_load((folder / name).read_text(encoding="utf-8"))
+            if block == "mobo":
+                # Read by experiment.py only; MOBO does not prune its data.
+                self.assertIs(upstream.pop("data_pruning"), False)
+            elif block == "com":
+                upstream.update(data_pruning=False, data_preserved_ratio=1.0)
+            self.assertEqual(set(upstream), set(keys))
+            self.assertEqual({key: config[block][key] for key in keys}, upstream)
+        self.assertIn("MultiHead-Vallina", config["methods"])
+        self.assertEqual(config["neural"]["hidden_size"][0], 2048)
+        self.assertEqual(config["neural"]["val_ratio"], 0.9)
+        self.assertEqual(config["com"]["hidden_size"], [2048, 2048])
+        self.assertEqual(config["com"]["val_ratio"], 0.9)
+        self.assertIs(config["mobo"]["keep_upstream_normalization"], True)
 
-            def set_X_pending(self, values):
-                self.pending_sizes.append(len(values))
+    def test_duplicate_elimination_keeps_the_budget_and_the_population_size(self):
+        from pymoo.core.problem import Problem
 
-        calls = []
+        class UnitProblem(Problem):
+            def _evaluate(self, x, out, *args, **kwargs):
+                out["F"] = np.column_stack((x[:, 0], 1.0 - x[:, 0] + x[:, 1]))
 
-        def fake_optimize_acqf(**kwargs):
-            calls.append(kwargs)
-            value = float(len(calls))
-            batch = torch.full((kwargs["q"], 2), value, dtype=torch.double)
-            return batch, torch.tensor(value)
+        problem = UnitProblem(n_var=2, n_obj=2, xl=np.zeros(2), xu=np.ones(2))
+        rng = np.random.default_rng(3)
+        initial = rng.random((6, 2))
+        initial[3:] = initial[:3]  # three duplicated rows are removed at the start
 
-        acquisition = FakeAcquisition()
-        config = {
-            "acquisition_batch_size": 10,
-            "sequential": False,
-            "num_restarts": 4,
-            "raw_samples": 64,
-            "batch_limit": 4,
-            "maxiter": 75,
-        }
-        candidates = _optimize_mobo_batches(
-            acquisition,
-            torch.stack((torch.zeros(2), torch.ones(2))),
-            output_size=23,
-            config=config,
-            optimize_acqf=fake_optimize_acqf,
+        candidates, evaluations = _run_nsga2(
+            problem, initial, {}, 4, 11, eliminate_duplicates=True, fill_population=True,
         )
-
-        self.assertEqual(candidates.shape, (23, 2))
-        self.assertEqual([call["q"] for call in calls], [10, 10, 3])
-        self.assertEqual(acquisition.pending_sizes, [10, 20])
-        self.assertTrue(all(call["sequential"] is False for call in calls))
-        self.assertTrue(all(call["num_restarts"] == 4 for call in calls))
+        self.assertEqual(candidates.shape, (6, 2))
+        # The three removed rows are not evaluated in the first generation.
+        self.assertEqual(evaluations, 4 * 6 - 3)
+        candidates, evaluations = _run_nsga2(
+            problem, initial, {}, 4, 11, eliminate_duplicates=False,
+        )
+        self.assertEqual((candidates.shape, evaluations), ((6, 2), 4 * 6))
 
     def test_nds_initialization_and_small_data_fill(self):
         from pymoo.core.problem import Problem
@@ -222,7 +255,7 @@ class UpstreamCompatibilityTests(unittest.TestCase):
         problem = Problem(n_var=2, n_obj=2, xl=np.zeros(2), xu=np.ones(2))
         x = np.array([[0.9, 0.9], [0.1, 0.9], [0.9, 0.1]])
         y = x.copy()
-        initial = upstream_nds_initial_population(x, y, 5, 7, problem)
+        initial = _initial_population(x, y, 5, 7, problem)
         self.assertEqual(initial.shape, (5, 2))
         np.testing.assert_allclose(initial[:2], x[[1, 2]])
         np.testing.assert_allclose(initial[2], x[0])
@@ -237,17 +270,300 @@ class UpstreamCompatibilityTests(unittest.TestCase):
 
         np.random.seed(314159)
         caller_state = np.random.get_state()
-        first = upstream_nds_initial_population(x, y, 8, 17, problem)
+        first = _initial_population(x, y, 8, 17, problem)
         restored_state = np.random.get_state()
         self.assertEqual(caller_state[0], restored_state[0])
         np.testing.assert_array_equal(caller_state[1], restored_state[1])
         self.assertEqual(caller_state[2:], restored_state[2:])
 
         np.random.seed(271828)
-        repeated = upstream_nds_initial_population(x, y, 8, 17, problem)
-        different = upstream_nds_initial_population(x, y, 8, 18, problem)
+        repeated = _initial_population(x, y, 8, 17, problem)
+        different = _initial_population(x, y, 8, 18, problem)
         np.testing.assert_allclose(first, repeated)
         self.assertFalse(np.allclose(first, different))
+
+
+def _upstream_source(relative_path):
+    path = OFFLINE_MOO_ROOT / relative_path
+    if not path.exists():
+        raise unittest.SkipTest("Off-MOO-Bench is not available.")
+    return path.read_text(encoding="utf-8").replace("\r\n", "\n")
+
+
+def _definition(source, name):
+    """Syntax tree of one top-level class or function, without positions."""
+
+    for node in ast.parse(source).body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name == name:
+            return ast.dump(node)
+    raise AssertionError(f"{name} is not defined.")
+
+
+def _com_data(rows=40, seed=0):
+    rng = np.random.default_rng(seed)
+    x = rng.random((rows, 3))
+    y = np.column_stack((x[:, 0], 1.0 - x[:, 0] + x[:, 1:].sum(axis=1)))
+    return {"X_train": x, "y_train": y}
+
+
+def _com_config(**changes):
+    config = dict(load_config(Path(__file__).with_name("config.yaml"))["com"])
+    config.update(n_epochs=3, batch_size=16, hidden_size=[8, 8])
+    config.update(changes)
+    return config
+
+
+class OfficialMultiHeadTests(unittest.TestCase):
+    def test_multihead_uses_all_heads_in_objective_order(self):
+        import torch
+        from experiments.DL_MOBO_baseline.core import fit_neural_predictor
+        from experiments.DL_MOBO_baseline.official_neural import upstream_modules
+
+        if not OFFLINE_MOO_ROOT.exists():
+            self.skipTest("Off-MOO-Bench is not available.")
+        config = load_config(Path(__file__).with_name("config.yaml"))
+        neural = dict(config["neural"], hidden_size=[8, 8], n_epochs=2, batch_size=8)
+        rng = np.random.default_rng(7)
+        x = rng.random((40, 3))
+        y = np.column_stack((x[:, 0], x[:, 1] + 10, -x[:, 2]))
+        data = {"X_train": x, "y_train": y}
+        predictor = fit_neural_predictor(
+            "MultiHead-Vallina", data, neural, config["com"], 1, torch.device("cpu")
+        )
+        self.assertTrue(predictor.joint)
+        self.assertEqual(predictor.fit_size, 36)
+        np.testing.assert_array_equal(predictor.search_rows, np.arange(len(x)))
+        model, = predictor.models
+        self.assertIsInstance(model, upstream_modules().multi_head_nets.MultiHeadModel)
+        self.assertEqual(model.hidden_size, 8)
+        self.assertEqual(predictor.forward_objs, (0, 1, 2))
+        self.assertTrue(all(not head.training for head in model.obj2head.values()))
+        with torch.no_grad():
+            inputs = torch.as_tensor(predictor.x_scaler.transform(x[:5]), dtype=torch.float32)
+            raw = model(inputs, forward_objs=[0, 1, 2]).numpy()
+        expected = predictor.y_scaler.inverse(raw)
+        np.testing.assert_allclose(predictor.predict(x[:5]), expected)
+        np.testing.assert_allclose(predictor.predict_features(x[:5]), expected)
+
+    def test_multihead_resume_hash_tracks_neural_settings(self):
+        from experiments.DL_MOBO_baseline.core import method_configuration_hash
+
+        def key(epochs, alpha):
+            return method_configuration_hash(
+                "MultiHead-Vallina", {"n_epochs": epochs}, {"alpha": alpha}, {}
+            )
+
+        self.assertNotEqual(key(1, 0.1), key(2, 0.1))
+        self.assertEqual(key(1, 0.1), key(1, 0.2))
+
+
+class OfficialComTests(unittest.TestCase):
+    def test_com_keeps_every_row_unless_pruning_is_requested(self):
+        from experiments.DL_MOBO_baseline.official_neural import pruned_rows
+        from src.off_moo_selection import get_N_nondominated_index
+
+        y = _com_data(rows=55)["y_train"]
+        np.testing.assert_array_equal(pruned_rows(y, _com_config()), np.arange(len(y)))
+        pruned = _com_config(data_pruning=True, data_preserved_ratio=0.2, val_ratio=0.9)
+        kept = pruned_rows(y, pruned)
+        self.assertEqual(len(kept), 11)  # int(55 * 0.2)
+        self.assertEqual(kept.tolist(), get_N_nondominated_index(y, 11))
+        with self.assertRaises(ValueError):
+            pruned_rows(y[:9], pruned)
+
+    def test_fit_equals_the_upstream_training_calls(self):
+        """Compare against the upstream trainer with an unpruned 90/10 split."""
+
+        import torch
+
+        from experiments.DL_MOBO_baseline.core import set_seed
+        from experiments.DL_MOBO_baseline.official_neural import (
+            fit_official_predictor,
+            upstream_modules,
+        )
+
+        if not OFFLINE_MOO_ROOT.exists():
+            self.skipTest("Off-MOO-Bench is not available.")
+        data, config, seed = _com_data(rows=50), _com_config(), 7
+        predictor = fit_official_predictor(
+            "MultipleModels-COM", data, config, seed, torch.device("cpu")
+        )
+        np.testing.assert_array_equal(predictor.search_rows, np.arange(len(data["X_train"])))
+        self.assertEqual(predictor.fit_size, 45)
+
+        modules = upstream_modules()
+        upstream_data, nets, trainer_module = modules.data, modules.multiple_nets, modules.multiple_trainer
+        self.assertTrue(
+            all(isinstance(m, nets.ConservativeObjectiveModel) for m in predictor.models)
+        )
+        # multiple_models/experiment.py::run from set_seed to trainer.launch.
+        x_all, y_all = data["X_train"], data["y_train"]
+        keep = predictor.search_rows
+        mean, deviation = x_all.mean(axis=0), x_all.std(axis=0)
+        X = (x_all[keep] - mean) / deviation
+        y = (y_all[keep] - y_all.mean(axis=0)) / y_all.std(axis=0)
+        settings = {key: config[key] for key in COM_ALGORITHM_KEYS}
+        settings.update(use_wandb=False, save_ckpt_metric="rank_corr")
+        import contextlib
+        import io
+
+        set_seed(seed)
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            model = nets.MultipleModels(
+                n_dim=3, n_obj=2, train_mode="com", hidden_size=[8, 8],
+                save_dir=folder, save_prefix="reference",
+            )
+            model.set_kwargs(**upstream_data.tkwargs)
+            trainer_func = trainer_module.get_trainer("com")
+            for which_obj in range(2):
+                y0 = y[:, which_obj].copy().reshape(-1, 1)
+                settings["which_obj"] = which_obj
+                settings["input_shape"] = X[0].shape
+                trainer = trainer_func(
+                    model=list(model.obj2model.values())[which_obj], config=settings
+                )
+                train, valid, test = upstream_data.get_dataloader(
+                    X, y0, X[:1], y0[:1], val_ratio=0.9, batch_size=settings["batch_size"]
+                )
+                self.assertEqual((len(train.dataset), len(valid.dataset)), (45, 5))
+                self.assertTrue(set(train.dataset.indices).isdisjoint(valid.dataset.indices))
+                trainer.launch(train, valid, test, retrain_model=True)
+        for ours, theirs in zip(predictor.models, model.obj2model.values()):
+            for name, value in theirs.state_dict().items():
+                self.assertTrue(torch.equal(ours.state_dict()[name], value), name)
+
+        prediction = predictor.predict(x_all[:4])
+        self.assertEqual(prediction.shape, (4, 2))
+        self.assertTrue(np.all(np.isfinite(prediction)))
+
+    def test_permutation_tasks_keep_raw_designs(self):
+        import torch
+
+        from experiments.DL_MOBO_baseline.official_neural import fit_official_predictor
+
+        if not OFFLINE_MOO_ROOT.exists():
+            self.skipTest("Off-MOO-Bench is not available.")
+        predictor = fit_official_predictor(
+            "MultipleModels-COM", _com_data(), _com_config(n_epochs=1), 1,
+            torch.device("cpu"), normalize_x=False
+        )
+        np.testing.assert_array_equal(predictor.x_scaler.mean, np.zeros(3))
+        np.testing.assert_array_equal(predictor.x_scaler.scale, np.ones(3))
+        # Objectives are standardized on every task.
+        self.assertFalse(np.allclose(predictor.y_scaler.scale, 1.0))
+
+
+class OfficialMoboTests(unittest.TestCase):
+    def test_continuous_solver_is_the_upstream_class(self):
+        from experiments.DL_MOBO_baseline import official_mobo
+
+        ours = Path(official_mobo.__file__).read_text(encoding="utf-8")
+        theirs = _upstream_source("off_moo_baselines/mobo/mobo_vallina.py")
+        self.assertEqual(
+            _definition(ours, "MOBOContinuous"), _definition(theirs, "MOBOContinuous")
+        )
+
+    def test_normalization_follows_upstream_unless_switched_off(self):
+        from experiments.DL_MOBO_baseline import official_mobo
+
+        rng = np.random.default_rng(0)
+        lower, upper, nadir = np.ones(3), np.full(3, 3.0), np.array([3.0, 9.0])
+        x = lower + rng.random((12, 3)) * (upper - lower)
+        y = np.column_stack((x[:, 0], 4.0 - x[:, 0] + x[:, 1:].sum(axis=1)))
+        data = {"X_train": x, "y_train": y}
+        settings = {"train_gp_data_size": 8, "permutation_n_gen": 200, "sequence_n_gen": 200}
+
+        def fitted(keep):
+            return official_mobo.fit_mobo_predictor(
+                data, {**settings, "keep_upstream_normalization": keep},
+                1, "cpu", lower, upper, nadir, 2,
+            )
+
+        upstream = fitted(True)
+        self.assertEqual(len(upstream.baseline_x), 8)
+        # Designs in [0, 1] and objectives in [0, 1], negated for maximization.
+        self.assertTrue(float(upstream.solver.X_init.min()) >= 0.0)
+        self.assertTrue(float(upstream.solver.X_init.max()) <= 1.0)
+        self.assertTrue(float(upstream.solver.Y_init.min()) >= -1.0)
+        self.assertTrue(float(upstream.solver.Y_init.max()) <= 0.0)
+        # Upstream: bounds of the raw problem and the raw reference point.
+        np.testing.assert_allclose(upstream.solver.bounds.numpy(), [lower, upper])
+        np.testing.assert_allclose(upstream.solver.ref_point.numpy(), -1.1 * nadir, rtol=1e-6)
+        candidates = official_mobo.optimize_mobo(upstream, 5)
+        self.assertEqual(candidates.shape, (2, 3))
+        # The second normalization sends every candidate above the box, and
+        # the clamp of Task.predict returns the upper corner.
+        np.testing.assert_allclose(candidates, np.tile(upper, (2, 1)))
+
+        repaired = fitted(False)
+        np.testing.assert_allclose(repaired.solver.bounds.numpy(), [np.zeros(3), np.ones(3)])
+        expected = -1.1 * (nadir - y.min(axis=0)) / (y.max(axis=0) - y.min(axis=0))
+        np.testing.assert_allclose(repaired.solver.ref_point.numpy(), expected, rtol=1e-6)
+        candidates = official_mobo.optimize_mobo(repaired, 5)
+        self.assertTrue(np.all((candidates >= lower) & (candidates <= upper)))
+        self.assertFalse(np.allclose(candidates, np.tile(upper, (2, 1))))
+        # The GP reproduces the raw objectives of its own eight training rows.
+        from src.off_moo_selection import get_N_nondominated_index
+
+        rows = get_N_nondominated_index(y, 8)
+        np.testing.assert_allclose(repaired.predict(x[rows]), y[rows], atol=0.3)
+
+    def test_discrete_models_use_the_upstream_rows_and_objective_scale(self):
+        import torch
+
+        from experiments.DL_MOBO_baseline.discrete_mobo import fit_discrete_mobo_predictor
+        from src.off_moo_selection import get_N_nondominated_index
+
+        rng = np.random.default_rng(1)
+        settings = {"train_gp_data_size": 10}
+        tours = np.array([rng.permutation(6) for _ in range(14)], dtype=float)
+        codes = rng.integers(0, 4, size=(14, 5)).astype(float)
+        y = rng.random((14, 2)) * [10.0, 0.1] + [5.0, -3.0]
+        scaled = (y - y.min(axis=0)) / (y.max(axis=0) - y.min(axis=0))
+        rows = get_N_nondominated_index(scaled, 10)
+        for problem, x in (("bitsp20", tours), ("regex", codes)):
+            with self.subTest(problem=problem):
+                predictor = fit_discrete_mobo_predictor(
+                    problem, {"X_train": x, "y_train": y}, settings, 3, torch.device("cpu"),
+                )
+                np.testing.assert_array_equal(predictor.baseline_x.numpy(), x[rows])
+                targets = predictor.model.train_targets
+                targets = torch.stack(targets, dim=-1) if problem == "bitsp20" else targets.T
+                np.testing.assert_allclose(targets.numpy(), scaled[rows])
+                self.assertEqual(predictor.predict(x).shape, (14, 2))
+                self.assertEqual(predictor.lower_confidence_bound(x[:3]).shape, (3, 2))
+
+    def test_order_kernel_equals_the_upstream_kernel(self):
+        import torch
+        from collections import OrderedDict
+        from gpytorch.kernels import Kernel
+
+        from experiments.DL_MOBO_baseline.discrete_mobo import OrderKernel
+
+        scope = {
+            "torch": torch, "np": np, "OrderedDict": OrderedDict, "Kernel": Kernel,
+            "tkwargs": {"dtype": torch.double, "device": torch.device("cpu")},
+        }
+        cache = _upstream_source("off_moo_baselines/util/data_structure.py")
+        kernels = _upstream_source("off_moo_baselines/mobo/kernel.py")
+        for source, name in ((cache, "FeatureCache"), (kernels, "OrderKernel")):
+            node = next(
+                node for node in ast.parse(source).body
+                if isinstance(node, ast.ClassDef) and node.name == name
+            )
+            exec(compile(ast.Module(body=[node], type_ignores=[]), name, "exec"), scope)
+        scope["feature_cache"] = scope["FeatureCache"]()
+
+        rng = np.random.default_rng(2)
+        left = torch.tensor(np.array([rng.permutation(7) for _ in range(5)]), dtype=torch.double)
+        right = torch.tensor(np.array([rng.permutation(7) for _ in range(4)]), dtype=torch.double)
+        theirs = scope["OrderKernel"]().double()
+        ours = OrderKernel(7).double()
+        with torch.no_grad():
+            expected = theirs.forward(left, right)
+            actual = ours.forward(left, right)
+        # Upstream stores its features in single precision.
+        np.testing.assert_allclose(actual.numpy(), expected.numpy(), rtol=1e-6)
 
 
 class ResumeTests(unittest.TestCase):

@@ -66,12 +66,10 @@ def _resolve_relative(value, config_path):
 def _smoke_config(config):
     config = copy.deepcopy(config)
     config["proxy"].update(
-        trainer="paretoflow_upstream",
-        hidden_sizes=[32, 32],
-        epochs=2,
-        batch_size=16,
-        validation_fraction=0.25,
-        min_validation_rows=2,
+        hidden_size=[32, 32],
+        proxies_epochs=2,
+        proxies_batch_size=16,
+        proxies_val_ratio=0.25,
     )
     config["pcd"].update(
         width=32,
@@ -90,17 +88,13 @@ def _smoke_config(config):
         batch_size=16,
     )
     config["paretoflow"].update(
-        hidden_size=32,
-        train_steps=4,
-        min_train_steps=2,
-        batch_size=16,
+        fm_hidden_size=32,
+        # Two epochs of the upstream step count (461 for most problems).
+        fm_epochs=2,
+        fm_patience=1,
+        fm_sampling_steps=4,
+        fm_O=2,
         validation_fraction=0.25,
-        min_validation_rows=2,
-        validation_interval=1,
-        validation_repeats=2,
-        patience=1,
-        sampling_steps=4,
-        offspring_count=2,
     )
     return config
 
@@ -155,7 +149,7 @@ def parse_args(argv=None):
     if args.smoke and not output_size_was_set:
         args.output_size = min(args.output_size, 8)
     if args.proxy_epochs is not None:
-        config["proxy"]["epochs"] = int(args.proxy_epochs)
+        config["proxy"]["proxies_epochs"] = int(args.proxy_epochs)
     args.max_workers = int(
         args.max_workers
         if args.max_workers is not None

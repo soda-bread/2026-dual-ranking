@@ -1,9 +1,11 @@
 # Off-MOO deep-learning baselines under the repository's official-pool protocol.
 methods:
   - End2End-Vallina
+  - MultiHead-Vallina
   - MultipleModels-Vallina
   - MultipleModels-COM
-  - MOBO-Vallina
+  # MOBO-Vallina is left out of the default run (see README.md); select it
+  # with --methods MOBO-Vallina.
 
 problems:
   - zdt1
@@ -45,45 +47,76 @@ optimization_seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 max_workers: 1
 
 optimizer:
-  # Shared comparison budget: 100 submitted solutions and 10,000 surrogate
-  # evaluations, matching the primary and generative experiment groups.
-  # When N < pop_size, the adapter keeps all NDS-ordered offline rows and fills
-  # the shortage with bounded LHS samples.
+  # Shared comparison budget: 100 submitted solutions and at most 10,000
+  # surrogate evaluations, matching the primary and generative experiment
+  # groups.  NSGA-II eliminates duplicates as upstream does, so a run can use
+  # fewer evaluations.  When fewer than pop_size rows are available, the
+  # NDS-ordered rows are filled up with upstream's lhs samples.
   n_gen: 100
   pop_size: 100
 
-neural:
-  hidden_sizes: [2048, 2048]
-  epochs: 200
-  batch_size: 128
-  learning_rate: 0.001
+# NSGA-II search of the four DNN baselines.  It follows upstream: continuous
+# designs and the logits of the MO-NAS and sequence tasks are searched in
+# [0, 1] of the min-max envelope of the official training and test pools;
+# permutations are searched as they are.
+search:
+  # false: searched logits are decoded position by position.
+  # true: as upstream.  Its to_integers reads k - 1 columns per position while
+  # to_logits writes k, so it decodes columns of other positions (on C-10/MOP1
+  # no design of the official pool survives to_logits followed by to_integers).
+  keep_upstream_to_integers: false
 
+# End2End, MultiHead and MultipleModels share the official Vallina settings.
+# MultiHeadModel takes one width and uses it for both shared layers.
+# The first hidden_size entry supplies that width.
+neural:
+  data_pruning: false
+  n_epochs: 200
+  batch_size: 128
+  forward_lr: 0.001
+  forward_lr_decay: 0.98
+  hidden_size: [2048, 2048]
+  # Share of the N rows used for training; the rest is the validation split.
+  val_ratio: 0.9
+
+# Split all N offline rows with the upstream COM loader, without pruning.
 com:
-  learning_rate: 0.0003
+  # Disabling pruning also disables the upstream inverse-ratio loss factor.
+  data_pruning: false
+  data_preserved_ratio: 1.0
+  n_epochs: 200
+  batch_size: 128
+  forward_lr: 0.0003
+  forward_lr_decay: 0.98
   alpha: 0.1
-  alpha_learning_rate: 0.01
+  alpha_lr: 0.01
   overestimation_limit: 0.5
-  particle_learning_rate: 0.05
+  particle_lr: 0.05
   particle_gradient_steps: 50
   entropy_coefficient: 0.0
   noise_std: 0.0
 
+  hidden_size: [2048, 2048]
+  # Upstream calls the training fraction val_ratio. Hold out 10% for validation.
+  val_ratio: 0.9
+
+# MOBO-Vallina.  The first three keys are upstream
+# configs/algorithm/MOBO-Vallina.yaml.  The qNEHVI settings of continuous tasks
+# (128 MC samples, 256 raw samples, 10 restarts, 200 L-BFGS-B iterations,
+# sequential selection) are constants of the upstream class and are not
+# configurable.
 mobo:
-  # Upstream cap; automatically becomes min(256, N) for small datasets.
+  # GP training cap; all N rows are used when N is smaller.
   train_gp_data_size: 256
-  # Small-data safeguard for upstream's 1.1*nadir reference point.
-  ensure_dominated_reference: true
-  # Produce the common 100-solution output in joint qNEHVI chunks instead of
-  # 100 sequential q=1 optimizations. Selected chunks become X_pending before
-  # the next chunk is optimized.
-  acquisition_batch_size: 10
-  sequential: false
-  prune_baseline: true
-  mc_samples: 32
-  raw_samples: 64
-  num_restarts: 4
-  batch_limit: 4
-  maxiter: 75
+  # NSGA-II generations on the lower confidence bound of discrete tasks.
+  permutation_n_gen: 200
+  sequence_n_gen: 200
+  # true: as upstream.  The solver normalizes the already normalized designs a
+  # second time with the problem bounds, and its reference point 1.1 * nadir
+  # stays in raw objective units next to normalized objectives.
+  # false: designs are normalized once and the reference point is expressed in
+  # normalized objective units.
+  keep_upstream_normalization: true
 
 output_dir: ../../output/standalone/dl_mobo
 subset_cache_dir: ../data_subsets

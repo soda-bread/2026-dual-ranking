@@ -28,7 +28,7 @@ RE34_MIN = RE34_MAX - 1.0
 
 def _row(offline_seed, opt_seed, status="success"):
     return {
-        "protocol_version": core.PROTOCOL_VERSION,
+        "protocol_version": core.current_protocol_version("MOBO-Vallina", "re34"),
         "configuration_hash": "unchanged-algorithm",
         "problem": "re34",
         "method": "MOBO-Vallina",
@@ -223,7 +223,7 @@ class GroupEmissionTests(unittest.TestCase):
             }
             visited = []
 
-            def optimize(fitted, task, reference, pop_size, seed, config):
+            def optimize(fitted, task, seed):
                 self.assertIs(fitted, predictor)
                 visited.append(seed)
                 if seed == 2 and visited == [1, 2]:

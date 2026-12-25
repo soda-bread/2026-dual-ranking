@@ -124,6 +124,7 @@ METHOD_MODULES = {
     },
     "TabPFN + NSGA-II": {"tabpfn-client": "tabpfn_client"},
     "End2End-Vallina": {"PyTorch": "torch"},
+    "MultiHead-Vallina": {"PyTorch": "torch"},
     "MultipleModels-Vallina": {"PyTorch": "torch"},
     "MultipleModels-COM": {"PyTorch": "torch"},
     "MOBO-Vallina": {

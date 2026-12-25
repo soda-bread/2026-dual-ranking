@@ -224,11 +224,15 @@ def multiple_models_row(problem, data, seed, epochs, device, common_diagnostics)
     predictor = fit_neural_predictor(
         "MultipleModels-Vallina",
         data,
+        # Upstream configs/algorithm/MultipleModels-Vallina.yaml.
         {
-            "hidden_sizes": [2048, 2048],
-            "epochs": int(epochs),
+            "data_pruning": False,
+            "n_epochs": int(epochs),
             "batch_size": 128,
-            "learning_rate": 0.001,
+            "forward_lr": 0.001,
+            "forward_lr_decay": 0.98,
+            "hidden_size": [2048, 2048],
+            "val_ratio": 0.9,
         },
         {},
         seed,

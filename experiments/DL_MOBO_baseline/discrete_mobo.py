@@ -1,4 +1,11 @@
-"""PyMoo 0.6 and BoTorch 0.10 port of Off-MOO's discrete MOBO-Vallina."""
+"""Off-MOO's MOBO-Vallina on permutation and sequence tasks.
+
+The models follow ``MOBOPermutation`` and ``MOBOSequence`` in
+``off_moo_baselines/mobo/mobo_vallina.py``: the GP training rows, the min-max
+objectives, the fixed noise levels, the marginal likelihoods and the lower
+confidence bound.  The two kernels compute the upstream kernel functions in
+vectorized form (see their docstrings).
+"""
 
 from dataclasses import dataclass
 
@@ -7,19 +14,23 @@ import torch
 from botorch import fit_gpytorch_mll
 from botorch.models import ModelListGP, SingleTaskGP
 from gpytorch.kernels import Kernel
+from gpytorch.likelihoods import GaussianLikelihood
 from gpytorch.mlls import ExactMarginalLogLikelihood, SumMarginalLogLikelihood
 
-from experiments.DL_MOBO_baseline.core import (
-    Standardizer,
-    _matrix,
-    _nondominated_training_indices,
-    set_seed,
-)
+from experiments.DL_MOBO_baseline.core import BoundsScaler, _matrix, set_seed
+from experiments.DL_MOBO_baseline.official_mobo import upstream_min_max
 from src.discrete_benchmark import PERMUTATION_ASSETS
+from src.off_moo_selection import get_N_nondominated_index
 
 
 class OrderKernel(Kernel):
-    """Off-MOO order kernel on normalized pairwise order features."""
+    """Off-MOO order kernel on normalized pairwise order features.
+
+    Upstream builds one +/-1 feature per pair of positions in a Python loop
+    and exponentiates the squared feature distance.  The same distance is
+    computed here from pair indices, which is what makes the 45,000-row test
+    pool and 100-position tours affordable.
+    """
 
     has_lengthscale = True
 
@@ -41,7 +52,17 @@ class OrderKernel(Kernel):
 
 
 class TransformedCategoricalKernel(Kernel):
-    """Off-MOO non-ARD categorical kernel with broadcastable GP batches."""
+    """Off-MOO non-ARD categorical kernel with broadcastable GP batches.
+
+    ``exp(-lengthscale * (share of differing positions))``, the formula in
+    the upstream docstring.  The upstream code divides the number of
+    differing positions by the number of rows of its first argument instead of
+    the number of positions.  That is a constant in an upstream run, where
+    the GP has 256 rows and every evaluated population has 256 rows, and only
+    rescales the learned lengthscale.  Here the two row counts differ, so the
+    upstream expression would change the kernel between training and
+    prediction.
+    """
 
     has_lengthscale = True
 
@@ -56,7 +77,7 @@ class TransformedCategoricalKernel(Kernel):
 @dataclass
 class DiscreteMoboPredictor:
     model: torch.nn.Module
-    y_scaler: Standardizer
+    y_scaler: BoundsScaler
     baseline_x: torch.Tensor
 
     def _posterior(self, x):
@@ -83,17 +104,16 @@ def fit_discrete_mobo_predictor(problem, data, config, model_seed, device):
     set_seed(model_seed)
     x_train = _matrix(data["X_train"], "X_train")
     y_train = _matrix(data["y_train"], "y_train")
-    limit = config.get("train_gp_data_size")
-    indices = (
-        np.arange(len(y_train))
-        if limit is None
-        else _nondominated_training_indices(y_train, int(limit))
-    )
-    y_scaler = Standardizer.fit(y_train)
+    # experiment.py: objectives are min-max normalized, designs are not.
+    y_scaler = upstream_min_max(y_train)
+    y_scaled = y_scaler.transform(y_train)
+    # _sample_data: the best rows in NSGA-II order.
+    indices = get_N_nondominated_index(y_scaled, int(config["train_gp_data_size"]))
     x = torch.as_tensor(x_train[indices], dtype=torch.double, device=device)
-    y = torch.as_tensor(y_scaler.transform(y_train[indices]), dtype=x.dtype, device=device)
+    y = torch.as_tensor(y_scaled[indices], dtype=x.dtype, device=device)
 
     if problem in PERMUTATION_ASSETS:
+        # MOBOPermutation._get_model
         models = []
         for target in y.split(1, dim=-1):
             models.append(SingleTaskGP(
@@ -101,13 +121,19 @@ def fit_discrete_mobo_predictor(problem, data, config, model_seed, device):
                 covar_module=OrderKernel(x.shape[1]),
             ))
         model = ModelListGP(*models)
+        # Upstream passes a new GaussianLikelihood, which
+        # SumMarginalLogLikelihood ignores in favor of each model's own.
         likelihood = SumMarginalLogLikelihood(model.likelihood, model)
     else:
+        # MOBOSequence._get_model
         model = SingleTaskGP(
             x, y, train_Yvar=torch.full_like(y, 0.01),
             covar_module=TransformedCategoricalKernel(),
         )
-        likelihood = ExactMarginalLogLikelihood(model.likelihood, model)
+        # As upstream: the kernel is fitted under a new GaussianLikelihood with
+        # a free noise level, while predictions use the fixed noise above.
+        noise = GaussianLikelihood().to(device=device, dtype=x.dtype)
+        likelihood = ExactMarginalLogLikelihood(noise, model).to(device=device, dtype=x.dtype)
     fit_gpytorch_mll(likelihood)
     model.eval()
     return DiscreteMoboPredictor(model, y_scaler, x)

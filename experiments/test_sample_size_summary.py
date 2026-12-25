@@ -177,6 +177,14 @@ class CombinedSummaryTests(unittest.TestCase):
                     )
                 ]
             ).to_csv(baseline / "dl_baselines.csv", index=False)
+            pd.DataFrame([
+                _row(
+                    "MultiHead-Vallina",
+                    protocol_version=dl_protocol_version("MultiHead-Vallina", "zdt1"),
+                    configured_n_gen=100,
+                    configured_pop_size=100,
+                )
+            ]).to_csv(baseline / "results_multihead_vallina.csv", index=False)
             pd.DataFrame(
                 [
                     _row(
@@ -194,6 +202,7 @@ class CombinedSummaryTests(unittest.TestCase):
             expected = {
                 "GPR-RBF + NSGA-II",
                 "End2End-Vallina",
+                "MultiHead-Vallina",
                 "ParetoFlow",
             }
             self.assertEqual(set(lhs["method"]), expected)

@@ -119,36 +119,6 @@ def load_data(problem, training_size, offline_seed, all_training_sizes, cache_di
     )
 
 
-def fit_shared_proxy(data, proxy_config, model_seed, device):
-    """Dispatch ParetoFlow proxy training without changing DL/MOBO baselines."""
-
-    trainer = str(proxy_config.get("trainer", "dl_baseline"))
-    if trainer == "paretoflow_upstream":
-        from experiments.generative_baseline.proxy import fit_paretoflow_proxy
-
-        return fit_paretoflow_proxy(
-            data,
-            proxy_config,
-            int(model_seed),
-            device,
-        )
-    if trainer != "dl_baseline":
-        raise ValueError(
-            "proxy.trainer must be 'paretoflow_upstream' or 'dl_baseline'."
-        )
-
-    from experiments.DL_MOBO_baseline.core import fit_neural_predictor
-
-    return fit_neural_predictor(
-        "MultipleModels-Vallina",
-        data,
-        proxy_config,
-        {},
-        int(model_seed),
-        device,
-    )
-
-
 def proxy_tensor(proxy, x, *, x_is_scaled=False, y_scaled=False):
     """Differentiable prediction through a reused DL-baseline proxy."""
 
