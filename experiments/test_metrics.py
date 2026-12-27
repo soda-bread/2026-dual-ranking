@@ -51,6 +51,14 @@ UPSTREAM_FIX_03C0867 = (
     ),
     ("indices_select += [int(i) for i in I]", "indices_select += [int(front[i]) for i in I]"),
 )
+# The same commit in ``off_moo_bench/utils.py``.
+UPSTREAM_FIX_03C0867_BENCH = (
+    (
+        "fronts = NonDominatedSorting().do(Y, return_rank=True, n_stop_if_ranked=num_ret)",
+        "fronts = NonDominatedSorting().do(Y, return_rank=True, n_stop_if_ranked=num_ret)[0]",
+    ),
+    ("indices_select += [int(i) for i in I]", "indices_select += [int(front[i]) for i in I]"),
+)
 
 
 def _function_definitions(source):
@@ -148,13 +156,48 @@ class UpstreamCopyTests(unittest.TestCase):
                 upstream = upstream.replace(before, after)
         ours = _function_definitions(Path(off_moo_selection.__file__).read_text(encoding="utf-8"))
         theirs = _function_definitions(upstream)
+        bench_only = "get_N_nondominated_indices"
         self.assertEqual(
             set(ours),
-            {"calc_crowding_distance", "_get_fronts", "get_N_nondominated_index", "get_quantile_solutions"},
+            {
+                "calc_crowding_distance", "_get_fronts", "get_N_nondominated_index",
+                "get_quantile_solutions", bench_only,
+            },
         )
         for name, definition in ours.items():
+            if name == bench_only:
+                continue
             with self.subTest(function=name):
                 self.assertEqual(definition, theirs[name])
+
+        # ``off_moo_bench/utils.py``: the function of the ParetoFlow selection.
+        bench = (offline_moo_root() / "off_moo_bench" / "utils.py").read_text(encoding="utf-8")
+        if "int(front[i])" not in bench:
+            for before, after in UPSTREAM_FIX_03C0867_BENCH:
+                self.assertEqual(bench.count(before), 1)
+                bench = bench.replace(before, after)
+        theirs = _function_definitions(bench)
+        for name in (bench_only, "calc_crowding_distance"):
+            with self.subTest(file="off_moo_bench/utils.py", function=name):
+                self.assertEqual(ours[name], theirs[name])
+
+    def test_both_upstream_selections_return_the_same_rows(self):
+        from pymoo.util.nds.non_dominated_sorting import NonDominatedSorting
+
+        from src.off_moo_selection import get_N_nondominated_index, get_N_nondominated_indices
+
+        rng = np.random.default_rng(7)
+        values = rng.random((40, 2))
+        fronts = NonDominatedSorting().do(values)
+        self.assertGreater(len(fronts), 3)
+        for count in (1, len(fronts[0]), len(fronts[0]) + 2, 25, 40):
+            with self.subTest(count=count):
+                chosen = get_N_nondominated_indices(values, count, fronts=fronts)
+                self.assertEqual(len(set(chosen)), count)
+                self.assertEqual(sorted(chosen), sorted(get_N_nondominated_index(values, count)))
+                self.assertEqual(
+                    sorted(chosen), sorted(get_N_nondominated_indices(values, count))
+                )
 
 
 class SelectionTests(unittest.TestCase):
@@ -524,6 +567,60 @@ class DBestTests(unittest.TestCase):
                 keys,
                 {(d_best.PROTOCOL_VERSION, "zdt1", 100, 100, 8, 3, seed, 5) for seed in (1, 2)},
             )
+
+    def test_d_best_designs_are_also_scored_by_the_true_objective_function(self):
+        from pymoo.core.problem import Problem
+
+        class Shifted(Problem):
+            """True objectives: the stored ones plus 0.1; one design fails."""
+
+            def __init__(self):
+                super().__init__(n_var=2, n_obj=2, xl=np.zeros(2), xu=np.full(2, 10.0))
+
+            def _evaluate(self, x, out, *args, **kwargs):
+                values = np.asarray(x, dtype=float) + 0.1
+                values[np.isclose(x[:, 0], FRONTS[0, 0]) & np.isclose(x[:, 1], FRONTS[0, 1])] = np.inf
+                out["F"] = values
+
+        data = self._data()
+        # Designs equal to the stored objectives, so the rows can be told apart.
+        data["X_offline"] = np.nan_to_num(data["y_offline"], nan=0.5)
+        hv, lower, upper = candidate_metric_context(
+            "zdt1", None, data["metric_reference_values"],
+        )
+        scored = d_best.score_subset("zdt1", data, 5, Shifted())
+        best = FRONTS[[0, 1, 2, 3, 6]]
+        # The stored-value D(best) is unchanged.
+        self.assertEqual(scored["HVreal"], score_objectives(best, hv, lower, upper))
+        # The same five designs, evaluated; the one without a finite value is
+        # left out, as it is for a method.
+        self.assertEqual(scored["reevaluated_count"], 4)
+        self.assertAlmostEqual(
+            scored["HVreal_reevaluated"],
+            score_objectives(best[1:] + 0.1, hv, lower, upper),
+        )
+        self.assertLess(scored["HVreal_reevaluated"], scored["HVreal"])
+
+        args = SimpleNamespace(n_gen=100, pop_size=100, output_size=5)
+        row = d_best.build_rows("zdt1", 8, 3, [1], data, args, Shifted())[0]
+        self.assertEqual(row["status"], "success")
+        self.assertEqual(row["HVreal_reevaluated"], scored["HVreal_reevaluated"])
+        self.assertEqual(row["reevaluated_solution_count"], 4)
+        self.assertIn("HVreal_reevaluated", d_best.RESULT_FIELDS)
+        # Without the problem object the column stays empty.
+        row = d_best.build_rows("zdt1", 8, 3, [1], data, args)[0]
+        self.assertEqual((row["HVreal_reevaluated"], row["reevaluated_solution_count"]), ("", ""))
+
+        class Broken(Shifted):
+            def _evaluate(self, x, out, *args, **kwargs):
+                raise RuntimeError("no oracle")
+
+        # A failed re-evaluation leaves the stored-value D(best) a success.
+        row = d_best.build_rows("zdt1", 8, 3, [1], data, args, Broken())[0]
+        self.assertEqual(row["status"], "success")
+        self.assertEqual(row["HVreal_reevaluated"], "")
+        self.assertIn("re-evaluation", row["error_message"])
+        self.assertEqual(row["HVreal"], scored["HVreal"])
 
     def test_a_subset_without_finite_objectives_is_recorded_as_failed(self):
         data = dict(self._data(), y_offline=np.full((3, 2), np.nan))

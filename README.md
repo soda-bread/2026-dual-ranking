@@ -188,6 +188,18 @@ Off-MOO-Bench computes one hypervolume for D(best) and enters it at the 100th,
 optimization seed so that the summary ranks it next to the methods. D(best) has
 no surrogate, so it has no MSE.
 
+The column `HVreal_reevaluated` of a D(best) row is the hypervolume of the
+same designs after the objective function of the task has evaluated them, as
+it evaluates the solutions of every method; `reevaluated_solution_count` is
+the number of designs that entered it. The stored objective values of the
+MO-NAS tasks differ from what the objective function returns for the same
+designs, so on those tasks `HVreal` of D(best) and `HVreal` of a method are
+not measured on the same values. Off-MOO-Bench reports the stored values
+only; the summary therefore ranks D(best) by `HVreal` and lists the mean and
+standard deviation of `HVreal_reevaluated` without ranking it. If the
+re-evaluation fails, the row keeps its stored-value result, the column stays
+empty and `error_message` holds the reason.
+
 Every method that searches in generations also records these metrics for the
 populations of generations 1, 10, 20, ..., `n_gen` in the JSON column
 `generation_metrics`: the primary methods, TGPR-MO, DDMOEA-GAN, Prob-RVEA,

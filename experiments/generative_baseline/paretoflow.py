@@ -84,7 +84,15 @@ def _quiet():
 
 def check_config(config, proxy_config):
     missing = [key for key in FLOW_ARGUMENT_KEYS if key not in config]
-    missing += [key for key in ("validation_fraction", "keep_upstream_selection") if key not in config]
+    missing += [
+        key
+        for key in (
+            "validation_fraction",
+            "keep_upstream_selection",
+            "clip_every_continuous_task",
+        )
+        if key not in config
+    ]
     missing += [key for key in (*PROXY_ARGUMENT_KEYS, "hidden_size") if key not in proxy_config]
     if missing:
         raise ValueError(f"ParetoFlow configuration is missing keys: {missing}.")
@@ -346,8 +354,15 @@ def fit_paretoflow(data, config, proxy_config, model_seed, device, official_rows
 class _OfficialPoolTaskAdapter:
     """Expose only the selected official-pool subset to upstream's sampler."""
 
-    def __init__(self, task, data, proxy):
+    def __init__(self, task, data, proxy, clip_every_continuous_task=True):
+        from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS
+
         self.problem = task.problem
+        # Upstream ``Task.is_continuous`` (commit 64773b5): the sampler clips
+        # its samples to the bounds of such a task.
+        self.is_continuous = bool(clip_every_continuous_task) and (
+            getattr(self.problem, "name", None) not in DISCRETE_BENCHMARK_PROBLEMS
+        )
         self.proxy = proxy
         self.x = matrix(data["X_train"], "X_train")
         self.y = matrix(data["y_train"], "y_train")
@@ -444,6 +459,60 @@ def keep_design_dimension(flow):
         del flow.initialize_pareto_set
 
 
+class _AnyProblemType(type):
+    def __instancecheck__(cls, instance):
+        return True
+
+
+class _AnyProblem(metaclass=_AnyProblemType):
+    """Every problem is an instance of this class."""
+
+
+@contextlib.contextmanager
+def sampler_clips_continuous_task(nets, task):
+    """Let the pinned sampler clip its samples on every continuous task.
+
+    The pinned ``paretoflow_sample`` clips to the task bounds only if the
+    problem is a ``DTLZ`` or a ``SyntheticProblem``.  Since upstream commit
+    64773b5 (2026-12-02) it also does so if ``task.is_continuous``.  For such
+    a task the name ``DTLZ`` of the upstream module stands for every problem
+    during the block, so the pinned test passes.  The name is used nowhere
+    else in that module.
+    """
+
+    if not task.is_continuous:
+        yield
+        return
+    pinned = nets.DTLZ
+    nets.DTLZ = _AnyProblem
+    try:
+        yield
+    finally:
+        nets.DTLZ = pinned
+
+
+@contextlib.contextmanager
+def selection_indices_of_upstream_main(nets):
+    """Give upstream's selection the index function of upstream main.
+
+    ``get_N_non_dominated_solutions`` calls ``get_N_nondominated_indices`` of
+    ``off_moo_bench/utils.py``.  At the pinned revision that function returns
+    positions inside the last front as rows of the archive; upstream commit
+    03c0867 (2026-12-01) maps them back to rows.  The function of upstream
+    main is in place while the selection runs, and the upstream files are not
+    edited.
+    """
+
+    from src.off_moo_selection import get_N_nondominated_indices
+
+    pinned = nets.get_N_nondominated_indices
+    nets.get_N_nondominated_indices = get_N_nondominated_indices
+    try:
+        yield
+    finally:
+        nets.get_N_nondominated_indices = pinned
+
+
 def select_solutions(upstream, archive, proxy, output_size, keep_upstream_selection):
     """Reduce the sampler's archive as the end of ``paretoflow_sample`` does.
 
@@ -452,7 +521,8 @@ def select_solutions(upstream, archive, proxy, output_size, keep_upstream_select
     the proxy predictions.  Its ``get_N_non_dominated_solutions`` gives the
     proxies the denormalized designs, although they were trained on
     normalized ones, and ranks the negated predictions as if they were
-    minimized.  ``keep_upstream_selection`` calls that function as it is;
+    minimized.  ``keep_upstream_selection`` calls that function as it is, with
+    the index function of upstream main (``selection_indices_of_upstream_main``);
     otherwise the proxies predict from normalized designs and the predictions
     are ranked as minimized objectives with the same selection code.
     """
@@ -466,9 +536,10 @@ def select_solutions(upstream, archive, proxy, output_size, keep_upstream_select
     designs = proxy.x_scaler.inverse(standardized.cpu().detach().numpy())
     if keep_upstream_selection:
         placeholder = np.zeros((len(designs), len(proxy.models)))
-        designs, _ = flow_class.get_N_non_dominated_solutions(
-            designs, placeholder, int(output_size), list(proxy.models)
-        )
+        with selection_indices_of_upstream_main(upstream.nets):
+            designs, _ = flow_class.get_N_non_dominated_solutions(
+                designs, placeholder, int(output_size), list(proxy.models)
+            )
         return designs
     from src.off_moo_selection import get_N_nondominated_index
 
@@ -480,11 +551,15 @@ def select_solutions(upstream, archive, proxy, output_size, keep_upstream_select
 def generate_paretoflow(model, data, config, opt_seed, output_size, task):
     upstream = upstream_modules(model.device)
     set_seed(opt_seed)
-    adapter = _OfficialPoolTaskAdapter(task, data, model.proxy)
+    adapter = _OfficialPoolTaskAdapter(
+        task, data, model.proxy, bool(config["clip_every_continuous_task"])
+    )
     neighborhood_size = int(config["fm_K"])
     if neighborhood_size == 0:
         neighborhood_size = data["y_train"].shape[1] + 1
-    with _quiet(), keep_design_dimension(model.flow):
+    with _quiet(), keep_design_dimension(model.flow), sampler_clips_continuous_task(
+        upstream.nets, adapter
+    ):
         archive, _ = model.flow.paretoflow_sample(
             list(model.proxy.models),
             T=int(config["fm_sampling_steps"]),

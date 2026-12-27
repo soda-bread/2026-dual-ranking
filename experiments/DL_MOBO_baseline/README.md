@@ -240,23 +240,23 @@ The IOM paper moves the particles through the representation,
 `x <- x + eta * grad_x f(phi(x))` (Algorithm 1, line 6), and upstream's COM
 trainer differentiates its score in the same step.
 
-`track_particle_gradient` runs the upstream statements of `optimize` with
-gradient tracking on. Each training step then moves the particles by
-`particle_lr` times the gradient of the predicted score, downhill because the
-benchmark minimizes. `iom.keep_upstream_fixed_particles: true` keeps the
-upstream behaviour.
+The default, `iom.keep_upstream_fixed_particles: true`, keeps the upstream
+behaviour. With `false`, `track_particle_gradient` runs the upstream
+statements of `optimize` with gradient tracking on. Each training step then
+moves the particles by `particle_lr` times the gradient of the predicted
+score, downhill because the benchmark minimizes.
 
 A local check at `N = 50` (offline seed 1, optimization seeds 1 to 3, the full
 budget) gave these means:
 
 | Problem | Particles | `MSEpre` | `MSEsur_real` | `HVreal` |
 | --- | --- | --- | --- | --- |
-| ZDT1 | fixed (upstream) | 0.48 | 0.31 | 4.26 |
-| ZDT1 | moving (default) | 1.52 | 0.07 | 4.18 |
-| RE21 | fixed (upstream) | 11,501 | 4,294 | 4.24 |
-| RE21 | moving (default) | 20,233 | 2,262 | 4.03 |
-| DTLZ2 | fixed (upstream) | 0.118 | 0.321 | 12.39 |
-| DTLZ2 | moving (default) | 0.100 | 0.051 | 12.26 |
+| ZDT1 | fixed (upstream, default) | 0.48 | 0.31 | 4.26 |
+| ZDT1 | moving | 1.52 | 0.07 | 4.18 |
+| RE21 | fixed (upstream, default) | 11,501 | 4,294 | 4.24 |
+| RE21 | moving | 20,233 | 2,262 | 4.03 |
+| DTLZ2 | fixed (upstream, default) | 0.118 | 0.321 | 12.39 |
+| DTLZ2 | moving | 0.100 | 0.051 | 12.26 |
 
 With moving particles the particles end 2 to 3 standardized units from their
 start, and the model is closer to the truth at the solutions it returns. On
@@ -327,14 +327,14 @@ baseline run. Select it with `--methods MultipleModels-TriMentoring` on
 
 ## MOBO-Vallina
 
-MOBO-Vallina is part of the default baseline run. For continuous tasks,
-`mobo.keep_upstream_normalization: false` (the default) normalizes designs
-once and uses `[0, 1]` bounds in the solver. The qNEHVI reference point is
-`1.1 * normalize_y(nadir)`, using the same per-objective minima and maxima
-as the training targets. This setting leaves discrete search and the final
-HV evaluation procedure unchanged.
+MOBO-Vallina is part of the default baseline run. For continuous tasks the
+default, `mobo.keep_upstream_normalization: true`, keeps both upstream
+normalization choices that the first two items below describe.
 
-Set the flag to `true` to reproduce both upstream normalization choices.
+With `false`, designs are normalized once and the solver uses `[0, 1]`
+bounds. The qNEHVI reference point is then `1.1 * normalize_y(nadir)`, using
+the same per-objective minima and maxima as the training targets. The flag
+does not change the discrete search or the final HV evaluation.
 
 - **Upstream normalizes the designs twice.** `mobo/experiment.py` min-max
   normalizes them, and `MOBOContinuous` normalizes the result again with the
@@ -346,16 +346,15 @@ Set the flag to `true` to reproduce both upstream normalization choices.
 - **Upstream compares a raw reference point with normalized objectives.** The
   qNEHVI reference point is `1.1 * nadir` in raw objective units, while the
   objectives are min-max normalized.
-- **Cost.** With the default setting, one run that selects 100 solutions
-  took 10.3 minutes on RE21 at `N=50` on one Apple M1 thread (offline seed 1,
-  optimization seed 1) and returned 100 distinct solutions. With the upstream
-  setting the run took 1.6 minutes and returned one point 100 times. The
-  other timings were taken with the upstream setting, under which
-  the second design transform is the identity on these two problems: 7
-  minutes on ZDT1 and 15 minutes on DTLZ2 at `N=50`, and a ZDT1 run at
-  `N=1000` was stopped unfinished after 28 minutes. They were not repeated
-  with the default setting, which changes the reference point there. The
-  continuous tasks alone need 14,500 such runs, and the 56 problems 28,000.
+- **Cost.** With the upstream setting (the default), one run that selects
+  100 solutions took 1.6 minutes on RE21 at `N=50` on one Apple M1 thread
+  (offline seed 1, optimization seed 1) and returned one point 100 times.
+  With `keep_upstream_normalization: false` the run took 10.3 minutes and
+  returned 100 distinct solutions. On ZDT1 and DTLZ2, where the second design
+  transform is the identity, the upstream setting took 7 minutes and 15
+  minutes at `N=50`, and a ZDT1 run at `N=1000` was stopped unfinished after
+  28 minutes. The continuous tasks alone need 14,500 such runs, and the 56
+  problems 28,000.
 - **The upstream sequence branch stops with an error.** For the MO-NAS and
   sequence tasks `mobo/experiment.py` unpacks three array dimensions from
   logits that the official tasks return as two-dimensional arrays (checked on
@@ -376,11 +375,23 @@ What the implementation does:
   levels, marginal likelihoods and lower confidence bound, with 200 NSGA-II
   generations and duplicate elimination. Designs stay integer coordinates.
   The order kernel computes the upstream kernel in vectorized form (a unit
-  test compares the two). The categorical kernel divides the number of
-  differing positions by the number of positions, as the upstream docstring
-  states; the upstream code divides by the number of rows of its first
-  argument, which is constant in an upstream run but not here. The search
-  uses the operators of `experiments/discrete_benchmark/`.
+  test compares the two). The search uses the operators of
+  `experiments/discrete_benchmark/`.
+- **The categorical kernel divides by a number of rows.** The upstream
+  docstring of the kernel of the MO-NAS and sequence tasks divides the number
+  of differing positions by the number of positions. The upstream code
+  divides by the number of rows of its first argument. An upstream run has
+  256 GP rows and populations of 256 rows, so its divisor is always 256. The
+  default, `mobo.keep_upstream_categorical_kernel: true`, computes the
+  upstream code (a unit test compares the two). Here the GP has `min(N, 256)`
+  rows and the search evaluates populations of `pop_size` rows, 100 by
+  default, so the kernel is fitted with one divisor and evaluated with
+  another, except at `N = 100`. NSGA-II also evaluates offspring in smaller
+  calls after it removes duplicates, and those calls have their own divisor.
+  For `MSEpre` and `MSEsur_real` the model predicts in calls of `pop_size`
+  rows, the last one filled up with copies of its last row; this rule is a
+  choice of this repository. With `false` the kernel divides by the number of
+  positions for every number of rows.
 
 ## Installation
 

@@ -10,6 +10,10 @@ copied, not imported, because the submodule in ``external/offline-moo`` is
 pinned before upstream commit 03c0867 (2026-12-01), which fixed the rows that
 the selection returns from the last front.
 
+``get_N_nondominated_indices`` is the function of ``off_moo_bench/utils.py``
+at the same commit.  Upstream's ParetoFlow selection calls it, and the pinned
+submodule holds it without that fix as well.
+
 One line differs from upstream: ``tkwargs`` keeps the tensors on the CPU, where
 upstream moves them to the GPU when there is one.  The crowding distance of a
 returned set is a few hundred numbers, and the evaluation runs inside the worker
@@ -20,6 +24,8 @@ from typing import List
 
 import numpy as np
 import torch
+from pymoo.util.misc import find_duplicates
+from pymoo.util.nds.non_dominated_sorting import NonDominatedSorting
 
 tkwargs = {
     "device": torch.device("cpu"),
@@ -108,6 +114,38 @@ def get_N_nondominated_index(Y_all, num_ret, is_all_data=False) -> List[int]:
             F = Y_all[front]
 
             from pymoo.util.misc import find_duplicates
+
+            is_unique = np.where(np.logical_not(find_duplicates(F, epsilon=1e-32)))[0]
+
+            _F = F[is_unique]
+            _d = calc_crowding_distance(_F)
+
+            d = np.zeros(len(front))
+            d[is_unique] = _d
+            I = np.argsort(d)[-n_keep:]
+            indices_select += [int(front[i]) for i in I]
+            break
+
+    return indices_select
+
+
+def get_N_nondominated_indices(Y, num_ret, fronts=None) -> List[int]:
+    assert num_ret >= 0
+    if num_ret == 0:
+        return []
+    if fronts is None:
+        fronts = NonDominatedSorting().do(
+            Y, return_rank=True, n_stop_if_ranked=num_ret
+        )[0]
+    indices_cnt = 0
+    indices_select = []
+    for front in fronts:
+        if indices_cnt + len(front) < num_ret:
+            indices_cnt += len(front)
+            indices_select += [int(i) for i in front]
+        else:
+            n_keep = num_ret - indices_cnt
+            F = Y[front]
 
             is_unique = np.where(np.logical_not(find_duplicates(F, epsilon=1e-32)))[0]
 

@@ -414,7 +414,11 @@ def check_trainer_config(method: str, config: dict[str, Any]) -> None:
 
 
 def check_mobo_config(mobo: dict[str, Any]) -> None:
-    required = (*MOBO_ALGORITHM_KEYS, "keep_upstream_normalization")
+    required = (
+        *MOBO_ALGORITHM_KEYS,
+        "keep_upstream_normalization",
+        "keep_upstream_categorical_kernel",
+    )
     missing = [key for key in required if key not in mobo]
     if missing:
         raise ValueError(f"MOBO configuration is missing keys: {missing}.")
@@ -1167,7 +1171,9 @@ def run_group(
         if method == "MOBO-Vallina" and discrete:
             from experiments.DL_MOBO_baseline.discrete_mobo import fit_discrete_mobo_predictor
 
-            predictor = fit_discrete_mobo_predictor(problem, data, mobo_config, offline_seed, device)
+            predictor = fit_discrete_mobo_predictor(
+                problem, data, mobo_config, offline_seed, device, query_rows=pop_size,
+            )
         elif method == "MOBO-Vallina":
             predictor = fit_mobo_predictor(
                 data, mobo_config, offline_seed, device, task, pop_size

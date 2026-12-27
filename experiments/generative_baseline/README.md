@@ -102,12 +102,19 @@ What differs from an upstream run, besides the common protocol below:
 - **No true evaluations inside the sampler.** Upstream's sampler calls the
   true problem for a hypervolume that it prints. Here that call returns proxy
   predictions; the true objectives are queried only by the shared evaluator.
-- **Selection inputs.** Upstream's `get_N_non_dominated_solutions` gives the
-  proxies denormalized designs, although they were trained on normalized
-  ones, and ranks the negated predictions as if they were minimized. By
-  default the proxies predict from normalized designs and the predictions are
-  ranked as minimized objectives. `keep_upstream_selection: true` calls the
-  upstream function as it is.
+- **Selection inputs.** The sampler returns one design per weight vector,
+  300 or more, and upstream's `get_N_non_dominated_solutions` keeps
+  `output_size` of them. It gives the proxies denormalized designs, although
+  they were trained on normalized ones, and ranks the negated predictions as
+  if they were minimized. The default, `keep_upstream_selection: true`, calls
+  the upstream function as it is. With `false` the proxies predict from
+  normalized designs and the predictions are ranked as minimized objectives.
+- **Rows of the last front.** That upstream function takes its row numbers
+  from `get_N_nondominated_indices` of `off_moo_bench/utils.py`. At the
+  pinned revision this function returns positions inside the last front as
+  rows of the archive; upstream commit 03c0867 fixed it.
+  `selection_indices_of_upstream_main` puts the function of upstream `main`
+  (commit 64773b5) in place while the selection runs.
 - **Discrete tasks.** Upstream's ParetoFlow stops with an error on the MO-NAS
   and sequence tasks (it unpacks three array dimensions from two-dimensional
   logits) and has no decoding for permutations. Here the integer designs are
@@ -121,8 +128,13 @@ What differs from an upstream run, besides the common protocol below:
   file is not edited, and with two or more variables the sampler returns the
   same archive with and without it.
 - **Bounds inside the sampler.** The pinned upstream revision clips samples
-  to the task bounds on the DTLZ and synthetic tasks only; upstream `main`
-  clips on every continuous task.
+  to the task bounds only if the problem is a `DTLZ` or a `SyntheticProblem`;
+  upstream `main` (commit 64773b5) clips on every continuous task. Of the 29
+  continuous default problems this changes MO-Portfolio alone: the ZDT,
+  VLMOP, OmniTest and RE problems are `SyntheticProblem`s. The runner follows
+  `main` without editing the upstream file, and
+  `clip_every_continuous_task: false` selects the pinned behaviour. The
+  designs of the discrete tasks are not clipped inside the sampler.
 
 ### PCD
 

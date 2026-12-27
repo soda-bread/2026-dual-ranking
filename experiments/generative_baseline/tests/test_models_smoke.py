@@ -16,7 +16,9 @@ from experiments.generative_baseline.paretoflow import (
     fit_paretoflow,
     generate_paretoflow,
     keep_design_dimension,
+    sampler_clips_continuous_task,
     select_solutions,
+    selection_indices_of_upstream_main,
     upstream_modules,
     upstream_steps_per_epoch,
     validation_row_count,
@@ -52,6 +54,7 @@ def paretoflow_config(**changes):
         "fm_adaptive": False,
         "validation_fraction": 0.25,
         "keep_upstream_selection": False,
+        "clip_every_continuous_task": True,
     }
     config.update(changes)
     return config
@@ -596,6 +599,57 @@ class ModelSmokeTest(unittest.TestCase):
                 self.assertEqual(rows[0]["fit_size"], expected)
                 self.assertEqual(rows[0]["training_size"], rows_total)
 
+    def test_sampler_clips_on_every_continuous_task(self):
+        """Upstream commit 64773b5: ``paretoflow_sample`` also repairs the
+        bounds when ``task.is_continuous``."""
+
+        from unittest.mock import patch
+
+        config = paretoflow_config()
+        model = fit_paretoflow(self.data, config, self.proxy, 1, "cpu", OFFICIAL_ROWS)
+        nets = upstream_modules("cpu").nets
+        pinned_name = nets.DTLZ
+        # The toy problem is neither a DTLZ nor a SyntheticProblem.
+        self.assertNotIsInstance(self.task.problem, (nets.DTLZ, nets.SyntheticProblem))
+
+        def repairs(task, **changes):
+            repair = nets.FlowMatching.repair_boundary
+            with patch.object(
+                nets.FlowMatching, "repair_boundary", autospec=True, side_effect=repair
+            ) as spy:
+                generate_paretoflow(
+                    model, self.data, paretoflow_config(**changes), 2, 4, task
+                )
+            return spy.call_count
+
+        self.assertGreater(repairs(self.task), 0)
+        self.assertEqual(repairs(self.task, clip_every_continuous_task=False), 0)
+        # A discrete task is not clipped inside the sampler.
+        proxy = SimpleNamespace(x_scaler=None, y_scaler=None, device="cpu")
+        discrete = SimpleNamespace(problem=SimpleNamespace(
+            name="c10mop1", xl=np.zeros(3), xu=np.ones(3)
+        ))
+        self.assertTrue(_OfficialPoolTaskAdapter(self.task, self.data, proxy).is_continuous)
+        self.assertFalse(_OfficialPoolTaskAdapter(discrete, self.data, proxy).is_continuous)
+        self.assertFalse(
+            _OfficialPoolTaskAdapter(self.task, self.data, proxy, False).is_continuous
+        )
+        # The upstream name is back in place after every call.
+        self.assertIs(nets.DTLZ, pinned_name)
+
+    def test_sampler_bridge_swaps_the_problem_test_only_for_continuous_tasks(self):
+        nets = upstream_modules("cpu").nets
+        pinned_name = nets.DTLZ
+        problem = self.task.problem
+        with sampler_clips_continuous_task(nets, SimpleNamespace(is_continuous=False)):
+            self.assertIs(nets.DTLZ, pinned_name)
+            self.assertNotIsInstance(problem, nets.DTLZ)
+        with self.assertRaises(RuntimeError):
+            with sampler_clips_continuous_task(nets, SimpleNamespace(is_continuous=True)):
+                self.assertIsInstance(problem, nets.DTLZ)
+                raise RuntimeError("stop")
+        self.assertIs(nets.DTLZ, pinned_name)
+
     def test_start_designs_follow_the_upstream_selection_and_repeat_small_data(self):
         from src.off_moo_selection import get_N_nondominated_index
 
@@ -659,13 +713,31 @@ class ModelSmokeTest(unittest.TestCase):
         # More requested than unique designs: the five unique designs remain.
         self.assertEqual(len(select_solutions(upstream, archive, proxy, 10, False)), 5)
 
-        # keep_upstream_selection calls the upstream function as it is.
+        # keep_upstream_selection calls the upstream function as it is, with
+        # the index function of upstream main.
+        from src.off_moo_selection import get_N_nondominated_index, get_N_nondominated_indices
+
         unique = x_scaler.inverse(archive[[0, 1, 2, 4, 5]].astype(float))
-        reference, _ = upstream.nets.FlowMatching.get_N_non_dominated_solutions(
-            unique, np.zeros((5, 2)), 3, list(proxy.models)
-        )
+        pinned = upstream.nets.get_N_nondominated_indices
+        with selection_indices_of_upstream_main(upstream.nets):
+            self.assertIs(upstream.nets.get_N_nondominated_indices, get_N_nondominated_indices)
+            reference, _ = upstream.nets.FlowMatching.get_N_non_dominated_solutions(
+                unique, np.zeros((5, 2)), 3, list(proxy.models)
+            )
+        self.assertIs(upstream.nets.get_N_nondominated_indices, pinned)
+        selected = select_solutions(upstream, archive, proxy, 3, True)
+        np.testing.assert_array_equal(selected, reference)
+        self.assertIs(upstream.nets.get_N_nondominated_indices, pinned)
+        # Upstream's inputs: the proxies see the denormalized designs, and the
+        # negated predictions are ranked as minimized objectives.
+        with torch.no_grad():
+            negated = np.column_stack([
+                -model(torch.as_tensor(unique, dtype=torch.float32)).numpy().ravel()
+                for model in proxy.models
+            ])
+        rows = get_N_nondominated_index(negated, 3)
         np.testing.assert_array_equal(
-            select_solutions(upstream, archive, proxy, 3, True), reference
+            selected[np.lexsort(selected.T)], unique[rows][np.lexsort(unique[rows].T)]
         )
 
     def test_paretoflow_settings_change_the_configuration_hash(self):

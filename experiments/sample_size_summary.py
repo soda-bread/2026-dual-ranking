@@ -22,6 +22,9 @@ import pandas as pd
 # are removed (the 100th, 75th and 50th percentile of Off-MOO-Bench).
 HV_METRICS = ("HVreal", "HVreal_75th", "HVreal_50th")
 METRICS = ("MSEpre", "MSEsur_real", *HV_METRICS)
+# Reported with mean and Std, not ranked: the D(best) designs as the true
+# objective function evaluates them (experiments/d_best.py).
+REFERENCE_METRICS = ("HVreal_reevaluated",)
 RANK_SETTING_KEYS = ["dataset_source", "configured_n_gen", "configured_pop_size", "training_size"]
 PROBLEM_KEYS = [*RANK_SETTING_KEYS[:-1], "problem", "method", "training_size"]
 # One run.  The benchmark's tables call it a seed.
@@ -399,7 +402,10 @@ def summarize(
     if diagnostics_only:
         return
     metrics = tuple(metric for metric in METRICS if metric in successful.columns)
-    for metric in metrics:
+    reference_metrics = tuple(
+        metric for metric in REFERENCE_METRICS if metric in successful.columns
+    )
+    for metric in (*metrics, *reference_metrics):
         successful[metric] = pd.to_numeric(successful[metric], errors="coerce")
 
     stale_hv = ~current_hv_mask(successful)
@@ -408,7 +414,9 @@ def summarize(
             f"Excluded {int(stale_hv.sum())} HV values without the Off-MOO-Bench reference point.",
             RuntimeWarning,
         )
-        successful.loc[stale_hv, [name for name in HV_METRICS if name in metrics]] = np.nan
+        successful.loc[
+            stale_hv, [*(name for name in HV_METRICS if name in metrics), *reference_metrics]
+        ] = np.nan
 
     curves = generation_curves(successful.loc[~stale_hv])
     if not curves.empty:
@@ -428,7 +436,7 @@ def summarize(
                 RuntimeWarning,
             )
 
-    problem_summary = metric_statistics(successful, metrics)
+    problem_summary = metric_statistics(successful, (*metrics, *reference_metrics))
     average_ranks = metric_average_ranks(
         successful, metrics, only_complete_cases=only_complete_cases,
     )

@@ -177,9 +177,9 @@ iom:
   keep_upstream_gradient_accumulation: false
   # Upstream computes the representation of the particles without gradient
   # tracking, so with entropy_coefficient 0 their gradient is zero and they
-  # stay at the best offline rows.  false: the particles descend the predicted
-  # score, as the particle step intends.  true: the upstream behaviour.
-  keep_upstream_fixed_particles: false
+  # stay at the best offline rows.  true: the upstream behaviour.  false: the
+  # particles descend the predicted score, as the particle step intends.
+  keep_upstream_fixed_particles: true
 
 roma:
   data_pruning: false
@@ -274,7 +274,15 @@ mobo:
   # stays in raw objective units next to normalized objectives.
   # false: designs are normalized once and the reference point is expressed in
   # normalized objective units.
-  keep_upstream_normalization: false
+  keep_upstream_normalization: true
+  # Kernel of the MO-NAS and sequence tasks.
+  # true: as upstream, exp(-lengthscale * differing positions / rows of the
+  # first argument).  The divisor is the number of GP rows when the kernel is
+  # fitted and the number of rows of the population when it is evaluated;
+  # upstream has 256 of each.
+  # false: the differing positions are divided by the number of positions,
+  # the formula of the upstream docstring, for every number of rows.
+  keep_upstream_categorical_kernel: true
 
 output_dir: ../../output
 subset_cache_dir: ../data_subsets

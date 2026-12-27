@@ -310,8 +310,10 @@ class UpstreamCompatibilityTests(unittest.TestCase):
                 self.assertNotIn(BEST_ROWS_KEY, config[block])
         self.assertEqual(BEST_ROWS_BLOCKS, ("iom", "roma", "ict", "trimentoring"))
         self.assertIs(config["iom"]["keep_upstream_gradient_accumulation"], False)
-        self.assertIs(config["iom"]["keep_upstream_fixed_particles"], False)
-        self.assertIs(config["mobo"]["keep_upstream_normalization"], False)
+        # The user's decisions of 2026-12-27: these three follow upstream.
+        self.assertIs(config["iom"]["keep_upstream_fixed_particles"], True)
+        self.assertIs(config["mobo"]["keep_upstream_normalization"], True)
+        self.assertIs(config["mobo"]["keep_upstream_categorical_kernel"], True)
         # Selected by name (user's decisions); MOBO-Vallina is in the default run.
         self.assertEqual(
             set(BASELINE_NAMES) - set(config["methods"]),
@@ -973,6 +975,9 @@ class OfficialTrainerTests(unittest.TestCase):
 
         data, seed = _com_data(rows=50), 3
         config = _trainer_config("iom")
+        # The default run: upstream's particles, which stay on their rows.
+        self.assertIs(config["keep_upstream_fixed_particles"], True)
+        self.assertIs(config["keep_upstream_gradient_accumulation"], False)
         predictor = self.fit("MultipleModels-IOM", data, config, seed)
         self.assertTrue(all(
             isinstance(model, upstream_modules().multiple_nets.InvariantObjectiveModel)
@@ -982,26 +987,26 @@ class OfficialTrainerTests(unittest.TestCase):
             predictor.models,
             _reference_models(
                 "IOM", data, config, seed,
-                prepare=late_updates_and_moving_particles, bridge=vector_rank_correlation,
+                prepare=apply_updates_after_backward, bridge=vector_rank_correlation,
             ),
         )
-        # Each switch selects the upstream behaviour that its bridge replaces.
-        fixed_particles = self.fit(
+        # Each switch selects between upstream's statement and its bridge.
+        moving_particles = self.fit(
             "MultipleModels-IOM", data,
-            dict(config, keep_upstream_fixed_particles=True), seed,
+            dict(config, keep_upstream_fixed_particles=False), seed,
         )
         self.assert_same_weights(
-            fixed_particles.models,
+            moving_particles.models,
             _reference_models(
                 "IOM", data, config, seed,
-                prepare=apply_updates_after_backward, bridge=vector_rank_correlation,
+                prepare=late_updates_and_moving_particles, bridge=vector_rank_correlation,
             ),
         )
         accumulated = self.fit(
             "MultipleModels-IOM", data,
             dict(config, keep_upstream_gradient_accumulation=True), seed,
         )
-        for other in (fixed_particles, accumulated):
+        for other in (moving_particles, accumulated):
             self.assertFalse(all(
                 np.array_equal(a.numpy(), b.numpy())
                 for a, b in zip(_weights(predictor.models[0]), _weights(other.models[0]))
@@ -1223,7 +1228,7 @@ class OfficialMoboTests(unittest.TestCase):
         from src.off_moo_selection import get_N_nondominated_index
 
         rng = np.random.default_rng(1)
-        settings = {"train_gp_data_size": 10}
+        settings = {"train_gp_data_size": 10, "keep_upstream_categorical_kernel": False}
         tours = np.array([rng.permutation(6) for _ in range(14)], dtype=float)
         codes = rng.integers(0, 4, size=(14, 5)).astype(float)
         y = rng.random((14, 2)) * [10.0, 0.1] + [5.0, -3.0]
@@ -1240,6 +1245,98 @@ class OfficialMoboTests(unittest.TestCase):
                 np.testing.assert_allclose(targets.numpy(), scaled[rows])
                 self.assertEqual(predictor.predict(x).shape, (14, 2))
                 self.assertEqual(predictor.lower_confidence_bound(x[:3]).shape, (3, 2))
+
+    def test_categorical_kernel_equals_the_upstream_kernel(self):
+        """``divide_by_rows`` computes upstream ``TransformedCategorical.forward``
+        on the inputs of a GP that is a batch over the objectives."""
+
+        import torch
+        from gpytorch.kernels import Kernel
+
+        from experiments.DL_MOBO_baseline.discrete_mobo import TransformedCategoricalKernel
+
+        scope = {
+            "torch": torch, "Kernel": Kernel,
+            "tkwargs": {"dtype": torch.double, "device": torch.device("cpu")},
+        }
+        source = _upstream_source("off_moo_baselines/mobo/kernel.py")
+        for name in ("CategoricalOverlap", "TransformedCategorical"):
+            node = next(
+                node for node in ast.parse(source).body
+                if isinstance(node, ast.ClassDef) and node.name == name
+            )
+            exec(compile(ast.Module(body=[node], type_ignores=[]), name, "exec"), scope)
+
+        rng = np.random.default_rng(4)
+        # (objectives, rows, positions): 5 rows against 3 rows of 6 positions.
+        left = torch.tensor(rng.integers(0, 3, size=(2, 5, 6)), dtype=torch.double)
+        right = torch.tensor(rng.integers(0, 3, size=(2, 3, 6)), dtype=torch.double)
+        theirs = scope["TransformedCategorical"]().double()
+        ours = TransformedCategoricalKernel(divide_by_rows=True).double()
+        with torch.no_grad():
+            expected = theirs.forward(left, right)
+            actual = ours.forward(left, right)
+            self.assertEqual(tuple(actual.shape), (2, 5, 3))
+            np.testing.assert_allclose(actual.numpy(), expected.numpy(), rtol=1e-12)
+            # The divisor is the number of rows of the first argument.
+            count = (left.unsqueeze(-2) != right.unsqueeze(-3)).sum(dim=-1)
+            np.testing.assert_allclose(
+                actual.numpy(), torch.exp(-ours.lengthscale * count / 5).numpy(), rtol=1e-12
+            )
+            swapped = ours.forward(right, left)
+            self.assertFalse(np.allclose(swapped.numpy(), actual.transpose(-1, -2).numpy()))
+            # Four dimensions: upstream does not divide.
+            np.testing.assert_allclose(
+                ours.forward(left.unsqueeze(0), right.unsqueeze(0)).numpy(),
+                theirs.forward(left.unsqueeze(0), right.unsqueeze(0)).numpy(), rtol=1e-12,
+            )
+            # The other setting does not depend on the number of rows.
+            fixed = TransformedCategoricalKernel().double()
+            np.testing.assert_allclose(
+                fixed.forward(left, right).numpy(),
+                torch.exp(-fixed.lengthscale * count / 6).numpy(), rtol=1e-12,
+            )
+
+    def test_upstream_categorical_kernel_predicts_in_calls_of_the_population_size(self):
+        import torch
+
+        from experiments.DL_MOBO_baseline.discrete_mobo import fit_discrete_mobo_predictor
+
+        rng = np.random.default_rng(5)
+        codes = rng.integers(0, 4, size=(14, 5)).astype(float)
+        y = rng.random((14, 2)) * [10.0, 0.1] + [5.0, -3.0]
+        data = {"X_train": codes, "y_train": y}
+        settings = {"train_gp_data_size": 10, "keep_upstream_categorical_kernel": True}
+        with self.assertRaisesRegex(ValueError, "population size"):
+            fit_discrete_mobo_predictor("regex", data, settings, 3, torch.device("cpu"))
+        predictor = fit_discrete_mobo_predictor(
+            "regex", data, settings, 3, torch.device("cpu"), query_rows=4,
+        )
+        self.assertTrue(predictor.model.covar_module.divide_by_rows)
+        self.assertEqual(predictor.query_rows, 4)
+        new = rng.integers(0, 4, size=(6, 5)).astype(float)
+        predicted = predictor.predict(new)
+        self.assertEqual(predicted.shape, (6, 2))
+
+        def one_call(rows):
+            with torch.no_grad():
+                mean = predictor.model.posterior(torch.as_tensor(rows)).mean.numpy()
+            return predictor.y_scaler.inverse(mean)
+
+        # Rows 0-3 in one call of four rows; rows 4-5 in a call that is filled
+        # up to four rows with copies of the last row.
+        np.testing.assert_allclose(predicted[:4], one_call(new[:4]))
+        filled = np.vstack((new[4:], new[5:], new[5:]))
+        np.testing.assert_allclose(predicted[4:], one_call(filled)[:2])
+        # A call with another number of rows evaluates another kernel.
+        self.assertFalse(np.allclose(predicted, one_call(new)))
+        # A permutation task has the order kernel and no such rule.
+        tours = np.array([rng.permutation(6) for _ in range(14)], dtype=float)
+        permutation = fit_discrete_mobo_predictor(
+            "bitsp20", {"X_train": tours, "y_train": y}, settings, 3, torch.device("cpu"),
+            query_rows=4,
+        )
+        self.assertIsNone(permutation.query_rows)
 
     def test_order_kernel_equals_the_upstream_kernel(self):
         import torch
