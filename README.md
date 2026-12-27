@@ -72,31 +72,12 @@ external/offline-moo/off_moo_bench/problem/synthetic_func.py
 
 These functions are explicit engineering-design benchmark formulas in the source code. In the offline optimization protocol, they are treated as black-box oracles: they are used to generate offline samples and to evaluate final solutions, but the optimizer itself uses only surrogate predictions.
 
-### Offline Data Generation
+### Offline Data
 
-The current experiment code does not load the official offline-moo `.npy` datasets for `re21`-`re25`. Instead, it generates offline data at runtime:
-
-```python
-X_train = sampling(problem, sample_size, seed=train_seed).get("X")
-y_train = problem.evaluate(X_train, return_values_of=["F"])
-```
-
-This is implemented in:
-
-```text
-src/data.py
-```
-
-Current default settings are in:
-
-```text
-experiments/config.yaml
-```
-
-The training-size study uses sample sizes `50, 100, 200, 400, 1000`,
-offline-data seeds `1..10`, and optimization seeds `1..10`.
-
-The original offline-moo benchmark registers `RE21-Exact-v0` etc. with precomputed dataset shards such as:
+The two experiment entries take their offline data from the official
+Off-MOO-Bench datasets (`dataset_source: official_pool`, the default). The
+loader calls `off_moo_bench.make(task_name)` and copies the training and test
+pools of the task as they are, for RE21:
 
 ```text
 off_moo_bench/data/re21/re21-x-0.npy
@@ -105,9 +86,31 @@ off_moo_bench/data/re21/re21-test-x-0.npy
 off_moo_bench/data/re21/re21-test-y-0.npy
 ```
 
-The default experiment scripts still use the existing LHS path. The independent
-small-data configuration described below loads these official training and test
-pools without quality/percentile filtering.
+No quality or percentile filter is applied. For each problem and offline seed
+one permutation of the training pool is drawn, and the offline dataset of size
+`N` is its first `N` rows, so the datasets of the five sizes are nested. The
+test pool is used for evaluation only. This is implemented in:
+
+```text
+src/official_pool.py
+```
+
+The settings are in:
+
+```text
+experiments/config_official_pool.yaml
+```
+
+The training-size study uses sample sizes `50, 100, 200, 400, 1000`,
+offline-data seeds `1..10`, and optimization seeds `1..10`.
+
+The earlier protocol generates the offline data at runtime instead: it samples
+the designs by Latin hypercube sampling and evaluates them with the problem
+(`src/data.py`). `experiments/config.yaml` selects it when
+`experiments/run_all.py` is called directly, and its results go to
+`output/lhs/`. It covers the methods of that runner on the continuous
+problems; the Off-MOO and generative baselines, D(best) and the discrete
+problems need the official pools.
 
 ### True Evaluation
 

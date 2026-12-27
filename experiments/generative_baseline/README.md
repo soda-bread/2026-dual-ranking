@@ -1,6 +1,6 @@
 # Generative Offline Multi-Objective Baselines
 
-These methods belong only to the ten-baseline entry
+These methods belong only to the baseline entry
 `.venv/bin/python experiments/run_baselines.py`. This directory's `run.py`
 remains the direct entry point for generative-only runs.
 
@@ -149,8 +149,15 @@ The common protocol intentionally requests 100 outputs rather than the
 upstream 256, fits x/y standardization on the selected official-pool subset
 rather than the full dataset, and applies final task-bound clipping plus the
 repository's portfolio repair. PCD conditions are not clipped in objective
-space. Protocol v2 invalidates results produced by the earlier simplified
-ParetoFlow and PCD adapters, so those rows must be rerun.
+space. Protocol v2 invalidated results produced by the earlier simplified
+ParetoFlow and PCD adapters.
+
+Protocol v3, the current one, changes the shared evaluator in two ways. A
+returned solution is left out of the hypervolume only when its design or its
+true objectives are not finite, as in the upstream scripts. `MSEsur_real` uses
+the predictions at the clipped designs, the ones that are evaluated. The
+protocol version is part of the resume key, so rows of v2 and earlier are run
+again.
 
 ParetoFlow rows created before the upstream training functions and selection
 were adopted are invalidated automatically by the configuration hash, because

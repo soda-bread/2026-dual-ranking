@@ -346,9 +346,15 @@ Set the flag to `true` to reproduce both upstream normalization choices.
 - **Upstream compares a raw reference point with normalized objectives.** The
   qNEHVI reference point is `1.1 * nadir` in raw objective units, while the
   objectives are min-max normalized.
-- **Cost.** One run that selects 100 solutions took 1.6 minutes on RE21, 7
-  minutes on ZDT1 and 15 minutes on DTLZ2 at `N=50` on one Apple M1 thread.
-  A ZDT1 run at `N=1000` was stopped unfinished after 28 minutes. The
+- **Cost.** With the default setting, one run that selects 100 solutions
+  took 10.3 minutes on RE21 at `N=50` on one Apple M1 thread (offline seed 1,
+  optimization seed 1) and returned 100 distinct solutions. With the upstream
+  setting the run took 1.6 minutes and returned one point 100 times. The
+  other timings were taken with the upstream setting, under which
+  the second design transform is the identity on these two problems: 7
+  minutes on ZDT1 and 15 minutes on DTLZ2 at `N=50`, and a ZDT1 run at
+  `N=1000` was stopped unfinished after 28 minutes. They were not repeated
+  with the default setting, which changes the reference point there. The
   continuous tasks alone need 14,500 such runs, and the 56 problems 28,000.
 - **The upstream sequence branch stops with an error.** For the MO-NAS and
   sequence tasks `mobo/experiment.py` unpacks three array dimensions from
