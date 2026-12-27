@@ -366,7 +366,8 @@ class _OfficialPoolTaskAdapter:
         # paretoflow_sample sends this temporary set to ``predict`` for a
         # hypervolume that it only prints.  Keep it standardized; the returned
         # archive is converted to task coordinates in ``select_solutions``.
-        return np.asarray(values, dtype=float)
+        # The sampler squeezes the set first; restore its ``(rows, D)`` shape.
+        return np.asarray(values, dtype=float).reshape(-1, self.x.shape[1])
 
     def normalize_y(self, values, normalization_method="z-score"):
         if normalization_method == "min-max":
@@ -401,6 +402,46 @@ class _OfficialPoolTaskAdapter:
             selected_x if return_x else None,
             selected_y if return_y else None,
         )
+
+
+class _DesignRows(list):
+    """The sampler's archive, with every stored design of shape ``(D,)``.
+
+    Upstream ``paretoflow_sample`` stores ``candidates[index].squeeze()``.
+    With one decision variable that tensor has no dimension, the start designs
+    have shape ``(1,)``, and ``torch.stack`` rejects the mixture.
+    """
+
+    def __init__(self, rows, n_dim):
+        super().__init__(rows)
+        self.n_dim = int(n_dim)
+
+    def __setitem__(self, index, row):
+        design, score = row
+        super().__setitem__(index, (design.reshape(self.n_dim), score))
+
+
+@contextlib.contextmanager
+def keep_design_dimension(flow):
+    """Let upstream ``paretoflow_sample`` run on one decision variable.
+
+    The archive that ``initialize_pareto_set`` returns becomes a
+    ``_DesignRows`` for the duration of the block.  The sampler also squeezes
+    the two stacked archives, which ``_OfficialPoolTaskAdapter.denormalize_x``
+    and ``generate_paretoflow`` reshape to ``(rows, D)``.  With two or more
+    variables and two or more rows none of the three changes a value.
+    """
+
+    initialize = flow.initialize_pareto_set
+
+    def initialize_rows(*args, **kwargs):
+        return _DesignRows(initialize(*args, **kwargs), flow.D)
+
+    flow.initialize_pareto_set = initialize_rows
+    try:
+        yield
+    finally:
+        del flow.initialize_pareto_set
 
 
 def select_solutions(upstream, archive, proxy, output_size, keep_upstream_selection):
@@ -443,7 +484,7 @@ def generate_paretoflow(model, data, config, opt_seed, output_size, task):
     neighborhood_size = int(config["fm_K"])
     if neighborhood_size == 0:
         neighborhood_size = data["y_train"].shape[1] + 1
-    with _quiet():
+    with _quiet(), keep_design_dimension(model.flow):
         archive, _ = model.flow.paretoflow_sample(
             list(model.proxy.models),
             T=int(config["fm_sampling_steps"]),
@@ -459,6 +500,8 @@ def generate_paretoflow(model, data, config, opt_seed, output_size, task):
             adaptive=bool(config["fm_adaptive"]),
             gamma=float(config["fm_gamma"]),
         )
+    # The sampler squeezes the archive that it returns.
+    archive = np.asarray(archive).reshape(-1, adapter.x.shape[1])
     designs = select_solutions(
         upstream, archive, model.proxy, output_size,
         bool(config["keep_upstream_selection"]),

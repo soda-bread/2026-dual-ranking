@@ -113,6 +113,13 @@ What differs from an upstream run, besides the common protocol below:
   logits) and has no decoding for permutations. Here the integer designs are
   modelled as real vectors and the returned designs are decoded by
   `project_discrete_decisions`.
+- **One decision variable.** Upstream's sampler squeezes the designs that it
+  stores and the two archives that it stacks. With one variable (VLMOP1) the
+  stored designs then have two different shapes and `torch.stack` stops with
+  an error. `keep_design_dimension` keeps the stored designs at shape `(D,)`
+  and the runner restores the `(rows, D)` shape of the archives. The upstream
+  file is not edited, and with two or more variables the sampler returns the
+  same archive with and without it.
 - **Bounds inside the sampler.** The pinned upstream revision clips samples
   to the task bounds on the DTLZ and synthetic tasks only; upstream `main`
   clips on every continuous task.

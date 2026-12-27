@@ -10,10 +10,12 @@ from experiments.generative_baseline.paretoflow import (
     FLOW_ARGUMENT_KEYS,
     PROXY_ARGUMENT_KEYS,
     FixedStepLoader,
+    _DesignRows,
     _OfficialPoolTaskAdapter,
     _quiet,
     fit_paretoflow,
     generate_paretoflow,
+    keep_design_dimension,
     select_solutions,
     upstream_modules,
     upstream_steps_per_epoch,
@@ -243,6 +245,97 @@ class ModelSmokeTest(unittest.TestCase):
         self.assertLessEqual(len(generated_x), 4)
         self.assertEqual(generated_y.shape, (len(generated_x), 2))
         self.assertTrue(np.all(np.isfinite(generated_x)))
+
+    def test_one_variable_archive_survives_the_upstream_statements(self):
+        """The statements of upstream ``paretoflow_sample`` that lose the
+        design dimension, on an archive of one-variable designs."""
+
+        import torch
+
+        start = [(torch.tensor([float(i)]), torch.tensor(float("-inf"))) for i in range(4)]
+        candidates = torch.tensor([[10.0], [11.0], [12.0]])
+        index = torch.tensor(1)
+
+        # Without the bridge the stored design has no dimension.
+        pareto_set = list(start)
+        pareto_set[2] = (candidates[index].squeeze(), torch.tensor(0.5))
+        with self.assertRaises(RuntimeError):
+            torch.stack([pareto_set[i][0] for i in range(4)], dim=0)
+
+        pareto_set = _DesignRows(start, 1)
+        pareto_set[2] = (candidates[index].squeeze(), torch.tensor(0.5))
+        self.assertEqual([tuple(row[0].shape) for row in pareto_set], [(1,)] * 4)
+        self.assertEqual(float(pareto_set[2][1]), 0.5)
+        stacked = torch.stack([pareto_set[i][0] for i in range(4)], dim=0).squeeze()
+        self.assertEqual(tuple(stacked.shape), (4,))
+
+        data = {"X_train": np.zeros((6, 1)), "y_train": np.zeros((6, 2))}
+        task = SimpleNamespace(problem=SingleVariableToyProblem())
+        adapter = _OfficialPoolTaskAdapter(
+            task, data, SimpleNamespace(x_scaler=None, y_scaler=None, device="cpu")
+        )
+        restored = adapter.denormalize_x(stacked.cpu().detach().numpy())
+        np.testing.assert_array_equal(restored, [[0.0], [1.0], [11.0], [3.0]])
+
+    def test_shape_bridge_leaves_several_variables_unchanged(self):
+        import torch
+
+        design = torch.tensor([1.0, 2.0, 3.0])
+        rows = _DesignRows([(torch.zeros(3), 0.0)] * 2, 3)
+        rows[1] = (design.squeeze(), 1.0)
+        self.assertTrue(torch.equal(rows[1][0], design))
+
+        adapter = _OfficialPoolTaskAdapter(
+            self.task, self.data, SimpleNamespace(x_scaler=None, y_scaler=None, device="cpu")
+        )
+        several = np.arange(12.0).reshape(4, 3)
+        np.testing.assert_array_equal(adapter.denormalize_x(several), several)
+        # One remaining row: upstream's ``squeeze`` drops the row dimension.
+        np.testing.assert_array_equal(
+            adapter.denormalize_x(several[:1].squeeze()), several[:1]
+        )
+
+    def test_sampling_with_the_shape_bridge_equals_the_upstream_call(self):
+        """With three variables the sampler returns the same archive inside
+        and outside ``keep_design_dimension``."""
+
+        config = paretoflow_config()
+        model = fit_paretoflow(self.data, config, self.proxy, 1, "cpu", OFFICIAL_ROWS)
+        adapter = _OfficialPoolTaskAdapter(self.task, self.data, model.proxy)
+
+        def sample():
+            set_seed(2)
+            with _quiet():
+                archive, _ = model.flow.paretoflow_sample(
+                    list(model.proxy.models),
+                    T=int(config["fm_sampling_steps"]),
+                    O=int(config["fm_O"]),
+                    K=self.data["y_train"].shape[1] + 1,
+                    num_solutions=4,
+                    distance=str(config["fm_distance_metrics"]),
+                    init_method=str(config["fm_init_method"]),
+                    g_t=float(config["fm_gt"]),
+                    task=adapter,
+                    task_name="official-pool",
+                    t_threshold=float(config["fm_threshold"]),
+                    adaptive=bool(config["fm_adaptive"]),
+                    gamma=float(config["fm_gamma"]),
+                )
+            return archive
+
+        upstream_archive = sample()
+        with keep_design_dimension(model.flow):
+            self.assertIsInstance(
+                model.flow.initialize_pareto_set(
+                    2, methods="empty_init"
+                ),
+                _DesignRows,
+            )
+            bridged_archive = sample()
+        # The hook is removed again: the flow model is reused for every seed.
+        self.assertNotIn("initialize_pareto_set", vars(model.flow))
+        self.assertEqual(upstream_archive.shape[1], 3)
+        np.testing.assert_array_equal(bridged_archive, upstream_archive)
 
     def test_paretoflow_training_equals_the_upstream_calls(self):
         """The statements of upstream ``train_proxies``, ``train_flow_matching``
