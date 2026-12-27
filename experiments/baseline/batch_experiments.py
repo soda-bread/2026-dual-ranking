@@ -31,7 +31,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.evolution import polynomial_mutation  # noqa: E402
 from src.metrics import candidate_metric_context as _metric_context  # noqa: E402
-from src.metrics import HV_PERCENTILES, evaluate_final_candidates, mse_or_nan  # noqa: E402
+from src.metrics import HV_PERCENTILES, error_or_nan, evaluate_final_candidates, mse_or_nan  # noqa: E402
 from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS  # noqa: E402
 
 
@@ -925,8 +925,10 @@ def _compute_offline_test_mse(benchmark_problem, config, predict_fn, problem_nam
         config,
         problem_name=problem_name,
     )
-    y_pred = np.asarray(predict_fn(x_test), dtype=float)
-    return mse_or_nan(y_test, y_pred)
+    # An invalid error (NaN) does not stop the run: see ``error_or_nan``.
+    return error_or_nan(
+        lambda: mse_or_nan(y_test, np.asarray(predict_fn(x_test), dtype=float)), "MSEpre"
+    )
 
 
 def print_seed_result(result, seed, elapsed, problem_name, method_name):

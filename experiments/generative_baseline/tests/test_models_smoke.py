@@ -438,6 +438,71 @@ class ModelSmokeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validation_row_count(1, 0.1)
 
+    def test_the_fit_size_is_the_training_split_of_the_proxies(self):
+        import torch
+
+        from experiments.generative_baseline.paretoflow import (
+            proxy_training_rows, upstream_modules,
+        )
+
+        utils = upstream_modules("cpu").utils
+        for rows in (18, 50, 75, 110, 200, 1000):
+            for held_out in (0.1, 0.25):
+                # The split that upstream ``train_proxies`` makes.
+                train_loader, val_loader = utils.get_dataloader(
+                    np.zeros((rows, 3)), np.zeros((rows, 1)),
+                    val_ratio=1 - held_out, batch_size=8,
+                )
+                expected = len(train_loader.dataset)
+                self.assertEqual(expected + len(val_loader.dataset), rows)
+                self.assertEqual(
+                    proxy_training_rows(rows, {"proxies_val_ratio": held_out}), expected
+                )
+        self.assertEqual(proxy_training_rows(50, {"proxies_val_ratio": 0.1}), 45)
+        self.assertTrue(torch.is_tensor(train_loader.dataset[0][0]))
+
+    def test_paretoflow_rows_record_the_training_split_not_n(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from experiments.generative_baseline import core
+
+        # Neither the proxies nor the flow model are fitted on all 24 rows.
+        rows_total = len(self.data["X_train"])
+        model = fit_paretoflow(self.data, paretoflow_config(), self.proxy, 1, "cpu", OFFICIAL_ROWS)
+        self.assertEqual((rows_total, model.fit_size), (24, 18))
+        evaluation = {
+            "candidates": np.zeros((4, 3)), "real_y": np.zeros((4, 2)), "surrogate_y": np.zeros((4, 2)),
+            "MSEsur_real": 0.0, "HVreal": 1.0, "HVreal_75th": 1.0, "HVreal_50th": 1.0,
+            "objective_min": np.zeros(2), "objective_max": np.ones(2), "normalized_ref": np.ones(2),
+        }
+        data = dict(self.data, offline_indices=np.arange(rows_total))
+        for method, fitted, expected in (
+            ("ParetoFlow", model, 18),
+            # PCD is fitted on all rows.
+            ("PCD", SimpleNamespace(), 24),
+        ):
+            with (
+                self.subTest(method=method),
+                tempfile.TemporaryDirectory() as directory,
+                patch.object(core, "load_data", return_value=(self.task, data)),
+                patch.object(core, "_fit", return_value=fitted),
+                patch.object(core, "_proxy_mse", return_value=0.5),
+                patch.object(core, "_generate", return_value=(np.zeros((4, 3)), None)),
+                patch.object(core, "evaluate_candidates", return_value=evaluation),
+            ):
+                rows = core.run_group(
+                    method=method, problem="zdt1", training_size=rows_total, offline_seed=1,
+                    opt_seeds=[1], all_training_sizes=(rows_total,),
+                    subset_cache_dir=Path(directory), output_dir=Path(directory),
+                    output_size=4, method_config={}, proxy_config={}, device_name="cpu",
+                    completed=set(),
+                )
+                self.assertEqual(rows[0]["status"], "success", rows[0]["error_message"])
+                self.assertEqual(rows[0]["fit_size"], expected)
+                self.assertEqual(rows[0]["training_size"], rows_total)
+
     def test_start_designs_follow_the_upstream_selection_and_repeat_small_data(self):
         from src.off_moo_selection import get_N_nondominated_index
 

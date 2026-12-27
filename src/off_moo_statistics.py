@@ -42,6 +42,7 @@ ALL_TASKS = "Avg. Rank"
 OTHER_TASK_TYPE = "Other"
 # ``calculate_mean_std`` returns its two numbers in one string.
 _SEPARATOR = "$\\pm$"
+RANK_FIELDS = ["method", "task_type", "mean_rank", "std_rank", "seeds", "cells", "cells_total"]
 
 
 @lru_cache(maxsize=1)
@@ -102,7 +103,38 @@ def mean_std(values):
     return float(mean), float(std)
 
 
-def average_ranks(seed_tables, task_types, *, larger_is_better=True):
+def complete_cases(seed_tables):
+    """The tables with every task blanked that not all methods have in a seed.
+
+    Upstream ranks a seed on every task among the methods that have a result
+    there, and averages a method's ranks over the tasks it has.  With a
+    missing result the methods are then averaged over different tasks, and
+    on the task that one method misses the others move up: a method that
+    would rank last where it has no result gets a better average, and so do
+    its competitors.  In the tables returned here a task enters a seed's
+    ranking only when every method that takes part has a result on it, so
+    all average ranks of a seed are over the same tasks.  A method takes part
+    when it has a result in any seed (a method without a surrogate has no
+    error to be ranked by).  With complete results the tables are unchanged.
+    """
+
+    tables = {seed: table.astype(float) for seed, table in seed_tables.items()}
+    if not tables:
+        return tables
+    has_result = [table.notna().any(axis=1) for table in tables.values()]
+    taking_part = has_result[0]
+    for flags in has_result[1:]:
+        taking_part = taking_part | flags
+    blanked = {}
+    for seed, table in tables.items():
+        complete = table.loc[taking_part[taking_part].index].notna().all(axis=0)
+        table = table.copy()
+        table.loc[:, ~complete.to_numpy()] = np.nan
+        blanked[seed] = table
+    return blanked
+
+
+def average_ranks(seed_tables, task_types, *, larger_is_better=True, only_complete_cases=False):
     """Upstream average ranks of the methods.
 
     ``seed_tables`` maps every seed to a table of one metric with the methods
@@ -111,8 +143,15 @@ def average_ranks(seed_tables, task_types, *, larger_is_better=True):
     task type.  Returns one row per method and task type, ``ALL_TASKS``
     included: the mean and the standard deviation over the seeds of the
     method's average rank, and the number of seeds that gave it one.
+    ``cells`` counts the (seed, task) pairs on which the method is ranked,
+    of the ``cells_total`` pairs of the task type.
+
+    ``only_complete_cases`` ranks the tables of ``complete_cases``, so that a
+    missing result changes no method's average rank relative to the others.
     """
 
+    if only_complete_cases:
+        seed_tables = complete_cases(seed_tables)
     official = upstream()
     present = set(task_types.values())
     groups = [name for name in official.TASK_SET_PARTITION if name in present]
@@ -132,9 +171,13 @@ def average_ranks(seed_tables, task_types, *, larger_is_better=True):
             ranks[ALL_TASKS] = official.calculate_avg_rank_for_single_df(table)
             seed_ranks[seed] = ranks
     if not seed_ranks:
-        return pd.DataFrame(columns=["method", "task_type", "mean_rank", "std_rank", "seeds"])
+        return pd.DataFrame(columns=RANK_FIELDS)
     text = official.calculate_mean_std(seed_ranks)
     seeds = sum(ranks.notna().astype(int) for ranks in seed_ranks.values())
+    group_tasks = {
+        name: [task for task in task_types if task_types[task] == name] for name in groups
+    }
+    group_tasks[ALL_TASKS] = list(next(iter(seed_tables.values())).columns)
     records = []
     for method in text.index:
         for name in columns:
@@ -143,7 +186,12 @@ def average_ranks(seed_tables, task_types, *, larger_is_better=True):
                 mean, std = (float(part) for part in cell.split(_SEPARATOR))
             else:
                 mean = std = np.nan
-            records.append((method, name, mean, std, int(seeds.at[method, name])))
-    return pd.DataFrame.from_records(
-        records, columns=["method", "task_type", "mean_rank", "std_rank", "seeds"]
-    )
+            tasks = [task for task in group_tasks[name] if task in group_tasks[ALL_TASKS]]
+            cells = sum(
+                int(table.loc[method, tasks].notna().sum()) for table in seed_tables.values()
+            )
+            records.append((
+                method, name, mean, std, int(seeds.at[method, name]),
+                cells, len(tasks) * len(seed_tables),
+            ))
+    return pd.DataFrame.from_records(records, columns=RANK_FIELDS)

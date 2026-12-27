@@ -387,3 +387,9 @@ the decoding of searched logits on the tasks with positions whose values start
 at 1, the fill-up of the initial population on the logits tasks, and the
 clipping of continuous designs before the true evaluation (see the root
 README). Rows of v3 and earlier are treated as incomplete and run again.
+
+Protocol v5 changes the shared evaluator in two ways. A returned solution is
+left out of the hypervolume only when its design or its true objectives are not
+finite, as in the upstream scripts; a non-finite prediction no longer removes
+it, and a non-finite design no longer fails the run. `MSEsur_real` uses the
+predictions at the clipped designs, the ones that are evaluated.

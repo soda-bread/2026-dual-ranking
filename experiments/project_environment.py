@@ -10,7 +10,6 @@ import sys
 from pathlib import Path
 from typing import Iterable
 
-from experiments.method_registry import EBU_ONLY_SORT_METHODS
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -138,10 +137,6 @@ METHOD_MODULES = {
     "PCD": {"PyTorch": "torch"},
     "ParetoFlow": {"PyTorch": "torch"},
 }
-METHOD_MODULES.update({
-    method: METHOD_MODULES[method.rsplit(" + ", 1)[0]]
-    for method in EBU_ONLY_SORT_METHODS
-})
 
 
 def project_python(*, require_exists: bool = True) -> Path:

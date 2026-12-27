@@ -14,7 +14,6 @@ if str(REPO_ROOT) not in sys.path:
 from experiments.run_all_methods import (  # noqa: E402
     DR_METHODS,
     EBU_DR_METHODS,
-    EBU_ONLY_SORT_METHODS,
     NORMAL_METHODS,
     OPTIONAL_PRIMARY_METHODS,
     PRIMARY_EXPERIMENT_METHODS,
@@ -29,7 +28,6 @@ def main(argv=None):
             ("normal", NORMAL_METHODS),
             ("dr", DR_METHODS),
             ("ebu_dr", EBU_DR_METHODS),
-            ("ebu_only_sort", EBU_ONLY_SORT_METHODS),
         ):
             print(f"{category} ({len(methods)}):")
             for method in methods:

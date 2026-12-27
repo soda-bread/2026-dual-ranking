@@ -60,8 +60,8 @@ TRAIN_SIZES = (50, 100, 200, 400, 1000)
 LHS_SEEDS = tuple(range(1, 11))
 OPT_SEEDS = tuple(range(1, 11))
 TEST_SIZE = 100
-LHS_PROTOCOL_VERSION = "lhs_full_offline_native_quantile_v6"
-OFFICIAL_PROTOCOL_VERSION = "official_pool_full_offline_native_quantile_v11"
+LHS_PROTOCOL_VERSION = "lhs_full_offline_native_quantile_v7"
+OFFICIAL_PROTOCOL_VERSION = "official_pool_full_offline_native_quantile_v12"
 PYMOO_MUTATION_PROTOCOL_VERSION = "pm_individual1_variable1overd_v1"
 RANK_AND_CROWD_PROTOCOL_VERSION = "shared_rank_crowd_break_v2"
 SMS_EMOA_SURVIVAL_PROTOCOL_VERSION = "sms_emoa_merged_pool_hv_v1"
@@ -69,7 +69,7 @@ EBU_DR_PROTOCOL_VERSION = "ebu_dr_three_regime_v2"
 BNN_TRAINING_PROTOCOL_VERSION = "bnn_kfold_steps_v1"
 BNN_OOF_PROTOCOL_VERSION = "bnn_oof_inner_validation_v1"
 PRIMARY_RUN_PROTOCOL_VERSION = "primary_candidate_metrics_v1"
-EBU_CATEGORIES = {"ebu_dr", "ebu_only_sort"}
+EBU_CATEGORIES = {"ebu_dr"}
 PRIMARY_CATEGORIES = {"normal", "dr"} | EBU_CATEGORIES
 QR_MAX_OPTIMIZATION_WORKERS = 40
 
@@ -155,8 +155,6 @@ def current_protocol_version(dataset_source, method=None, problem=None, *, metho
                 f"{version}+{EBU_DR_PROTOCOL_VERSION}"
                 f"+cfg-{configuration_hash[:12]}"
             )
-            if spec.category == "ebu_only_sort":
-                version = f"{version}+ebu_only_sort_v1"
         if spec is not None and spec.family == "bnn":
             bnn_configuration = dict(settings.get("bnn") or {})
             configuration_hash = hashlib.sha256(
@@ -1031,9 +1029,12 @@ def _prepare_predictor_group(
 
     # MSEpre: the error of the trained surrogate on the test pool.  The
     # variants of one surrogate family share the model and this value.
-    mse_pre = float(compute_surrogate_test_mse(
+    # An invalid error (NaN) does not stop the run: see ``error_or_nan``.
+    from src.metrics import error_or_nan
+
+    mse_pre = error_or_nan(lambda: compute_surrogate_test_mse(
         problem, problem_name, pair[0], pair[1], use_surrogate,
-        data["X_test"], data["y_test"], models=pair))
+        data["X_test"], data["y_test"], models=pair), "MSEpre")
     objective_values = data.get("metric_reference_values", data["y_train"])
     hv, obj_min, obj_max = candidate_metric_context(
         problem_name, problem, objective_values,
@@ -1183,18 +1184,16 @@ def _run_prepared_predictor_method(
             detail = results["run_details"][0]
             no_feasible = bool(detail.get("no_feasible_solution"))
             hv_percentiles = _hv_percentile_fields(detail)
-            required_metrics = (
-                detail["mse_sur_real"],
-                detail["hv_real"],
-                *hv_percentiles.values(),
+            # A run succeeds when its hypervolume is valid.  The errors of
+            # the surrogate are judged apart and may be NaN in a success.
+            metrics_finite = all(
+                np.isfinite(float(value))
+                for value in (detail["hv_real"], *hv_percentiles.values())
             )
-            if mse_pre is not None:
-                required_metrics = (mse_pre, *required_metrics)
-            metrics_finite = all(np.isfinite(float(value)) for value in required_metrics)
             failed_reason = (
                 str(detail.get("no_feasible_reason") or "no feasible final solution")
                 if no_feasible
-                else "non-finite required evaluation metric"
+                else "non-finite hypervolume"
             )
             if metrics_finite and not no_feasible:
                 row["candidate_file"] = _save_candidate_archive(
@@ -1729,28 +1728,21 @@ def _run_baseline_group(
             })
         else:
             hv_percentiles = _hv_percentile_fields(detail)
-            required_metrics = (
-                detail.get("offline_test_mse"),
-                detail.get("mse_sur_real"),
-                detail.get("hv_real"),
-                *hv_percentiles.values(),
-            )
+            # As for the primary methods: the hypervolume decides the success.
             metrics_finite = all(
                 value is not None and np.isfinite(float(value))
-                for value in required_metrics
+                for value in (detail.get("hv_real"), *hv_percentiles.values())
             )
             row.update({
-                "MSEpre": float(detail["offline_test_mse"]),
-                "MSEsur_real": float(detail["mse_sur_real"]),
+                "MSEpre": _float_or_nan(detail.get("offline_test_mse")),
+                "MSEsur_real": _float_or_nan(detail.get("mse_sur_real")),
                 "HVreal": float(detail["hv_real"]),
                 **hv_percentiles,
                 "number_of_feasible_solutions": int(detail["solution_count"]),
                 "runtime_optimization": float(detail["time"]),
                 "generation_metrics": history_to_json(detail.get("generation_metrics")),
                 "status": "success" if metrics_finite else "failed",
-                "error_message": (
-                    "" if metrics_finite else "non-finite required evaluation metric"
-                ),
+                "error_message": "" if metrics_finite else "non-finite hypervolume",
             })
             if metrics_finite and "candidate_arrays" in detail:
                 row["candidate_file"] = _save_candidate_archive(
@@ -1923,11 +1915,24 @@ def cleanup_model_storage(model_objects) -> None:
             finalizer()
 
 
+def _float_or_nan(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
 def valid_success(row: dict) -> bool:
+    """A saved run with a valid hypervolume.
+
+    The errors of the surrogate (``MSEpre``, ``MSEsur_real``) are judged
+    apart: a run whose error is NaN keeps its hypervolume, counts for the
+    hypervolume statistics and ranks, and is not run again.
+    """
     if row.get("status") != "success":
         return False
     try:
-        names = ("MSEpre", "MSEsur_real", "HVreal", "HVreal_75th", "HVreal_50th")
+        names = ("HVreal", "HVreal_75th", "HVreal_50th")
         return all(np.isfinite(float(row[name])) for name in names)
     except (KeyError, TypeError, ValueError):
         return False

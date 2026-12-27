@@ -19,7 +19,6 @@ from pymoo.util.misc import from_dict
 from src.survival import (
     Survival_dr,
     Survival_eb_shrinkage,
-    Survival_ebu_only_sort,
     Survival_nsga3_ebu,
     Survival_sms_emoa,
     Survival_standard,
@@ -70,11 +69,7 @@ def make_survival(
         return Survival_dr(
             alphas=[gaussian_upper_scale(beta)] * int(n_obj)
         )
-    ebu_survival_types = {
-        "ebu_dr": Survival_eb_shrinkage,
-        "ebu_only_sort": Survival_ebu_only_sort,
-    }
-    if method not in ebu_survival_types:
+    if method != "ebu_dr":
         raise ValueError(f"Unknown primary survival method: {method}")
     if model_factory is None or X is None or y is None:
         raise ValueError(f"{method} requires model_factory, X, and y.")
@@ -99,7 +94,7 @@ def make_survival(
             np.asarray(eb_params[name])
             for name in ("m", "tau2", "c", "slope", "s2max", "signal")
         )
-    survival = ebu_survival_types[method](m, tau2, c, s2max, signal)
+    survival = Survival_eb_shrinkage(m, tau2, c, s2max, signal)
     survival.eb_params = {
         "m": np.asarray(m, dtype=float),
         "tau2": np.asarray(tau2, dtype=float),
@@ -729,9 +724,12 @@ def run_experiment(
 
         def score_population(members):
             """True-objective metrics of decisions, with the surrogate error at them."""
-            predicted = benchmark_problem_GPR.evaluate(members, return_values_of=["F"])
+            # The surrogate predicts at the designs that are evaluated.
             return evaluate_final_candidates(
-                problem, members, (hv, obj_min, obj_max), surrogate_y=predicted,
+                problem, members, (hv, obj_min, obj_max),
+                surrogate_predict=lambda designs: benchmark_problem_GPR.evaluate(
+                    designs, return_values_of=["F"]
+                ),
             )
 
         no_feasible_solution = False

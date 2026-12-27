@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import tempfile
 import unittest
@@ -13,14 +15,16 @@ import pandas as pd
 from pymoo.core.population import Population
 from pymoo.core.problem import Problem
 from pymoo.algorithms.moo.nsga2 import NSGA2
+from pymoo.indicators.hv import HV
 from pymoo.optimize import minimize
 
 from experiments.method_registry import MethodSpec
 from experiments.sample_size_common import _cached_ebu_survival
+from src.experiment import run_experiment
 from src.models import qr_prediction_mean_std
+from src.opt_problem import build_problem
 from src.survival import (
     Survival_eb_shrinkage,
-    Survival_ebu_only_sort,
     Survival_standard,
 )
 from src.uncertainty import _positive_part, cv_oof_predictions, eb_shrinkage_params
@@ -290,16 +294,58 @@ class EBUCacheTests(unittest.TestCase):
                 _cached_ebu_survival(directory, spec, data, "zdt1", 20, 3)
                 first_count = _LinearUncertaintyModel.fit_count
                 _cached_ebu_survival(directory, spec, data, "zdt1", 20, 3)
-                sorting_only, _ = _cached_ebu_survival(
-                    directory,
-                    MethodSpec("test EBU-only-ori-sorting", "gpr_rbf", "ebu_only_sort"),
-                    data, "zdt1", 20, 3,
-                )
-                self.assertIsInstance(sorting_only, Survival_ebu_only_sort)
                 # The calibration is kept as a cache only; no parameter table is written.
                 self.assertEqual(os.listdir(directory), ["ebu_dr_cache"])
         self.assertEqual(first_count, 10)
         self.assertEqual(_LinearUncertaintyModel.fit_count, first_count)
+
+
+class _OffsetModel:
+    """Predicts the true objective plus one, with an uncertainty that varies."""
+
+    def __init__(self, problem, objective):
+        self.problem = problem
+        self.objective = objective
+
+    def predict(self, X):
+        mean = self.problem.evaluate(X)[:, self.objective] + 1.0
+        return mean, 0.2 + X[:, 0]
+
+    def predict_distribution(self, X):
+        mean, std = self.predict(X)
+        return mean, std, mean + std, mean + 1.3 * std, mean + 1.6 * std
+
+
+class EBURunnerTests(unittest.TestCase):
+    def test_runner_records_the_surrogate_error_with_the_same_budget(self):
+        real = build_problem("zdt1", n_var=5)
+        models = tuple(_OffsetModel(real, objective) for objective in range(2))
+        survival = Survival_eb_shrinkage(
+            m=[10.0, 10.0], tau2=[1.0, 1.0], c=[2.0, 2.0],
+            s2max=[4.0, 4.0], signal=[True, True],
+        )
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            result = run_experiment(
+                problem=real, problem_name="zdt1", n_gen=3, pop_size=12,
+                use_surrogate="GPR_uncertainty", model_f1=models[0],
+                model_f2=models[1], models=models, survival_function=survival,
+                obj_min=np.zeros(2), obj_max=np.array([2.0, 12.0]),
+                hv=HV(ref_point=np.array([1.1, 1.1])), use_callback=False,
+                seeds=[1], print_normalization_info=False, plot_seed_objectives=False,
+                final_output_size=12, return_candidate_arrays=True, report_test_mse=False,
+            )
+        detail = result["run_details"][0]
+        self.assertNotIn("mse_test", detail)
+        self.assertNotIn("MSE_test:", output.getvalue())
+        # The recorded error is that of the surrogate predictions, not of the
+        # adjusted objectives that the ranking also uses.
+        self.assertAlmostEqual(detail["mse_sur_real"], 1.0)
+        self.assertEqual(detail["surrogate_evaluation_count"], 36)
+        self.assertEqual(detail["submitted_solution_count"], 12)
+        self.assertTrue(np.isfinite(detail["hv_real"]))
+        arrays = detail["candidate_arrays"]
+        np.testing.assert_allclose(arrays["F_real"], real.evaluate(arrays["X"]))
+        self.assertAlmostEqual(float(np.mean((arrays["F_real"] - arrays["F_surrogate"]) ** 2)), 1.0)
 
 
 if __name__ == "__main__":

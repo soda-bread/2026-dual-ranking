@@ -151,11 +151,24 @@ class FixedStepLoader:
         return itertools.islice(self._batches, self.steps)
 
 
+def proxy_training_rows(row_count, proxy_config):
+    """Rows that train a proxy.
+
+    Upstream ``get_dataloader`` splits ``int(val_ratio * rows)`` rows off at
+    random for training and validates on the rest; ``train_proxies`` passes
+    ``val_ratio = 1 - proxies_val_ratio``.
+    """
+
+    return int((1 - float(proxy_config["proxies_val_ratio"])) * int(row_count))
+
+
 class ParetoFlowModel:
-    def __init__(self, flow, proxy, device, validation_nll, steps_per_epoch):
+    def __init__(self, flow, proxy, device, validation_nll, steps_per_epoch, fit_size=None):
         self.flow = flow
         self.proxy = proxy
         self.device = device
+        # Rows that trained the proxies; the result row records them.
+        self.fit_size = None if fit_size is None else int(fit_size)
         self.validation_loss_history = tuple(float(v) for v in validation_nll)
         self.epochs_trained = len(self.validation_loss_history)
         self.steps_per_epoch = int(steps_per_epoch)
@@ -322,7 +335,12 @@ def fit_paretoflow(data, config, proxy_config, model_seed, device, official_rows
         device=device,
         joint=False,
     )
-    return ParetoFlowModel(flow, proxy, device, nll_val, steps_per_epoch)
+    # The proxies train on a random 90% of the rows and the flow model on
+    # the rows before the last 10%; neither is fitted on all N rows.
+    return ParetoFlowModel(
+        flow, proxy, device, nll_val, steps_per_epoch,
+        fit_size=proxy_training_rows(len(X), proxy_config),
+    )
 
 
 class _OfficialPoolTaskAdapter:

@@ -866,8 +866,10 @@ def evaluate_candidates(
     metrics = candidate_metric_context(
         problem_name, task.problem, data["metric_reference_values"],
     )
+    # The predictor is asked at the designs that are evaluated: the clamped
+    # ones, without the rows that upstream drops for a non-finite design.
     evaluation = evaluate_final_candidates(
-        task.problem, candidates, metrics, surrogate_y=predictor.predict(candidates),
+        task.problem, candidates, metrics, surrogate_predict=predictor.predict,
     )
     if not len(evaluation["candidates"]):
         raise RuntimeError("No finite feasible candidates remained after true evaluation.")
@@ -900,10 +902,12 @@ def _generation_metrics(generation_designs, evaluate, final_generation, final_ev
 
 
 def test_mse(predictor, data: dict[str, np.ndarray]) -> float:
-    from src.metrics import mse_or_nan
+    from src.metrics import error_or_nan, mse_or_nan
 
-    prediction = predictor.predict(data["X_test"])
-    return mse_or_nan(data["y_test"], prediction)
+    # An invalid error (NaN) does not stop the run: see ``error_or_nan``.
+    return error_or_nan(
+        lambda: mse_or_nan(data["y_test"], predictor.predict(data["X_test"])), "MSEpre"
+    )
 
 
 def result_key(row: dict[str, Any]) -> tuple[Any, ...]:

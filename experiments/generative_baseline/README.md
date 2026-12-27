@@ -74,6 +74,12 @@ What differs from an upstream run, besides the common protocol below:
 - **Validation rows of the flow model.** Upstream holds out the last 1,000
   rows of its dataset. The offline datasets here hold 50 to 1,000 rows, so
   the last 10% of the `N` rows are held out (`validation_fraction`).
+- **`fit_size` of a ParetoFlow row.** Neither model is fitted on all `N`
+  rows: each proxy trains on a random `int(0.9 * N)` rows (upstream
+  `get_dataloader` with `proxies_val_ratio`) and the flow model on the rows
+  before its validation rows. The result row records the training rows of
+  the proxies in `fit_size` (45 at `N = 50`), next to `training_size = N`.
+  A PCD row has `fit_size = N`; PCD holds no row out.
 - **Passes per epoch.** Upstream's epoch is one pass over its dataset without
   the validation rows: `ceil((rows - 1000) / 128)` optimizer steps. That is
   461 steps for the 60,000-row datasets, 368 for ZINC, 344 for Bi-CVRP, 321

@@ -125,7 +125,10 @@ Metrics are then computed as:
 
 - `MSEpre`: MSE of the surrogate on the test pool of the task, recorded for
   every method that has a surrogate.
-- `MSEsur_real`: MSE between `obj` and `f_real`.
+- `MSEsur_real`: MSE between `obj` and `f_real`. Both belong to the same
+  designs: the surrogate predicts at the designs that are evaluated, after the
+  clipping described below. The error is taken over the solutions with a
+  finite prediction.
 - `HVreal`: hypervolume of the true objectives of all returned solutions (the
   100th percentile of Off-MOO-Bench).
 - `HVreal_75th`, `HVreal_50th`: hypervolume of what is left after the best 25%
@@ -153,6 +156,12 @@ clipped to the problem bounds `[xl, xu]`, as `Task.predict` of Off-MOO-Bench
 does since upstream commit `64773b5` (`src.metrics.clip_continuous_designs`;
 the submodule is pinned before that commit). The designs of the discrete tasks
 are evaluated as they are, as upstream does. Objective values are not clipped.
+
+A returned solution is left out of the hypervolume exactly when the upstream
+experiment scripts leave it out (their `visible_masks`): when its design or its
+true objective vector holds a NaN or an infinity. Nothing else removes a
+solution, so the hypervolume does not depend on the predictions of the
+surrogate.
 
 For the 75th and 50th percentile, the best solutions are chosen with the
 NSGA-II selection: whole non-dominated fronts in order, then the largest
@@ -206,8 +215,7 @@ seed, selected-row hash, protocol, and EBU-DR configuration, so the
 50/100/200/400/1000 experiments cannot reuse parameters from another dataset
 size or subset. The cache is `ebu_dr_cache/` in the output directory.
 
-The categories share one final surrogate per offline-data cell. EBU-DR and its
-sorting ablation `EBU-only-ori-sorting` share the calibration cache.
+The categories share one final surrogate per offline-data cell.
 
 The GPR, QR, and BNN methods train one final surrogate per objective using
 100% of the selected offline dataset. BNN first uses deterministic five-fold
@@ -270,7 +278,7 @@ to change problem names, seeds, population size, generations, or sample sizes.
 
 The active suite is split into two fixed experiment entries. The primary
 entry runs six methods by default: `normal` and `dr` with GPR-RBF, GPR-Matern
-and QR. EBU-DR (`ebu_dr`), its sorting ablation (`ebu_only_sort`) and every BNN
+and QR. EBU-DR (`ebu_dr`) and every BNN
 method are registered but not part of the default run; select them with
 `--methods`, for example `--methods "GPR-RBF + NSGA-II + EBU-DR"` or
 `--methods "BNN + NSGA-II,BNN + NSGA-II + DR"`.
@@ -304,7 +312,7 @@ results/results_<method>.csv        one row per run, one file per method
 candidates/<method>/*.npz           final solutions of every successful run
 logs/*.log                          worker logs
 summary/                            tables and figures of the summary script
-ebu_dr_cache/                       EBU calibration cache (when an EBU method runs)
+ebu_dr_cache/                       EBU-DR calibration cache (when EBU-DR runs)
 experiment_manifest.json            settings of the primary entry
 experiment_manifest_baselines.json  settings of the classical baselines
 ```

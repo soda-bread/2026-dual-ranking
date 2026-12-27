@@ -1,6 +1,6 @@
 """Protocol-compatible PCD and ParetoFlow experiment adapters."""
 
 BASELINE_NAMES = ("PCD", "ParetoFlow")
-PROTOCOL_VERSION = "generative_baselines_official_pool_v2"
+PROTOCOL_VERSION = "generative_baselines_official_pool_v3"
 
 __all__ = ["BASELINE_NAMES", "PROTOCOL_VERSION"]

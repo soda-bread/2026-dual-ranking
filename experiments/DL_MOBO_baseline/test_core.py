@@ -6,6 +6,7 @@ import ast
 import csv
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -119,19 +120,27 @@ class SharedEvaluationTests(unittest.TestCase):
         self.assertNotIn("HVsur", paired)
         self.assertFalse([name for name in paired if "IGD" in name])
         np.testing.assert_allclose(paired["normalized_ref"], [2.2, 2.2])
-        np.testing.assert_array_equal(paired["candidates"], candidates[:1])
-        np.testing.assert_array_equal(paired["real_y"], truth[:1])
-        np.testing.assert_array_equal(paired["surrogate_y"], prediction[:1])
-        self.assertEqual(paired["HVreal"], score_objectives(truth[:1], hv, lower, upper))
-        self.assertAlmostEqual(paired["HVreal"], (2.2 - .1 / 4) * (2.2 - .9 / 4))
-        # One surviving row: a quarter or a half of it rounds down to nothing removed.
-        self.assertEqual((paired["HVreal_75th"], paired["HVreal_50th"]), (paired["HVreal"],) * 2)
+        # The upstream filter: a row goes when its design or its true
+        # objectives are not finite.  The flag of the Molecule oracle and a
+        # missing prediction remove nothing.
+        np.testing.assert_array_equal(paired["candidates"], candidates[:3])
+        np.testing.assert_array_equal(paired["real_y"], truth[:3])
+        np.testing.assert_array_equal(paired["surrogate_y"], prediction[:3])
+        self.assertEqual(paired["HVreal"], score_objectives(truth[:3], hv, lower, upper))
+        self.assertAlmostEqual(
+            paired["HVreal"],
+            (2.2 - .1 / 4) * (2.2 - .9 / 4) + (2.2 - .2 / 4) * .1 / 4 + (2.2 - .3 / 4) * .1 / 4,
+        )
+        # The hypervolume is the same with and without a surrogate.
+        for name in ("HVreal", "HVreal_75th", "HVreal_50th"):
+            self.assertEqual(paired[name], true_only[name])
         self.assertEqual(true_only["HVreal_75th"], true_only["HVreal"])
         self.assertLess(true_only["HVreal_50th"], true_only["HVreal"])
+        # The error is taken over the rows with a finite prediction.
         self.assertAlmostEqual(paired["MSEsur_real"], .01)
-        np.testing.assert_array_equal(true_only["candidates"], candidates[:2])
+        np.testing.assert_array_equal(true_only["candidates"], candidates[:3])
         self.assertIsNone(true_only["surrogate_y"])
-        self.assertTrue(np.isfinite(true_only["HVreal"]))
+        self.assertTrue(np.isnan(true_only["MSEsur_real"]))
 
     def test_baseline_loaders_reuse_the_configured_re22_task(self):
         from experiments.DL_MOBO_baseline import core
@@ -153,7 +162,7 @@ class SharedEvaluationTests(unittest.TestCase):
         self.assertTrue(core.current_protocol_version("MOBO-Vallina", "re22").endswith("_v2"))
         self.assertTrue(common.current_protocol_version("re22").endswith("_v2"))
 
-    def test_all_test_mse_paths_require_complete_finite_predictions(self):
+    def test_all_test_mse_paths_give_nan_for_incomplete_predictions(self):
         from experiments.DL_MOBO_baseline.core import test_mse
         from experiments.baseline.batch_experiments import _compute_offline_test_mse
         from experiments.generative_baseline.core import _proxy_mse
@@ -177,8 +186,10 @@ class SharedEvaluationTests(unittest.TestCase):
                     if np.isfinite(prediction).all():
                         self.assertEqual(calculate(), 4.5)
                     else:
-                        with self.assertRaisesRegex(ValueError, "NaN"):
-                            calculate()
+                        # An invalid error: NaN, and the run goes on.
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore")
+                            self.assertTrue(np.isnan(calculate()))
 
 
 class GenerationMetricsTests(unittest.TestCase):
@@ -239,7 +250,7 @@ class StandardizerTests(unittest.TestCase):
 class UpstreamCompatibilityTests(unittest.TestCase):
     def test_default_budget_matches_shared_comparison_protocol(self):
         config = load_config(Path(__file__).with_name("config.yaml"))
-        self.assertEqual(PROTOCOL_VERSION, "off_moo_dl_baselines_official_pool_v4")
+        self.assertEqual(PROTOCOL_VERSION, "off_moo_dl_baselines_official_pool_v5")
         self.assertEqual(config["optimizer"], {"n_gen": 100, "pop_size": 100})
 
     def test_upstream_settings_except_com_data_selection(self):

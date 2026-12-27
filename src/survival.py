@@ -239,13 +239,6 @@ class Survival_eb_shrinkage(Survival):
         )
 
 
-class Survival_ebu_only_sort(Survival_eb_shrinkage):
-    """Sort on EBU-adjusted objectives while retaining raw F in the population."""
-
-    def _ranking_objectives(self, F, adjusted):
-        return adjusted
-
-
 class Survival_nsga3_ebu(ReferenceDirectionSurvival):
     """Use hybrid ranks and NSGA-III's original-objective reference directions."""
 

@@ -467,7 +467,7 @@ def build_execution_stages(args, payloads):
     }
     stages = []
     seen = set()
-    category_order = {"normal": 0, "dr": 1, "ebu_dr": 2, "ebu_only_sort": 3}
+    category_order = {"normal": 0, "dr": 1, "ebu_dr": 2}
     for method in args.methods:
         spec = METHOD_REGISTRY[method]
         is_primary = spec.category in category_order
@@ -631,14 +631,12 @@ def _execute_primary_family(payload, paired_resume=False):
     initialize_worker_threads(fit_threads)
     configure_method_settings(root_config)
     method_label = " -> ".join(method for method, _ in method_opt_seeds)
-    categories = {METHOD_REGISTRY[method].category for method, _ in method_opt_seeds}
-    ebu_suffix = "_ebu_only_sort" if "ebu_only_sort" in categories else ""
     log_path = group_log_path(
         output_dir,
         problem,
         size,
         lhs_seed,
-        f"{family}_shared_normal_dr_ebu_dr{ebu_suffix}",
+        f"{family}_shared_normal_dr_ebu_dr",
     )
     with redirect_process_output(log_path) as log_handle:
         print(

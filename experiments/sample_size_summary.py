@@ -26,13 +26,15 @@ RANK_SETTING_KEYS = ["dataset_source", "configured_n_gen", "configured_pop_size"
 PROBLEM_KEYS = [*RANK_SETTING_KEYS[:-1], "problem", "method", "training_size"]
 # One run.  The benchmark's tables call it a seed.
 RUN_KEYS = ["lhs_seed", "opt_seed"]
+# A method enters the tables of one setting with one configuration.
+CONFIGURATION_KEYS = ["dataset_source", "configured_n_gen", "configured_pop_size", "method"]
 STATISTICS_COLUMNS = [
     *PROBLEM_KEYS, "task_type", "protocol_version", "result_source",
     "metric", "runs", "mean", "std",
 ]
 RANK_COLUMNS = [
     *RANK_SETTING_KEYS, "metric", "method", "task_type",
-    "mean_rank", "std_rank", "seeds",
+    "mean_rank", "std_rank", "seeds", "cells", "cells_total",
 ]
 EXPERIMENTS_DIR = Path(__file__).resolve().parent
 if str(EXPERIMENTS_DIR.parent) not in sys.path:
@@ -157,6 +159,34 @@ def read_result_frame(path, method_settings=None):
     return frame
 
 
+def split_superseded_configurations(rows, source_file):
+    """Rows of the configuration in use, and the rows of the ones it replaced.
+
+    The neural and the generative baselines record a hash of their settings
+    next to the protocol.  A run with other settings appends its rows under
+    the same method name and protocol, and a mean over both describes
+    neither.  Result files are append-only, so the configuration of the last
+    row of a method is the one in use.  Rows of an earlier configuration are
+    returned apart, also where the later one has no result for their run.
+
+    ``source_file`` numbers the file of every row.  Two files that end with
+    different configurations of one method have no order, which is an error.
+    """
+
+    files = source_file.loc[rows.index].rename("source_file")
+    last = rows.groupby([*CONFIGURATION_KEYS, files], sort=False)["configuration_hash"].last()
+    choices = last.groupby(level=CONFIGURATION_KEYS).nunique()
+    if choices.gt(1).any():
+        methods = sorted({str(key[-1]) for key in choices.index[choices.gt(1)]})
+        raise ValueError(
+            "Result files end with different configurations of "
+            f"{', '.join(methods)}. Summarize them separately."
+        )
+    in_use = rows.groupby(CONFIGURATION_KEYS, sort=False)["configuration_hash"].transform("last")
+    superseded = rows["configuration_hash"] != in_use
+    return rows.loc[~superseded].copy(), rows.loc[superseded].copy()
+
+
 def generation_curves(successful):
     """Recorded generation metrics, averaged per method, problem and training size.
 
@@ -216,7 +246,7 @@ def metric_statistics(successful, metrics):
     return pd.DataFrame.from_records(records, columns=STATISTICS_COLUMNS)
 
 
-def metric_average_ranks(successful, metrics):
+def metric_average_ranks(successful, metrics, *, only_complete_cases=True):
     """Rank of every method: mean and Std over the runs of its average rank.
 
     The methods are ranked on each problem within one run.  The ranks are
@@ -224,6 +254,14 @@ def metric_average_ranks(successful, metrics):
     mean and the standard deviation of these averages over the runs are
     reported.  The hypervolumes rank the larger value first and the errors the
     smaller one.
+
+    Every metric is ranked by its own values: a run without a finite error
+    is missing from the ranks of that error and keeps its hypervolume rank.
+    A problem enters the ranking of a run only when every method that has
+    the metric has a result on it in that run (``only_complete_cases``), so a
+    failed or unfinished run moves no method up or down; ``cells`` of
+    ``cells_total`` (run, problem) pairs were used.  ``False`` ranks every
+    run on the problems it has, as the upstream script does.
     """
     from src.off_moo_statistics import average_ranks, task_type
 
@@ -240,7 +278,8 @@ def metric_average_ranks(successful, metrics):
                 for seed, rows in valid.groupby(RUN_KEYS)
             }
             ranks = average_ranks(
-                seed_tables, task_types, larger_is_better=metric in HV_METRICS
+                seed_tables, task_types, larger_is_better=metric in HV_METRICS,
+                only_complete_cases=only_complete_cases,
             )
             ranks = ranks.loc[ranks["seeds"] > 0].copy()
             ranks.insert(0, "metric", metric)
@@ -255,11 +294,16 @@ def metric_average_ranks(successful, metrics):
 def summarize(
     input_dir: Path | list[Path], output_dir: Path, *,
     write_plots=True, method_settings=None, diagnostics_only=False,
+    only_complete_cases=True,
 ):
     paths = result_paths(input_dir)
     if not paths:
         raise FileNotFoundError(f"No experiment result CSV files under {input_dir}")
-    raw = pd.concat((read_result_frame(path, method_settings) for path in paths), ignore_index=True)
+    frames = [read_result_frame(path, method_settings) for path in paths]
+    raw = pd.concat(frames, ignore_index=True)
+    source_file = pd.Series(
+        np.repeat(np.arange(len(frames)), [len(frame) for frame in frames]), index=raw.index,
+    )
     if "protocol_version" not in raw.columns:
         raw["protocol_version"] = "unversioned"
     else:
@@ -300,29 +344,48 @@ def summarize(
             for row in mixed.itertuples()
         )
         warnings.warn(
-            "Multiple protocol/configuration identities were found; stale rows "
-            f"will not be mixed silently: {details}",
+            "Multiple protocol/configuration identities were found; only the "
+            f"current protocol and the configuration in use are summarized: {details}",
             RuntimeWarning,
         )
+
+    from experiments.method_registry import REMOVED_METHODS
 
     known_protocol = raw["expected_protocol_version"].notna()
     stale_protocol = known_protocol & (
         raw["protocol_version"].astype(str)
         != raw["expected_protocol_version"].astype(str)
     )
-    stale = raw[stale_protocol].copy()
-    raw = raw[~stale_protocol].copy()
-    if not stale.empty:
+    # Old rows of a method that the repository no longer has take no part in
+    # any statistic, and do not shift the ranks of the other methods.
+    removed_method = raw["method"].isin(REMOVED_METHODS)
+    stale = raw[stale_protocol | removed_method].copy()
+    if stale_protocol.any():
         warnings.warn(
-            f"Excluded {len(stale)} rows whose protocol_version is not current. "
+            f"Excluded {int(stale_protocol.sum())} rows whose protocol_version is not current. "
             "See stale_protocol_rows.csv.",
             RuntimeWarning,
         )
+    if removed_method.any():
+        names = ", ".join(sorted(raw.loc[removed_method, "method"].unique()))
+        warnings.warn(
+            f"Excluded {int(removed_method.sum())} rows of methods that were removed "
+            f"from the repository ({names}). See stale_protocol_rows.csv.",
+            RuntimeWarning,
+        )
+    raw = raw[~(stale_protocol | removed_method)].copy()
     protocol_counts = raw.groupby(PROBLEM_KEYS)["protocol_version"].nunique()
     if protocol_counts.gt(1).any():
         raise ValueError("Multiple active protocols for one method and task. Summarize separately or pass --config.")
-    # Result files are append-only. The last row is the active configuration
-    # for a method/run key, so stale protocol/configuration rows are not mixed.
+    # No statistic mixes two configurations of a method.
+    raw, superseded = split_superseded_configurations(raw, source_file)
+    if not superseded.empty:
+        warnings.warn(
+            f"Excluded {len(superseded)} rows of a configuration that a later run "
+            "of the same method replaced. See superseded_configuration_rows.csv.",
+            RuntimeWarning,
+        )
+    # Result files are append-only, so the last row of a run is its result.
     latest = raw.drop_duplicates([*PROBLEM_KEYS, "lhs_seed", "opt_seed"], keep="last")
     successful = latest[latest["status"] == "success"].copy()
     failed = latest[latest["status"] != "success"].copy()
@@ -331,6 +394,7 @@ def summarize(
     csv_output_dir.mkdir(parents=True, exist_ok=True)
     protocol_inventory.to_csv(csv_output_dir / "protocol_inventory.csv", index=False)
     stale.to_csv(csv_output_dir / "stale_protocol_rows.csv", index=False)
+    superseded.to_csv(csv_output_dir / "superseded_configuration_rows.csv", index=False)
     failed.to_csv(csv_output_dir / "failed_runs.csv", index=False)
     if diagnostics_only:
         return
@@ -350,8 +414,39 @@ def summarize(
     if not curves.empty:
         curves.to_csv(csv_output_dir / "generation_curves.csv", index=False)
 
+    # The hypervolume and the errors are valid or not each on their own.
+    for metric in metrics:
+        if metric in HV_METRICS:
+            continue
+        finite = np.isfinite(successful[metric])
+        has_metric = successful["method"].isin(successful.loc[finite, "method"].unique())
+        without = int((has_metric & ~finite).sum())
+        if without:
+            warnings.warn(
+                f"{without} successful runs have no finite {metric}. They count for "
+                f"the hypervolume and are left out of the {metric} statistics only.",
+                RuntimeWarning,
+            )
+
     problem_summary = metric_statistics(successful, metrics)
-    average_ranks = metric_average_ranks(successful, metrics)
+    average_ranks = metric_average_ranks(
+        successful, metrics, only_complete_cases=only_complete_cases,
+    )
+    left_out = average_ranks.loc[
+        (average_ranks["task_type"] == _all_tasks()) & (average_ranks["metric"] == "HVreal")
+    ]
+    left_out = left_out.loc[left_out["cells"] < left_out["cells_total"]]
+    if not left_out.empty:
+        worst = left_out.assign(missing=left_out["cells_total"] - left_out["cells"])
+        warnings.warn(
+            "Results are missing: up to "
+            f"{int(worst['missing'].max())} of {int(worst['cells_total'].max())} (run, problem) "
+            "pairs of a setting are not in the HVreal rank ("
+            + ("pairs that not every method has are left out for all methods"
+               if only_complete_cases else "each run is ranked on the problems it has")
+            + "). See cells and cells_total in average_rank.csv.",
+            RuntimeWarning,
+        )
     problem_summary.to_csv(csv_output_dir / "mean_std.csv", index=False)
     average_ranks.to_csv(csv_output_dir / "average_rank.csv", index=False)
 
@@ -396,6 +491,12 @@ def summarize(
     return problem_summary, average_ranks, failed
 
 
+def _all_tasks():
+    from src.off_moo_statistics import ALL_TASKS
+
+    return ALL_TASKS
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -406,6 +507,12 @@ def main(argv=None):
     )
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--config", type=Path, help="method settings for older or exported result CSVs")
+    parser.add_argument(
+        "--upstream-missing-ranks", action="store_true",
+        help="rank every run on the problems it has, as the upstream script does; by "
+             "default a (run, problem) pair that not every method has is left out of "
+             "the rank of all methods",
+    )
     args = parser.parse_args(argv)
     output_root = Path(__file__).resolve().parents[1] / "output"
     inputs = args.input_dir or [output_root]
@@ -415,9 +522,13 @@ def main(argv=None):
         from experiments.sample_size_common import load_config_file
 
         method_settings = load_config_file(args.config)
-    problem, ranks, failed = summarize(inputs, output, method_settings=method_settings)
+    problem, ranks, failed = summarize(
+        inputs, output, method_settings=method_settings,
+        only_complete_cases=not args.upstream_missing_ranks,
+    )
     print(f"Wrote {len(problem)} rows of Mean and Std (mean_std.csv), {len(ranks)} "
-          f"rows of Rank (average_rank.csv), the protocol inventory, stale rows, "
+          f"rows of Rank (average_rank.csv), the protocol inventory, stale and "
+          f"superseded rows, "
           f"{len(failed)} failed runs and the generation curves of the runs that "
           f"recorded them to {output / 'csv'}.")
     return 0

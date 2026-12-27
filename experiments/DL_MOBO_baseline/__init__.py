@@ -13,6 +13,6 @@ BASELINE_NAMES = (
     "MultipleModels-TriMentoring",
     "MOBO-Vallina",
 )
-PROTOCOL_VERSION = "off_moo_dl_baselines_official_pool_v4"
+PROTOCOL_VERSION = "off_moo_dl_baselines_official_pool_v5"
 
 __all__ = ["BASELINE_NAMES", "VALLINA_NAMES", "PROTOCOL_VERSION"]

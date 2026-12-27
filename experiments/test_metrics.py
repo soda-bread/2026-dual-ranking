@@ -17,6 +17,7 @@ from experiments import d_best
 from experiments.method_registry import D_BEST_METHOD
 from src.metrics import (
     HV_COLUMNS,
+    HV_PERCENTILES,
     best_solution_indices,
     candidate_metric_context,
     hv_reference_is_current,
@@ -292,6 +293,183 @@ class BoundaryClippingTests(unittest.TestCase):
         )
         np.testing.assert_array_equal(archived["candidates"], designs[:2])
         np.testing.assert_array_equal(archived["real_y"], [[0.75, 1.25], [0.2, 0.3]])
+
+
+class _Sum:
+    """Builds a continuous problem with f = (x1 + x2, 2 - x1 - x2) on the unit box."""
+
+    @staticmethod
+    def problem(name="re21"):
+        from pymoo.core.problem import Problem
+
+        class Sum(Problem):
+            def __init__(self):
+                super().__init__(n_var=2, n_obj=2, xl=np.zeros(2), xu=np.ones(2))
+                self.name = name
+
+            def _evaluate(self, x, out, *args, **kwargs):
+                out["F"] = np.column_stack((x.sum(axis=1), 2.0 - x.sum(axis=1)))
+
+        return Sum()
+
+    @staticmethod
+    def metrics():
+        return candidate_metric_context("re21", None, np.array([[0.0, 0.0], [2.0, 2.0]]))
+
+
+class SurrogateErrorDesignTests(unittest.TestCase):
+    """MSEsur_real compares prediction and truth at the same designs."""
+
+    # The second design leaves the box and is evaluated at (1, 0).
+    DESIGNS = np.array([[0.25, 0.5], [1.75, -3.0], [0.5, 0.25]])
+
+    @staticmethod
+    def _shifted_truth(designs):
+        # A surrogate that is exact up to a shift of 0.1 in both objectives.
+        total = np.asarray(designs).sum(axis=1)
+        return np.column_stack((total, 2.0 - total)) + 0.1
+
+    def test_the_surrogate_predicts_at_the_clamped_designs(self):
+        from src.metrics import evaluate_final_candidates
+
+        asked = []
+
+        def predict(designs):
+            asked.append(np.array(designs))
+            return self._shifted_truth(designs)
+
+        evaluation = evaluate_final_candidates(
+            _Sum.problem(), self.DESIGNS, _Sum.metrics(), surrogate_predict=predict,
+        )
+        clamped = np.array([[0.25, 0.5], [1.0, 0.0], [0.5, 0.25]])
+        self.assertEqual(len(asked), 1)
+        np.testing.assert_array_equal(asked[0], clamped)
+        np.testing.assert_array_equal(evaluation["candidates"], clamped)
+        np.testing.assert_allclose(evaluation["surrogate_y"], evaluation["real_y"] + 0.1)
+        # Prediction and truth belong to one design, so only the shift is left.
+        # At the design as returned the prediction would be (-1.15, 3.35).
+        self.assertAlmostEqual(evaluation["MSEsur_real"], 0.01)
+
+    def test_a_prediction_made_at_a_moved_design_is_not_paired(self):
+        from src.metrics import evaluate_final_candidates
+
+        problem, metrics = _Sum.problem(), _Sum.metrics()
+        beforehand = self._shifted_truth(self.DESIGNS)
+        evaluation = evaluate_final_candidates(
+            problem, self.DESIGNS, metrics, surrogate_y=beforehand,
+        )
+        # The array is not changed in place.
+        np.testing.assert_allclose(beforehand[1], [-1.15, 3.35])
+        self.assertTrue(np.isnan(evaluation["surrogate_y"][1]).all())
+        np.testing.assert_allclose(evaluation["surrogate_y"][[0, 2]], beforehand[[0, 2]])
+        self.assertAlmostEqual(evaluation["MSEsur_real"], 0.01)
+        # The moved design still counts for the hypervolume.
+        self.assertEqual(len(evaluation["real_y"]), 3)
+        self.assertEqual(
+            evaluation["HVreal"],
+            evaluate_final_candidates(problem, self.DESIGNS, metrics)["HVreal"],
+        )
+        # Inside the box nothing moves and every row is paired.
+        inside = self.DESIGNS[[0, 2]]
+        paired = evaluate_final_candidates(
+            problem, inside, metrics, surrogate_y=self._shifted_truth(inside) + [[0.0, 0.0], [0.2, 0.2]],
+        )
+        self.assertAlmostEqual(paired["MSEsur_real"], (0.01 + 0.09) / 2)
+        with self.assertRaisesRegex(ValueError, "not both"):
+            evaluate_final_candidates(
+                problem, inside, metrics, surrogate_y=beforehand[:2], surrogate_predict=len,
+            )
+
+
+class UpstreamFilterTests(unittest.TestCase):
+    """A solution is left out exactly when the upstream scripts leave it out."""
+
+    @staticmethod
+    def _upstream_mask(res_x, res_y):
+        # The statements of off_moo_baselines/*/experiment.py.
+        visible_masks = np.ones(len(res_y))
+        visible_masks[np.where(np.logical_or(np.isinf(res_y), np.isnan(res_y)))[0]] = 0
+        visible_masks[np.where(np.logical_or(np.isinf(res_x), np.isnan(res_x)))[0]] = 0
+        return np.where(visible_masks == 1)[0]
+
+    def test_the_statements_are_those_of_the_upstream_scripts(self):
+        from src.offline_moo_adapter import offline_moo_root
+
+        try:
+            root = offline_moo_root() / "off_moo_baselines"
+            sources = [
+                (root / name / "experiment.py").read_text(encoding="utf-8")
+                for name in ("end2end", "multi_head", "multiple_models")
+            ]
+        except (OSError, RuntimeError) as error:
+            self.skipTest(f"Off-MOO-Bench is not available: {error}")
+        for source in sources:
+            for statement in (
+                "visible_masks[np.where(np.logical_or(np.isinf(res_y), np.isnan(res_y)))[0]] = 0",
+                "visible_masks[np.where(np.logical_or(np.isinf(res_x), np.isnan(res_x)))[0]] = 0",
+                "res_y = res_y[np.where(visible_masks == 1)[0]]",
+            ):
+                self.assertIn(statement, source)
+            # Nothing else is removed before the percentiles and the hypervolume.
+            self.assertEqual(source.count("visible_masks["), 2)
+
+    def test_only_non_finite_designs_and_objectives_are_removed(self):
+        from unittest.mock import patch
+
+        from src.metrics import evaluate_final_candidates
+
+        problem = SimpleNamespace(name="bitsp20", n_var=2, n_obj=2)
+        designs = np.array(
+            [[0.0, 1.0], [1.0, 0.0], [np.nan, 1.0], [1.0, 1.0], [0.0, np.inf], [0.5, 0.5]]
+        )
+        truth = np.array(
+            [[0.2, 1.6], [0.6, 1.2], [0.4, 0.4], [np.inf, 0.2], [0.1, 0.1], [1.0, np.nan]]
+        )
+        # Neither a missing prediction nor an oracle flag removes a solution.
+        prediction = np.array(
+            [[np.nan, 1.6], [0.7, 1.3], [0.4, 0.4], [0.5, 0.2], [0.1, 0.1], [1.0, 1.0]]
+        )
+        flags = np.array([True, False, True, True, True, True])
+        metrics = _Sum.metrics()
+        hv, lower, upper = metrics
+        kept = self._upstream_mask(designs, truth)
+        np.testing.assert_array_equal(kept, [0, 1])
+        with patch(
+            "src.offline_moo_adapter.evaluate_offline_moo_objectives_and_feasibility",
+            return_value=(truth, flags),
+        ):
+            evaluation = evaluate_final_candidates(problem, designs, metrics, surrogate_y=prediction)
+            asked = []
+            predicted = evaluate_final_candidates(
+                problem, designs, metrics,
+                surrogate_predict=lambda x: asked.append(np.array(x)) or prediction[kept],
+            )
+        for result in (evaluation, predicted):
+            np.testing.assert_array_equal(result["candidates"], designs[kept])
+            np.testing.assert_array_equal(result["real_y"], truth[kept])
+            self.assertEqual(result["HVreal"], score_objectives(truth[kept], hv, lower, upper))
+            self.assertEqual(
+                {name: result[name] for name in HV_PERCENTILES},
+                score_percentiles(truth[kept], hv, lower, upper),
+            )
+            # The error uses the one row with a finite prediction.
+            self.assertAlmostEqual(result["MSEsur_real"], 0.01)
+        # The predictor is never asked at a design that is dropped.
+        np.testing.assert_array_equal(asked, [designs[kept]])
+
+    def test_a_surrogate_without_a_finite_prediction_keeps_the_hypervolume(self):
+        from src.metrics import evaluate_final_candidates
+
+        problem, metrics = _Sum.problem(), _Sum.metrics()
+        designs = np.array([[0.25, 0.5], [0.5, 0.25]])
+        reference = evaluate_final_candidates(problem, designs, metrics)
+        for prediction in (np.full((2, 2), np.nan), np.full((2, 2), 1e200)):
+            evaluation = evaluate_final_candidates(
+                problem, designs, metrics, surrogate_predict=lambda x: prediction,
+            )
+            self.assertTrue(np.isnan(evaluation["MSEsur_real"]))
+            self.assertEqual(evaluation["HVreal"], reference["HVreal"])
+            self.assertEqual(len(evaluation["candidates"]), 2)
 
 
 class DBestTests(unittest.TestCase):

@@ -190,7 +190,7 @@ def main(argv=None):
     parser.add_argument(
         "--controls",
         default="normal,dr,ctrl_duplicate",
-        help="comma-separated controls: normal, dr, ebu_only_sort, ctrl_duplicate",
+        help="comma-separated controls: normal, dr, ctrl_duplicate",
     )
     args = parser.parse_args(argv)
     controls = tuple(value.strip() for value in args.controls.split(",") if value.strip())

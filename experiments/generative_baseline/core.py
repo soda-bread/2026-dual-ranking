@@ -61,10 +61,12 @@ def _generate(method, model, data, method_config, opt_seed, output_size, task):
 def _proxy_mse(method, model, data):
     if method == "PCD":
         return np.nan
-    from src.metrics import mse_or_nan
+    from src.metrics import error_or_nan, mse_or_nan
 
-    prediction = model.proxy.predict(data["X_test"])
-    return mse_or_nan(data["y_test"], prediction)
+    # An invalid error (NaN) does not stop the run: see ``error_or_nan``.
+    return error_or_nan(
+        lambda: mse_or_nan(data["y_test"], model.proxy.predict(data["X_test"])), "MSEpre"
+    )
 
 
 def _candidate_path(output_dir, method, problem, training_size, offline_seed, opt_seed):
@@ -176,6 +178,9 @@ def run_group(
             output_size,
             config_hash,
         )
+        # Rows that fitted the model when it holds part of the N rows out.
+        if getattr(model, "fit_size", None) is not None:
+            row["fit_size"] = int(model.fit_size)
         row["epochs_trained"] = getattr(model, "epochs_trained", np.nan)
         row["training_steps"] = getattr(model, "training_steps", np.nan)
         row["best_validation_loss"] = getattr(

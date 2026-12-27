@@ -33,12 +33,12 @@ class UnifiedDispatcherTest(unittest.TestCase):
         self.assertTrue(project_environment._includes_nas(["in1kmop8"]))
         self.assertTrue(project_environment._includes_nas("nb201_test"))
 
-    def test_unified_registry_includes_the_opt_in_sorting_ablations(self):
-        self.assertEqual(len(run_all_methods.ALL_METHODS), 30)
-        self.assertEqual(len(set(run_all_methods.ALL_METHODS)), 30)
+    def test_unified_registry_holds_the_selectable_methods(self):
+        self.assertEqual(len(run_all_methods.ALL_METHODS), 26)
+        self.assertEqual(len(set(run_all_methods.ALL_METHODS)), 26)
         self.assertEqual(
             {key: len(value) for key, value in run_all_methods.METHOD_GROUPS.items()},
-            {"main": 20, "dl_mobo": 8, "generative": 2},
+            {"main": 16, "dl_mobo": 8, "generative": 2},
         )
         self.assertTrue(
             set(run_all_methods.ALL_METHODS).isdisjoint(
@@ -47,12 +47,12 @@ class UnifiedDispatcherTest(unittest.TestCase):
         )
 
     @patch("experiments.run_all_methods.main", return_value=0)
-    def test_ebu_variants_and_bnn_are_selectable_but_not_defaults(self, unified_main):
+    def test_ebu_dr_and_bnn_are_selectable_but_not_defaults(self, unified_main):
         run_primary_methods.main(["--dry-run"])
         defaults = run_all_methods.parse_args(unified_main.call_args.args[0])
         self.assertEqual(defaults.methods, list(run_all_methods.PRIMARY_EXPERIMENT_METHODS))
-        # EBU-DR, its sorting ablation and every BNN method are left out of
-        # the default run on the user's decision; all of them stay selectable.
+        # EBU-DR and every BNN method are left out of the default run on the
+        # user's decision; all of them stay selectable.
         self.assertEqual(
             defaults.methods,
             [
@@ -66,7 +66,6 @@ class UnifiedDispatcherTest(unittest.TestCase):
             optional,
             {
                 *run_all_methods.EBU_DR_METHODS,
-                *run_all_methods.EBU_ONLY_SORT_METHODS,
                 "BNN + NSGA-II", "BNN + NSGA-II + DR",
             },
         )
@@ -116,15 +115,19 @@ class UnifiedDispatcherTest(unittest.TestCase):
             {"TGPR-MO", "DDMOEA-GAN", "Prob-RVEA", "Prob-MOEA/D"},
         )
 
-    def test_primary_categories_and_the_removed_single_view_method(self):
+    def test_primary_categories_and_the_removed_ebu_only_methods(self):
         self.assertEqual(
             set(run_all_methods.PRIMARY_METHOD_GROUPS),
             {"normal", "dr", "ebu_dr"},
         )
-        # EBU-only was removed on the user's decision; it is not selectable.
-        self.assertNotIn("GPR-RBF + NSGA-II + EBU-only", run_all_methods.ALL_METHODS)
-        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            run_all_methods.parse_args(["--methods", "GPR-RBF + NSGA-II + EBU-only"])
+        # EBU-only and EBU-only-ori-sorting were removed on the user's
+        # decision; they are not selectable.
+        for removed in ("GPR-RBF + NSGA-II + EBU-only", "GPR-RBF + NSGA-II + EBU-only-ori-sorting"):
+            with self.subTest(method=removed):
+                self.assertNotIn(removed, run_all_methods.ALL_METHODS)
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    run_all_methods.parse_args(["--methods", removed])
+        self.assertFalse([method for method in run_all_methods.ALL_METHODS if "EBU-only" in method])
         self.assertTrue(
             all(
                 len(methods) == 4

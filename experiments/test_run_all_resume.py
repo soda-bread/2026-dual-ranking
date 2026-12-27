@@ -269,7 +269,10 @@ class MainRunnerResumeTests(unittest.TestCase):
             )
             self.assertEqual(
                 {path.name for path in (root / "run" / "summary" / "csv").glob("*.csv")},
-                {"protocol_inventory.csv", "failed_runs.csv", "stale_protocol_rows.csv"},
+                {
+                    "protocol_inventory.csv", "failed_runs.csv", "stale_protocol_rows.csv",
+                    "superseded_configuration_rows.csv",
+                },
             )
             self.assertEqual(
                 {path.name for path in (root / "run").iterdir()},
@@ -316,11 +319,11 @@ class MainRunnerResumeTests(unittest.TestCase):
         with patch.object(run_all, "read_result_rows", return_value=[row]):
             self.assertEqual(run_all.build_plan(args)[1], 0)
 
-    def test_sorting_ablation_supports_all_sizes_and_ten_optimization_seeds(self):
-        from experiments.method_registry import EBU_ONLY_SORT_METHODS
+    def test_ebu_dr_supports_all_sizes_and_ten_optimization_seeds(self):
+        from experiments.method_registry import EBU_DR_METHODS
 
         args = self._args()
-        args.methods = list(EBU_ONLY_SORT_METHODS)
+        args.methods = list(EBU_DR_METHODS)
         args.train_sizes = [50, 100, 200, 400, 1000]
         args.opt_seeds = list(range(1, 11))
         with patch.object(run_all, "read_result_rows", return_value=[]):
@@ -330,9 +333,9 @@ class MainRunnerResumeTests(unittest.TestCase):
         self.assertEqual(sum(len(group[-1]) for group in groups), 200)
         self.assertTrue(all(group[-1] == tuple(range(1, 11)) for group in groups))
 
-    def test_resume_preserves_existing_success_and_adds_only_new_ablation(self):
+    def test_resume_preserves_existing_success_and_adds_only_the_new_category(self):
         args = self._args()
-        args.methods = ["GPR-RBF + NSGA-II + EBU-DR", "GPR-RBF + NSGA-II + EBU-only-ori-sorting"]
+        args.methods = ["GPR-RBF + NSGA-II + DR", "GPR-RBF + NSGA-II + EBU-DR"]
         row = self._row("success")
         row["method"] = args.methods[0]
         row["protocol_version"] = current_protocol_version("official_pool", row["method"])
@@ -374,9 +377,10 @@ class MainRunnerResumeTests(unittest.TestCase):
         self.assertEqual(append_rows(args.output_dir, [old, current]), 2)
         self.assertEqual(run_all.build_plan(args), ([("zdt1", 50, 1, method, (1,))], 1))
 
-    def test_every_method_needs_the_test_error_for_a_saved_success(self):
-        # MSEpre is recorded by the primary methods and the baselines alike;
-        # a row without it is run again.
+    def test_a_run_with_a_valid_hypervolume_is_not_run_again(self):
+        # The hypervolume decides a saved success.  A run whose error of the
+        # surrogate is invalid keeps its hypervolume and is not scheduled again;
+        # a run without a hypervolume is.
         for method in ("GPR-RBF + NSGA-II + EBU-DR", "TGPR-MO"):
             with self.subTest(method=method):
                 args = self._args()
@@ -385,18 +389,19 @@ class MainRunnerResumeTests(unittest.TestCase):
                            protocol_version=current_protocol_version("official_pool", method))
                 self._attach_candidate(args, row)
                 self.assertTrue(sample_size_common.valid_success(row))
-                with patch.object(run_all, "read_result_rows", return_value=[row]):
-                    self.assertEqual(run_all.build_plan(args), ([], 1))
-                missing = {name: value for name, value in row.items() if name != "MSEpre"}
+                for saved in (row, dict(row, MSEpre="nan"), dict(row, MSEpre="", MSEsur_real="")):
+                    self.assertTrue(sample_size_common.valid_success(saved))
+                    with patch.object(run_all, "read_result_rows", return_value=[saved]):
+                        self.assertEqual(run_all.build_plan(args), ([], 1))
+                missing = dict(row, HVreal="")
                 self.assertFalse(sample_size_common.valid_success(missing))
-                self.assertFalse(sample_size_common.valid_success(dict(row, MSEpre="")))
                 with patch.object(run_all, "read_result_rows", return_value=[missing]):
                     self.assertEqual(run_all.build_plan(args), ([("zdt1", 50, 1, method, (1,))], 0))
 
     def test_paired_resume_requires_one_fit_for_the_entire_family_cell(self):
         args = self._args()
         args.paired_resume = True
-        args.methods = ["GPR-RBF + NSGA-II + EBU-DR", "GPR-RBF + NSGA-II + EBU-only-ori-sorting"]
+        args.methods = ["GPR-RBF + NSGA-II", "GPR-RBF + NSGA-II + EBU-DR"]
         rows = [
             dict(self._row("success"), method=method, surrogate_fit_id=f"fit-{index}",
                  protocol_version=current_protocol_version("official_pool", method))
@@ -475,7 +480,6 @@ class MainRunnerResumeTests(unittest.TestCase):
             "GPR-RBF + NSGA-II",
             "GPR-RBF + NSGA-II + DR",
             "GPR-RBF + NSGA-II + EBU-DR",
-            "GPR-RBF + NSGA-II + EBU-only-ori-sorting",
         )
         with tempfile.TemporaryDirectory() as directory:
             output_dir = Path(directory)
@@ -498,7 +502,6 @@ class MainRunnerResumeTests(unittest.TestCase):
                 "results_gpr_rbf_normal.csv",
                 "results_gpr_rbf_dr.csv",
                 "results_gpr_rbf_ebu_dr.csv",
-                "results_gpr_rbf_ebu_only_sort.csv",
             }
             self.assertEqual(
                 {path.name for path in csv_dir.glob("results_*.csv")},
@@ -584,7 +587,6 @@ class SharedSurrogateSchedulingTests(unittest.TestCase):
         "GPR-RBF + NSGA-II",
         "GPR-RBF + NSGA-II + DR",
         "GPR-RBF + NSGA-II + EBU-DR",
-        "GPR-RBF + NSGA-II + EBU-only-ori-sorting",
     )
 
     def test_qr_auto_layout_uses_one_group_on_288_gib_server(self):
@@ -697,7 +699,7 @@ class SharedSurrogateSchedulingTests(unittest.TestCase):
             {},
         )
 
-    def test_four_categories_become_one_family_worker_group(self):
+    def test_the_categories_become_one_family_worker_group(self):
         args = SimpleNamespace(
             methods=list(reversed(self.METHODS)),
             max_workers=72,
@@ -793,7 +795,7 @@ class SharedSurrogateSchedulingTests(unittest.TestCase):
             )
 
         prepare.assert_called_once()
-        self.assertEqual(run_method.call_count, 4)
+        self.assertEqual(run_method.call_count, len(self.METHODS))
         self.assertEqual([row["method"] for row in rows], list(self.METHODS))
         self.assertIs(pair, prepared["pair"])
 
@@ -806,13 +808,11 @@ class SharedSurrogateSchedulingTests(unittest.TestCase):
             "QR + NSGA-II",
             "QR + NSGA-II + DR",
             "QR + NSGA-II + EBU-DR",
-            "QR + NSGA-II + EBU-only-ori-sorting",
         )
         method_opt_seeds = (
             (methods[0], (1, 2)),
             (methods[1], (3,)),
             (methods[2], (1, 3, 5)),
-            (methods[3], (2, 4)),
         )
         prepared = {
             "pair": (object(), object()),

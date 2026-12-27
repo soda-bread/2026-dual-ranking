@@ -11,7 +11,7 @@ Run the two configured experiment groups separately from the repository root:
 
 ```bash
 # Six methods: normal and dr with GPR-RBF, GPR-Matern and QR.
-# The EBU variants and the BNN methods run only when selected with --methods.
+# EBU-DR and the BNN methods run only when selected with --methods.
 .venv/bin/python experiments/run_primary_methods.py --dry-run
 .venv/bin/python experiments/run_primary_methods.py --resume
 
@@ -43,7 +43,7 @@ output/
   candidates/<method>/*.npz           final solutions of every successful run
   logs/*.log                          worker logs
   summary/                            tables and figures of the summary script
-  ebu_dr_cache/                       EBU calibration cache (when an EBU method runs)
+  ebu_dr_cache/                       EBU-DR calibration cache (when EBU-DR runs)
   experiment_manifest.json            settings of the primary entry
   experiment_manifest_baselines.json  settings of the classical baselines
 ```
@@ -125,17 +125,50 @@ seed.
   (`Avg. Rank`). `mean_rank` and `std_rank` are the mean and the population
   standard deviation of these averages over the runs. `seeds` is the number
   of runs that gave the method a rank. `MSEpre` and `MSEsur_real` are ranked
-  the same way with the smaller value first.
+  the same way with the smaller value first, each by its own values.
 
-As in the benchmark, a method without a result on a problem in a run has no
-rank there, and the other methods are ranked among themselves. A failed or
-unfinished run therefore does not lower a method's rank: compare `runs` and
-`seeds` between the methods before reading a table from incomplete results.
+**Missing runs.** In the upstream script a method without a result on a
+problem in a run has no rank there, the other methods are ranked among
+themselves, and each method's ranks are averaged over the problems it has. A
+failed or unfinished run then changes the Average Rank: the method is not
+charged for the problem it misses (it gets a better average when it would have
+ranked low there), and every method below it moves up one place on that
+problem. The summary therefore ranks a (run, problem) pair only when every
+method that has the metric has a result on it, so all methods are ranked on
+the same pairs and a missing run moves none of them. With complete results
+this is the upstream rank. `cells` and `cells_total` in `average_rank.csv`
+give the pairs that were ranked and all pairs, and a warning reports missing
+results. `--upstream-missing-ranks` ranks every run on the problems it has,
+as the upstream script does. Mean and Std always use every run a method has;
+compare `runs` between the methods.
+
+**Validity of a metric.** The hypervolume and the errors of the surrogate are
+valid or not each on their own. A run is a success when its three hypervolumes
+are finite. `MSEpre` or `MSEsur_real` is NaN when the surrogate cannot predict
+or its predictions are not finite numbers; the cause is written to the log as
+a warning. Such a run keeps its hypervolume in Mean, Std and Rank, is left out
+of the statistics of that error only, and is not run again on resume.
+
+**Removed methods.** Result files may still hold rows of methods that the
+repository no longer has (`REMOVED_METHODS` in `method_registry.py`: the
+`EBU-only` and `EBU-only-ori-sorting` variants). They take no part in any
+statistic or rank and are listed in `stale_protocol_rows.csv`.
+
 The plots `average_rank_*.png` show `Avg. Rank` against the training size.
 Known methods are filtered to their current `protocol_version` before the
 latest row is selected. `protocol_inventory.csv` lists every protocol/config
 identity found, and `stale_protocol_rows.csv` records excluded legacy rows; a
 mixed identity set also emits a runtime warning.
+
+No statistic mixes two configurations of one method. The neural and the
+generative baselines record a hash of their settings (`configuration_hash`),
+and a run with other settings appends its rows under the same method name and
+protocol. The configuration of the last row of a method is the one in use: the
+rows of an earlier configuration are left out of Mean, Std and Rank, also for
+the runs that the later configuration has not finished, and are listed in
+`superseded_configuration_rows.csv`. Two result files that end with different
+configurations of one method have no order; the summary stops and asks for
+them to be summarized separately.
 
 Primary methods run as surrogate-family stages. For each
 `(problem, N, offline_seed, surrogate family)` cell, one worker trains the final
@@ -274,11 +307,13 @@ code:
   of their own official code.
 
 All methods use the shared final-candidate evaluator after optimization or
-generation. The evaluator scores aligned, finite and feasible candidate rows.
+generation. Like the upstream scripts, the evaluator leaves out a returned
+solution only when its design or its true objective vector is not finite.
 Every method reports `HVreal`, `HVreal_75th` and `HVreal_50th` on the final
 candidates. Every method with a surrogate also reports `MSEsur_real` on the
-final candidates and `MSEpre`, the error of the surrogate on the test pool of
-the task. PCD and D(best) have no surrogate and report only true-objective
+final candidates, with the prediction and the true value taken at the same
+design (the clipped one), and `MSEpre`, the error of the surrogate on the test
+pool of the task. PCD and D(best) have no surrogate and report only true-objective
 indicators.
 
 The methods that search in generations record the same metrics for the
@@ -300,7 +335,7 @@ protocol identifier so older runs with a zero lower bound are rescheduled.
 
 The primary entry exposes three categories: `normal`, `dr`, and `ebu_dr`.
 Its default run is `normal` and `dr` with GPR-RBF, GPR-Matern and QR. The
-`ebu_dr` and `ebu_only_sort` methods and every BNN method run when
+`ebu_dr` methods and every BNN method run when
 they are named with `--methods` (`run_primary_methods.py --list-methods` marks
 them). All
 DR uncertainty bounds use the configured one-sided quantile (0.90 by default).
@@ -321,23 +356,9 @@ changing N, the subset, or the configuration forces parameter refitting.
 The cache files are in `ebu_dr_cache/` of the output directory; each JSON file
 holds `m`, `tau2`, `c`, `slope`, `s2max`, and `signal` for every objective.
 
-The single-view method `EBU-only`, which searched the adjusted objectives
-alone, has been removed.
-
-`EBU-only-ori-sorting` uses the adjusted objectives for non-dominated
-sorting and the raw predictions for crowding and mating, as in EBU-DR.
-Select it explicitly with `--methods`. To compare both methods using one
-surrogate fit per offline dataset, run them together with `--paired-resume`:
-
-```bash
-.venv/bin/python experiments/run_primary_methods.py \
-  --methods "GPR-Matern + NSGA-II + EBU-DR,GPR-Matern + NSGA-II + EBU-only-ori-sorting" \
-  --output-dir output/ebu_sorting_ablation --paired-resume
-```
-
-The new CSV is `results/results_gpr_matern_ebu_only_sort.csv` under the selected
-output directory. Use `analysis_dr.py --controls ebu_only_sort` on that directory
-for the paired comparison.
+The two ablations of EBU-DR, `EBU-only` (a search on the adjusted objectives
+alone) and `EBU-only-ori-sorting` (adjusted objectives for sorting, raw
+predictions for crowding and mating), have been removed.
 
 The current EBU-DR v2 estimator uses the positive-part James-Stein correction
 and fold-centered moments with `N - K` degrees of freedom. The shared
