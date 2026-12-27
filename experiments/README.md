@@ -1,7 +1,7 @@
 # Unified experiment suite
 
-This directory is the single home for experiment configurations, notebooks,
-baselines, unified runners, and result summaries.
+This directory is the single home for experiment configurations, baselines,
+unified runners, and result summaries.
 
 The vendored baseline tree tracks only the Python packages required by
 Prob-RVEA, Prob-MOEA/D, and TGPR-MO. Upstream plots, generated results, sample

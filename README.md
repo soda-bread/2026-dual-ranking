@@ -7,10 +7,10 @@ optimization (MOO), using the task and metric settings in
 ## Repository Layout
 
 ```text
-experiments/           Original notebooks and shared recording utilities
-external/offline-moo/  Vendored offline-moo benchmark source
-results/               Benchmark result txt/csv files
-src/                   Shared data generation, model, optimization, and metric code
+experiments/           Experiment entries, configurations, baselines, and result summaries
+external/offline-moo/  Off-MOO-Bench source (git submodule)
+output/                Results, final solutions, logs, and summaries of the runs (not tracked)
+src/                   Shared data loading, model, optimization, and metric code
 ```
 
 ## Repository-local environment
@@ -276,8 +276,14 @@ For `RE22`-`RE25`, the second objective in the offline-moo implementation is the
 
 ## Running Benchmark Experiments
 
-The benchmark notebooks are in `experiments/`. Edit `experiments/config.yaml`
-to change problem names, seeds, population size, generations, or sample sizes.
+The experiments run from the two entries in `experiments/`. The problems,
+seeds, sample sizes, population size and generations of the primary methods
+and the classical baselines are set in `experiments/config_official_pool.yaml`;
+the Off-MOO and the generative baselines read
+`experiments/DL_MOBO_baseline/config.yaml` and
+`experiments/generative_baseline/config.yaml`. The options `--problems`,
+`--training-sizes`, `--offline-seeds`, `--optimization-seeds`, `--n-gen` and
+`--pop-size` of an entry apply to every method it runs.
 
 The active suite is split into two fixed experiment entries. The primary
 entry runs six methods by default: `normal` and `dr` with GPR-RBF, GPR-Matern
@@ -325,19 +331,6 @@ experiment_manifest_baselines.json  settings of the classical baselines
 The dispatcher uses the official-pool protocol by default and routes methods
 to the main, Off-MOO DL/MOBO, or generative runner without duplicating algorithm
 implementations. Use `--methods` to select any comma-separated subset.
-
-Main notebooks include:
-
-```text
-Exp1_GPR_RBF.ipynb
-Exp2_GPR_Matern.ipynb
-Exp3_Autogluon_QR.ipynb
-Exp4_BNN.ipynb
-Exp5_Prob_RVEA_2022.ipynb
-Exp6_Prob_MOEAD_2022.ipynb
-Exp7_TGPR_MO_2023.ipynb
-Exp8_DDMOEA_GAN_2024.ipynb
-```
 
 The XGBoost, Weighted Ensemble, and TabPFN surrogate implementations remain in
 `src/models.py`, but they are hidden experimental code. They are excluded from
