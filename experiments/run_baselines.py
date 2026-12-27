@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Run the twelve active baseline methods and the D(best) reference entry.
+"""Run the thirteen active baseline methods and the D(best) reference entry.
 
-MultipleModels-TriMentoring and MOBO-Vallina are not part of the default run;
-``--methods`` selects them by name.
+The GradNorm and PcGrad trainers of the End2End and MultiHead models,
+MultipleModels-ICT and MultipleModels-TriMentoring are not part of the default
+run; ``--methods`` selects them by name.
 """
 
 from __future__ import annotations

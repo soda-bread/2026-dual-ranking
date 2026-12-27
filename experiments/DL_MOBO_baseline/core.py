@@ -1,4 +1,4 @@
-"""Reproducible adapters for five baselines from lamda-bbo/offline-moo.
+"""Reproducible adapters for the baselines from lamda-bbo/offline-moo.
 
 The upstream experiment entry points mix data loading, tracking, model fitting,
 optimization, and evaluation.  This module keeps the algorithms but plugs them
@@ -34,6 +34,29 @@ OFFLINE_MOO_ROOT = REPO_ROOT / "external" / "offline-moo"
 # Shared keys of the three upstream neural Vallina configurations.
 VALLINA_ALGORITHM_KEYS = (
     "data_pruning",
+    "n_epochs",
+    "batch_size",
+    "forward_lr",
+    "forward_lr_decay",
+)
+# Keys of upstream ``configs/algorithm/End2End-GradNorm.yaml`` and
+# ``MultiHead-GradNorm.yaml``, which hold the same entries.
+GRADNORM_ALGORITHM_KEYS = (
+    "data_pruning",
+    "data_preserved_ratio",
+    "n_epochs",
+    "batch_size",
+    "forward_lr",
+    "forward_lr_decay",
+    "weight_lr",
+    "weight_lr_decay",
+    "gradient_alpha",
+)
+# Keys of upstream ``configs/algorithm/End2End-PcGrad.yaml`` and
+# ``MultiHead-PcGrad.yaml``, which hold the same entries.
+PCGRAD_ALGORITHM_KEYS = (
+    "data_pruning",
+    "data_preserved_ratio",
     "n_epochs",
     "batch_size",
     "forward_lr",
@@ -92,6 +115,34 @@ ROMA_ALGORITHM_KEYS = (
     "updates",
     "warmup_epochs",
 )
+# Keys of upstream ``configs/algorithm/MultipleModels-ICT.yaml``.  The
+# upstream trainer does not read if_coteach, if_reweight and interval.
+ICT_ALGORITHM_KEYS = (
+    "data_pruning",
+    "data_preserved_ratio",
+    "n_epochs",
+    "batch_size",
+    "forward_lr",
+    "forward_lr_decay",
+    "reweight_mode",
+    "ft_lr",
+    "alpha",
+    "beta",
+    "if_coteach",
+    "if_reweight",
+    "num_coteaching",
+    "Tmax",
+    "topk",
+    "K",
+    "wd",
+    "interval",
+    "mu",
+    "std",
+    "noise_coefficient",
+    "clamp_norm",
+    "clamp_min",
+    "clamp_max",
+)
 # Keys of upstream ``configs/algorithm/MultipleModels-TriMentoring.yaml``.
 TRIMENTORING_ALGORITHM_KEYS = (
     "data_pruning",
@@ -114,24 +165,38 @@ TRIMENTORING_ALGORITHM_KEYS = (
 NEURAL_EXPERIMENT_KEYS = ("hidden_size", "val_ratio")
 # ``num_solutions`` of upstream ``configs/default.yaml``.  The upstream
 # experiment hands that many best rows of each objective to the trainer, which
-# IOM, RoMA and Tri-Mentoring start their particles and solutions from.
+# IOM, RoMA, ICT and Tri-Mentoring start their particles and solutions from.
 BEST_ROWS_KEY = "num_solutions"
-# MultipleModels methods that have their own upstream trainer: the block of
-# the configuration file and the keys of the upstream algorithm file.
+# Methods that have their own upstream trainer: the block of the
+# configuration file and the keys of the upstream algorithm file.  The
+# End2End and the MultiHead model of a trainer share a block, as the three
+# Vallina models share ``neural``.
 TRAINER_METHODS = {
+    "End2End-GradNorm": ("gradnorm", GRADNORM_ALGORITHM_KEYS),
+    "End2End-PcGrad": ("pcgrad", PCGRAD_ALGORITHM_KEYS),
+    "MultiHead-GradNorm": ("gradnorm", GRADNORM_ALGORITHM_KEYS),
+    "MultiHead-PcGrad": ("pcgrad", PCGRAD_ALGORITHM_KEYS),
     "MultipleModels-COM": ("com", COM_ALGORITHM_KEYS),
     "MultipleModels-IOM": ("iom", IOM_ALGORITHM_KEYS),
     "MultipleModels-RoMA": ("roma", ROMA_ALGORITHM_KEYS),
+    "MultipleModels-ICT": ("ict", ICT_ALGORITHM_KEYS),
     "MultipleModels-TriMentoring": ("trimentoring", TRIMENTORING_ALGORITHM_KEYS),
 }
+# Blocks whose trainer receives the ``num_solutions`` best rows.
+BEST_ROWS_BLOCKS = ("iom", "roma", "ict", "trimentoring")
 # Keys of upstream ``configs/algorithm/MOBO-Vallina.yaml``.
 MOBO_ALGORITHM_KEYS = ("train_gp_data_size", "permutation_n_gen", "sequence_n_gen")
 # Revisions of the methods; a change invalidates the saved rows of a method.
 METHOD_REVISIONS = {
     **dict.fromkeys(VALLINA_NAMES, "upstream_vallina_v2"),
+    "End2End-GradNorm": "gradnorm_unpruned_90_10_v1",
+    "End2End-PcGrad": "pcgrad_unpruned_90_10_v1",
+    "MultiHead-GradNorm": "gradnorm_unpruned_90_10_v1",
+    "MultiHead-PcGrad": "pcgrad_unpruned_90_10_v1",
     "MultipleModels-COM": "com_unpruned_90_10_v2",
     "MultipleModels-IOM": "iom_unpruned_90_10_v2",
     "MultipleModels-RoMA": "roma_unpruned_90_10_v1",
+    "MultipleModels-ICT": "ict_unpruned_90_10_v1",
     "MultipleModels-TriMentoring": "trimentoring_unpruned_90_10_v1",
     "MOBO-Vallina": "upstream_mobo_v1",
 }
@@ -335,7 +400,7 @@ def check_trainer_config(method: str, config: dict[str, Any]) -> None:
     block, algorithm_keys = TRAINER_METHODS[method]
     settings = config.get(block) or {}
     required = [*algorithm_keys, *NEURAL_EXPERIMENT_KEYS]
-    if method != "MultipleModels-COM":
+    if block in BEST_ROWS_BLOCKS:
         required.append(BEST_ROWS_KEY)
     missing = [key for key in required if key not in settings]
     if missing:

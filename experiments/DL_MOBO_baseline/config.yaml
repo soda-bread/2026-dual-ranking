@@ -6,8 +6,10 @@ methods:
   - MultipleModels-COM
   - MultipleModels-IOM
   - MultipleModels-RoMA
-  # MultipleModels-TriMentoring and MOBO-Vallina are left out of the default
-  # run (see README.md); select them with --methods.
+  - MOBO-Vallina
+  # Left out of the default run (see README.md) and selected with --methods:
+  # End2End-GradNorm, End2End-PcGrad, MultiHead-GradNorm, MultiHead-PcGrad,
+  # MultipleModels-ICT and MultipleModels-TriMentoring.
 
 problems:
   - zdt1
@@ -86,6 +88,36 @@ neural:
   # Share of the N rows used for training; the rest is the validation split.
   val_ratio: 0.9
 
+# End2End-GradNorm and MultiHead-GradNorm.  The keys and values of the
+# upstream algorithm files, which are the same for the two models, except that
+# data pruning is off: the upstream loader splits all N offline rows into 90%
+# training and 10% validation.
+gradnorm:
+  data_pruning: false
+  data_preserved_ratio: 1.0
+  n_epochs: 200
+  batch_size: 128
+  forward_lr: 0.001
+  forward_lr_decay: 0.98
+  weight_lr: 0.0005
+  weight_lr_decay: 0.99
+  gradient_alpha: 0.12
+
+  hidden_size: [2048, 2048]
+  val_ratio: 0.9
+
+# End2End-PcGrad and MultiHead-PcGrad, as for GradNorm.
+pcgrad:
+  data_pruning: false
+  data_preserved_ratio: 1.0
+  n_epochs: 200
+  batch_size: 128
+  forward_lr: 0.001
+  forward_lr_decay: 0.98
+
+  hidden_size: [2048, 2048]
+  val_ratio: 0.9
+
 # Split all N offline rows with the upstream COM loader, without pruning.
 com:
   # Disabling pruning also disables the upstream inverse-ratio loss factor.
@@ -107,12 +139,13 @@ com:
   # Upstream calls the training fraction val_ratio. Hold out 10% for validation.
   val_ratio: 0.9
 
-# MultipleModels-IOM, -RoMA and -TriMentoring.  As for COM: the keys and
+# MultipleModels-IOM, -RoMA, -ICT and -TriMentoring.  As for COM: the keys and
 # values of the upstream algorithm file, except that data pruning is off, so
 # the upstream loader splits all N offline rows into 90% training and 10%
 # validation.  num_solutions is the value of upstream configs/default.yaml: the
 # upstream experiment hands that many best rows of each objective to the
-# trainer (IOM particles, RoMA solutions, Tri-Mentoring candidates).  It does
+# trainer (IOM particles, RoMA solutions, the ICT and Tri-Mentoring
+# candidates).  It does
 # not change the number of submitted solutions, which is optimizer.pop_size.
 iom:
   data_pruning: false
@@ -168,6 +201,39 @@ roma:
 
   # The upstream RoMA model has two hidden layers of 64 units whatever is
   # given here.
+  hidden_size: [2048, 2048]
+  val_ratio: 0.9
+  num_solutions: 256
+
+# MultipleModels-ICT, as for the trainers above.  The upstream trainer does
+# not read if_coteach, if_reweight and interval, and its co-teaching loss is
+# written for K: 128 neighbours.
+ict:
+  data_pruning: false
+  data_preserved_ratio: 1.0
+  n_epochs: 200
+  batch_size: 128
+  forward_lr: 0.001
+  forward_lr_decay: 0.98
+  reweight_mode: top128
+  ft_lr: 0.1
+  alpha: 0.001
+  beta: 0.3
+  if_coteach: true
+  if_reweight: true
+  num_coteaching: 8
+  Tmax: 100
+  topk: 128
+  K: 128
+  wd: 0.0
+  interval: 100
+  mu: 0
+  std: 1
+  noise_coefficient: 0.1
+  clamp_norm: 1
+  clamp_min: -0.2
+  clamp_max: 0.2
+
   hidden_size: [2048, 2048]
   val_ratio: 0.9
   num_solutions: 256

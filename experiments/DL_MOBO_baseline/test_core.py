@@ -15,6 +15,7 @@ import numpy as np
 
 from experiments.DL_MOBO_baseline import BASELINE_NAMES
 from experiments.DL_MOBO_baseline.core import (
+    BEST_ROWS_BLOCKS,
     BEST_ROWS_KEY,
     COM_ALGORITHM_KEYS,
     TRAINER_METHODS,
@@ -260,16 +261,26 @@ class UpstreamCompatibilityTests(unittest.TestCase):
         folder = OFFLINE_MOO_ROOT / "configs" / "algorithm"
         if not folder.exists():
             self.skipTest("Off-MOO-Bench is not available.")
-        trainer_blocks = {
-            block: (keys, f"{method}.yaml")
-            for method, (block, keys) in TRAINER_METHODS.items()
-        }
-        self.assertEqual(set(trainer_blocks), {"com", "iom", "roma", "trimentoring"})
-        for block, (keys, name) in {
-            "neural": (VALLINA_ALGORITHM_KEYS, "MultiHead-Vallina.yaml"),
-            **trainer_blocks,
-            "mobo": (MOBO_ALGORITHM_KEYS, "MOBO-Vallina.yaml"),
-        }.items():
+        trainer_blocks = {block for block, _ in TRAINER_METHODS.values()}
+        self.assertEqual(
+            trainer_blocks,
+            {"gradnorm", "pcgrad", "com", "iom", "roma", "ict", "trimentoring"},
+        )
+        # The End2End and the MultiHead model of a trainer share a block, so
+        # the block is compared with the upstream file of either model.
+        self.assertEqual(
+            [method for method, (block, _) in TRAINER_METHODS.items()
+             if block in ("gradnorm", "pcgrad")],
+            ["End2End-GradNorm", "End2End-PcGrad", "MultiHead-GradNorm", "MultiHead-PcGrad"],
+        )
+        for block, keys, name in (
+            ("neural", VALLINA_ALGORITHM_KEYS, "MultiHead-Vallina.yaml"),
+            *(
+                (block, keys, f"{method}.yaml")
+                for method, (block, keys) in TRAINER_METHODS.items()
+            ),
+            ("mobo", MOBO_ALGORITHM_KEYS, "MOBO-Vallina.yaml"),
+        ):
             upstream = yaml.safe_load((folder / name).read_text(encoding="utf-8"))
             if block == "mobo":
                 # Read by experiment.py only; MOBO does not prune its data.
@@ -293,16 +304,24 @@ class UpstreamCompatibilityTests(unittest.TestCase):
         for block in trainer_blocks:
             self.assertEqual(config[block]["hidden_size"], [2048, 2048])
             self.assertEqual(config[block]["val_ratio"], 0.9)
-            if block != "com":
+            if block in BEST_ROWS_BLOCKS:
                 self.assertEqual(config[block][BEST_ROWS_KEY], default[BEST_ROWS_KEY])
+            else:
+                self.assertNotIn(BEST_ROWS_KEY, config[block])
+        self.assertEqual(BEST_ROWS_BLOCKS, ("iom", "roma", "ict", "trimentoring"))
         self.assertIs(config["iom"]["keep_upstream_gradient_accumulation"], False)
         self.assertIs(config["iom"]["keep_upstream_fixed_particles"], False)
         self.assertIs(config["mobo"]["keep_upstream_normalization"], True)
-        # Tri-Mentoring and MOBO are selected by name (user's decision).
+        # Selected by name (user's decisions); MOBO-Vallina is in the default run.
         self.assertEqual(
             set(BASELINE_NAMES) - set(config["methods"]),
-            {"MultipleModels-TriMentoring", "MOBO-Vallina"},
+            {
+                "End2End-GradNorm", "End2End-PcGrad",
+                "MultiHead-GradNorm", "MultiHead-PcGrad",
+                "MultipleModels-ICT", "MultipleModels-TriMentoring",
+            },
         )
+        self.assertIn("MOBO-Vallina", config["methods"])
 
     def test_duplicate_elimination_keeps_the_budget_and_the_population_size(self):
         from pymoo.core.problem import Problem
@@ -427,7 +446,7 @@ class OfficialMultiHeadTests(unittest.TestCase):
     def test_multihead_resume_hash_tracks_neural_settings(self):
         from experiments.DL_MOBO_baseline.core import method_configuration_hash
 
-        blocks = ("com", "iom", "roma", "trimentoring")
+        blocks = tuple(dict.fromkeys(block for block, _ in TRAINER_METHODS.values()))
 
         def key(epochs, alpha, method="MultiHead-Vallina", changed="com"):
             trainers = {block: {"alpha": 0.1} for block in blocks}
@@ -548,6 +567,170 @@ def _trainer_config(block, **changes):
     return config
 
 
+def _joint_weights(model):
+    """Tensors of an End2End or MultiHead model; the heads are in a plain dict."""
+
+    parts = [model, *getattr(model, "obj2head", {}).values()]
+    return [value for part in parts for value in part.state_dict().values()]
+
+
+def _reference_joint_model(method, data, config, seed):
+    """end2end/ and multi_head/experiment.py::run from set_seed to trainer.launch."""
+
+    import contextlib
+    import io
+    import os
+    import warnings
+
+    from experiments.DL_MOBO_baseline import core
+    from experiments.DL_MOBO_baseline.official_neural import upstream_modules
+
+    modules = upstream_modules()
+    tkwargs = modules.data.tkwargs
+    x_all, y_all = data["X_train"], data["y_train"]
+    X = (x_all - x_all.mean(axis=0)) / x_all.std(axis=0)
+    y = (y_all - y_all.mean(axis=0)) / y_all.std(axis=0)
+    model_name, train_mode = method.split("-")
+    keys = (
+        TRAINER_METHODS[method][1] if method in TRAINER_METHODS else VALLINA_ALGORITHM_KEYS
+    )
+    settings = {key: config[key] for key in keys}
+    settings.update(use_wandb=False, save_ckpt_metric="rank_corr")
+    core.set_seed(seed)
+    with (
+        tempfile.TemporaryDirectory() as folder,
+        contextlib.redirect_stdout(io.StringIO()),
+        warnings.catch_warnings(),
+    ):
+        warnings.simplefilter("ignore")
+        save_path = os.path.join(folder, "reference.pt")
+        if model_name == "MultiHead":
+            model = modules.multi_head_nets.MultiHeadModel(
+                n_dim=X.shape[1], n_obj=y.shape[1],
+                hidden_size=config["hidden_size"][0], save_path=save_path,
+            )
+            model.set_kwargs(**tkwargs)
+            trainer_func = modules.multi_head_trainer.get_trainer(train_mode)
+        else:
+            model = modules.end2end_nets.End2EndModel(
+                n_dim=X.shape[1], n_obj=y.shape[1],
+                hidden_size=config["hidden_size"], save_path=save_path,
+            ).to(**tkwargs)
+            trainer_func = modules.end2end_trainer.get_trainer(train_mode)
+        trainer = trainer_func(forward_model=model, config=settings)
+        train, valid, test = modules.data.get_dataloader(
+            X, y, X[:1], y[:1], val_ratio=0.9, batch_size=settings["batch_size"]
+        )
+        trainer.launch(train, valid, test, retrain_model=True)
+    return model, trainer
+
+
+class OfficialGradNormPcGradTests(unittest.TestCase):
+    """End2End and MultiHead with GradNorm and PcGrad on unpruned rows."""
+
+    METHODS = {
+        "End2End-GradNorm": ("gradnorm", "End2EndGradNormTrainer"),
+        "End2End-PcGrad": ("pcgrad", "End2EndPcGradTrainer"),
+        "MultiHead-GradNorm": ("gradnorm", "MultiHeadGradNormTrainer"),
+        "MultiHead-PcGrad": ("pcgrad", "MultiHeadPcGradTrainer"),
+    }
+
+    def setUp(self):
+        if not OFFLINE_MOO_ROOT.exists():
+            self.skipTest("Off-MOO-Bench is not available.")
+
+    def fit(self, method, data, config, seed):
+        import torch
+
+        from experiments.DL_MOBO_baseline.official_neural import fit_official_predictor
+
+        return fit_official_predictor(method, data, config, seed, torch.device("cpu"))
+
+    def test_the_four_methods_are_registered_with_the_upstream_names(self):
+        self.assertTrue(set(self.METHODS) <= set(BASELINE_NAMES))
+        for method, (block, _) in self.METHODS.items():
+            self.assertEqual(TRAINER_METHODS[method][0], block)
+            self.assertTrue(
+                (OFFLINE_MOO_ROOT / "configs" / "algorithm" / f"{method}.yaml").is_file()
+            )
+            self.assertIn("unpruned_90_10", current_protocol_version(method, "zdt1"))
+
+    def test_fits_equal_the_upstream_training_calls(self):
+        from experiments.DL_MOBO_baseline.official_neural import upstream_modules
+
+        modules = upstream_modules()
+        data, seed = _com_data(rows=50), 11
+        vallina = dict(
+            load_config(Path(__file__).with_name("config.yaml"))["neural"],
+            n_epochs=3, batch_size=16, hidden_size=[8, 8],
+        )
+        for method, (block, trainer_name) in self.METHODS.items():
+            with self.subTest(method=method):
+                config = _trainer_config(block, n_epochs=3)
+                self.assertIs(config["data_pruning"], False)
+                predictor = self.fit(method, data, config, seed)
+                # No pruning: every row can start the search, and the upstream
+                # loader trains on 90% of all rows.
+                np.testing.assert_array_equal(predictor.search_rows, np.arange(50))
+                self.assertEqual(predictor.fit_size, 45)
+                self.assertTrue(predictor.joint)
+                model, = predictor.models
+
+                reference, trainer = _reference_joint_model(method, data, config, seed)
+                self.assertEqual(type(trainer).__name__, trainer_name)
+                self.assertIs(type(model), type(reference))
+                own, expected = _joint_weights(model), _joint_weights(reference)
+                self.assertEqual(len(own), len(expected))
+                self.assertGreater(len(expected), 4)
+                for value, target in zip(own, expected):
+                    self.assertTrue(np.array_equal(value.numpy(), target.numpy()))
+
+                # The trainer of the method is used, not the Vallina one.
+                plain = method.split("-")[0] + "-Vallina"
+                plain_model, plain_trainer = _reference_joint_model(
+                    plain, data, vallina, seed
+                )
+                self.assertTrue(type(plain_trainer).__name__.endswith("BaseTrainer"))
+                self.assertFalse(all(
+                    np.array_equal(a.numpy(), b.numpy())
+                    for a, b in zip(own, _joint_weights(plain_model))
+                ))
+
+                prediction = predictor.predict(data["X_train"][:4])
+                self.assertEqual(prediction.shape, (4, 2))
+                self.assertTrue(np.all(np.isfinite(prediction)))
+                if method.startswith("MultiHead-"):
+                    self.assertIsInstance(model, modules.multi_head_nets.MultiHeadModel)
+                    self.assertEqual(predictor.forward_objs, (0, 1))
+                    self.assertTrue(
+                        all(not head.training for head in model.obj2head.values())
+                    )
+                else:
+                    self.assertIsInstance(model, modules.end2end_nets.End2EndModel)
+                    self.assertIsNone(predictor.forward_objs)
+
+    def test_upstream_gradnorm_leaves_its_task_weights_at_one(self):
+        """A property of the upstream trainers, recorded and not changed.
+
+        ``launch`` computes the gradient norms from the unweighted task
+        losses, so its balancing loss has no path to the task weights: they
+        keep their initial value 1, and ``gradnorm_loss.backward()`` adds the
+        gradient of the balancing loss to the network instead (pinned commit
+        and upstream main ``64773b5``).
+        """
+
+        import torch
+
+        data, seed = _com_data(rows=50), 4
+        config = _trainer_config("gradnorm", n_epochs=4)
+        for method in ("End2End-GradNorm", "MultiHead-GradNorm"):
+            with self.subTest(method=method):
+                _, trainer = _reference_joint_model(method, data, config, seed)
+                weights, = trainer.weight_opt.param_groups[0]["params"]
+                self.assertIsNone(weights.grad)
+                self.assertTrue(torch.equal(weights.detach(), torch.ones(2)))
+
+
 def _weights(model):
     """Tensors of a trained model; Tri-Mentoring keeps its proxies in a list."""
 
@@ -625,7 +808,7 @@ def _reference_models(
 
 
 class OfficialTrainerTests(unittest.TestCase):
-    """IOM, RoMA and Tri-Mentoring: the upstream trainers on unpruned rows."""
+    """IOM, RoMA, ICT and Tri-Mentoring: the upstream trainers on unpruned rows."""
 
     def setUp(self):
         if not OFFLINE_MOO_ROOT.exists():
@@ -717,6 +900,64 @@ class OfficialTrainerTests(unittest.TestCase):
             np.array_equal(a.numpy(), b.numpy())
             for a, b in zip(_weights(predictor.models[0]), _weights(untouched.models[0]))
         ))
+
+    def test_ict_equals_the_upstream_training_calls_with_the_device_bridge(self):
+        import torch
+
+        from experiments.DL_MOBO_baseline.official_neural import (
+            sort_on_run_device,
+            upstream_modules,
+            upstream_utils,
+        )
+
+        modules = upstream_modules()
+        trainer_module = modules.multiple_trainer
+        data, seed = _com_data(rows=50), 13
+        # K is the 128 that upstream's co-teaching loss is written for.
+        config = _trainer_config("ict", Tmax=2)
+        self.assertEqual(config["K"], 128)
+        predictor = self.fit("MultipleModels-ICT", data, config, seed)
+        self.assertEqual(upstream_utils().now_seed, seed)
+        for model in predictor.models:
+            self.assertIsInstance(model, modules.multiple_nets.ICTModel)
+            self.assertEqual([proxy.seed for proxy in model.models], [2024, 2025, 2026])
+        self.assertIs(trainer_module.get_trainer("ICT"), trainer_module.ICTTrainer)
+        device = modules.data.tkwargs["device"]
+        self.assert_same_weights(
+            predictor.models,
+            _reference_models(
+                "ICT", data, config, seed, set_seed=upstream_utils().set_seed,
+                prepare=lambda trainer: sort_on_run_device(trainer, trainer_module, device),
+            ),
+        )
+        # The bridge leaves the module as it found it.
+        self.assertIs(trainer_module.np, np)
+        # The mentoring steps change the proxies that NSGA-II later queries.
+        untouched = self.fit("MultipleModels-ICT", data, dict(config, Tmax=0), seed)
+        self.assertFalse(all(
+            np.array_equal(a.numpy(), b.numpy())
+            for a, b in zip(_weights(predictor.models[0]), _weights(untouched.models[0]))
+        ))
+        if not torch.cuda.is_available():
+            # Upstream's ``.cuda()`` stops the unbridged trainer here.
+            with self.assertRaises((AssertionError, RuntimeError)):
+                _reference_models(
+                    "ICT", data, config, seed, set_seed=upstream_utils().set_seed
+                )
+
+    def test_ict_bridge_only_moves_the_sorted_indices(self):
+        import torch
+
+        from experiments.DL_MOBO_baseline.official_neural import _RunDeviceNumpy
+
+        proxy = _RunDeviceNumpy(np, torch.device("cpu"))
+        self.assertIs(proxy.random, np.random)
+        self.assertEqual(proxy.pi, np.pi)
+        losses = torch.tensor([0.3, 0.1, 0.2])
+        index = proxy.argsort(losses).cuda()
+        self.assertIsInstance(index, torch.Tensor)
+        self.assertEqual(index.tolist(), np.argsort(losses.numpy()).tolist())
+        self.assertEqual(index.device, torch.device("cpu"))
 
     def test_iom_equals_the_upstream_training_calls_with_the_bridges(self):
         from experiments.DL_MOBO_baseline.official_neural import (

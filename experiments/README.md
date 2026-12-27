@@ -15,10 +15,11 @@ Run the two configured experiment groups separately from the repository root:
 .venv/bin/python experiments/run_primary_methods.py --dry-run
 .venv/bin/python experiments/run_primary_methods.py --resume
 
-# Twelve baselines: four classical main-registry baselines, six Off-MOO DL
-# baselines, PCD, and ParetoFlow. MultipleModels-TriMentoring and MOBO-Vallina
-# are left out of the default run and can be added with --methods (see
-# DL_MOBO_baseline/README.md).
+# Thirteen baselines: four classical main-registry baselines, six Off-MOO DL
+# baselines, MOBO-Vallina, PCD, and ParetoFlow. The GradNorm and PcGrad
+# trainers of End2End and MultiHead, MultipleModels-ICT and
+# MultipleModels-TriMentoring are left out of the default run and can be added
+# with --methods (see DL_MOBO_baseline/README.md).
 .venv/bin/python experiments/run_baselines.py --dry-run
 .venv/bin/python experiments/run_baselines.py --resume
 ```
@@ -436,8 +437,8 @@ Every `indices_N*.npy` is a prefix of the same permutation, so the configured
 offline datasets are nested. Here, `N` always means the number of selected
 official training-pool rows; it is distinct from the optimizer population size,
 which is configured separately as `pop_size=100`. The Off-MOO neural
-baselines (the three Vallina models and MultipleModels-COM, -IOM, -RoMA and
--TriMentoring) use the
+baselines (the three Vallina models, End2End and MultiHead with GradNorm and
+PcGrad, and MultipleModels-COM, -IOM, -RoMA, -ICT and -TriMentoring) use the
 upstream 90/10 training and validation split on the unpruned subset. They
 initialize NSGA-II using all N rows in Pareto-front order, filling any shortage,
 and search inside the bounds of the official problem, as every other method

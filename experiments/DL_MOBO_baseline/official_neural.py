@@ -4,8 +4,9 @@ The models, the data loaders and the trainers are the upstream objects in
 ``external/offline-moo``.  This module issues the calls of
 the upstream end2end, multi_head and multiple_models experiments on the
 N-row offline dataset of this repository and returns the trained models.
-The methods are the three Vallina models and the MultipleModels trainers
-COM, IOM, RoMA and Tri-Mentoring.
+The methods are the three Vallina models, the End2End and MultiHead models
+trained with GradNorm and PcGrad, and the MultipleModels trainers COM, IOM,
+RoMA, ICT and Tri-Mentoring.
 """
 
 from __future__ import annotations
@@ -40,7 +41,8 @@ from experiments.DL_MOBO_baseline.core import (
 
 # The trainer modules import these at module level.  wandb only tracks the
 # experiment.  In those modules ``higher`` serves the ICT trainer alone;
-# Tri-Mentoring uses the installed package through its own utilities.
+# Tri-Mentoring uses the installed package through its own utilities.  Both
+# methods are refused below when the package is missing.
 _UNUSED_TRAINER_IMPORTS = ("higher", "wandb")
 
 # Keys of the upstream ``configs/algorithm/<method>.yaml`` file and the
@@ -53,6 +55,10 @@ METHOD_SETTINGS = {
     },
 }
 TRI_MENTORING = "MultipleModels-TriMentoring"
+ICT = "MultipleModels-ICT"
+# Three proxies per objective, which upstream seeds through its own ``utils``
+# module; both trainers need the ``higher`` package.
+PROXY_ENSEMBLE_METHODS = (TRI_MENTORING, ICT)
 # Project switches of the IOM block, see ``apply_updates_after_backward`` and
 # ``track_particle_gradient``.
 IOM_ACCUMULATION_KEY = "keep_upstream_gradient_accumulation"
@@ -252,6 +258,54 @@ def track_particle_gradient(trainer, trainer_module) -> None:
     trainer.optimize = run
 
 
+class _RunDeviceIndex:
+    """Sorted indices whose ``cuda()`` is the tensor on the device of the run."""
+
+    def __init__(self, index, device):
+        self._index, self._device = index, device
+
+    def cuda(self):
+        import torch
+
+        return torch.as_tensor(self._index).to(self._device)
+
+
+class _RunDeviceNumpy:
+    """``numpy`` for the upstream co-teaching loss, see ``sort_on_run_device``."""
+
+    def __init__(self, numpy, device):
+        self._numpy, self._device = numpy, device
+
+    def __getattr__(self, name):
+        return getattr(self._numpy, name)
+
+    def argsort(self, *args, **kwargs):
+        return _RunDeviceIndex(self._numpy.argsort(*args, **kwargs), self._device)
+
+
+def sort_on_run_device(trainer, trainer_module, device) -> None:
+    """Let the ICT trainer run on a device other than the default CUDA device.
+
+    Upstream's ``loss_coteaching`` (main ``64773b5`` included) sorts the
+    losses with ``np.argsort(...).cuda()``, which stops on a machine without
+    CUDA.  Here the upstream statements run unchanged, and that ``cuda()``
+    call moves the sorted indices to the device of the run instead.  On the
+    default CUDA device the two are the same.
+    """
+
+    loss_coteaching = trainer.loss_coteaching
+
+    def run(*args, **kwargs):
+        numpy = trainer_module.np
+        trainer_module.np = _RunDeviceNumpy(numpy, device)
+        try:
+            return loss_coteaching(*args, **kwargs)
+        finally:
+            trainer_module.np = numpy
+
+    trainer.loss_coteaching = run
+
+
 def upstream_z_score(values: np.ndarray) -> Standardizer:
     """Statistics of ``DatasetBuilder.update_x_statistics`` on the given rows."""
 
@@ -299,7 +353,7 @@ def fit_official_predictor(
     import torch
 
     algorithm_keys, train_mode = METHOD_SETTINGS[method]
-    if method == TRI_MENTORING and importlib.util.find_spec("higher") is None:
+    if method in PROXY_ENSEMBLE_METHODS and importlib.util.find_spec("higher") is None:
         raise RuntimeError(
             f"{method} needs the `higher` package of requirements.txt."
         )
@@ -309,7 +363,7 @@ def fit_official_predictor(
     tkwargs["device"] = torch.device(device)
 
     set_seed(model_seed)
-    if method == TRI_MENTORING:
+    if method in PROXY_ENSEMBLE_METHODS:
         # The model and the trainer seed each proxy on their own and return to
         # the seed of the run, which upstream's set_seed records.
         upstream_utils().set_seed(int(model_seed))
@@ -363,11 +417,13 @@ def fit_official_predictor(
             warnings.filterwarnings("ignore", message=r"std\(\): degrees of freedom")
             trainer.launch(train_loader, val_loader, test_loader, retrain_model=True)
 
-    joint = method in ("End2End-Vallina", "MultiHead-Vallina")
+    # One model for all objectives: End2End and MultiHead with every trainer.
+    multi_head = method.startswith("MultiHead-")
+    joint = multi_head or method.startswith("End2End-")
     forward_objs = None
     with tempfile.TemporaryDirectory() as checkpoint_dir:
         if joint:
-            if method == "MultiHead-Vallina":
+            if multi_head:
                 model = upstream.multi_head_nets.MultiHeadModel(
                     n_dim=n_dim,
                     n_obj=n_obj,
@@ -430,6 +486,10 @@ def fit_official_predictor(
                     )
                     if not method_config.get(IOM_FIXED_PARTICLES_KEY, False):
                         track_particle_gradient(trainer, upstream.multiple_trainer)
+                elif method == ICT:
+                    sort_on_run_device(
+                        trainer, upstream.multiple_trainer, tkwargs["device"]
+                    )
                 train_loader, val_loader, test_loader = loaders(y0)
                 with bridge(upstream.multiple_trainer):
                     launch(trainer, train_loader, val_loader, test_loader)

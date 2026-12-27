@@ -285,9 +285,11 @@ method are registered but not part of the default run; select them with
 The baseline entry runs TGPR-MO, DDMOEA-GAN, Prob-RVEA, Prob-MOEA/D, six
 Off-MOO neural baselines (End2End-Vallina, MultiHead-Vallina,
 MultipleModels-Vallina, MultipleModels-COM, MultipleModels-IOM,
-MultipleModels-RoMA), PCD, and ParetoFlow. The default
-run also scores D(best). MultipleModels-TriMentoring and MOBO-Vallina are not
-part of the default run; select them with `--methods`.
+MultipleModels-RoMA), MOBO-Vallina, PCD, and ParetoFlow. The default
+run also scores D(best). Six more Off-MOO baselines are registered but not
+part of the default run: End2End-GradNorm, End2End-PcGrad, MultiHead-GradNorm,
+MultiHead-PcGrad, MultipleModels-ICT and MultipleModels-TriMentoring; select
+them with `--methods`.
 See the [neural and MOBO protocols](experiments/DL_MOBO_baseline/README.md).
 
 ```bash

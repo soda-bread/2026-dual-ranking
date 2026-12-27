@@ -34,11 +34,11 @@ class UnifiedDispatcherTest(unittest.TestCase):
         self.assertTrue(project_environment._includes_nas("nb201_test"))
 
     def test_unified_registry_holds_the_selectable_methods(self):
-        self.assertEqual(len(run_all_methods.ALL_METHODS), 26)
-        self.assertEqual(len(set(run_all_methods.ALL_METHODS)), 26)
+        self.assertEqual(len(run_all_methods.ALL_METHODS), 31)
+        self.assertEqual(len(set(run_all_methods.ALL_METHODS)), 31)
         self.assertEqual(
             {key: len(value) for key, value in run_all_methods.METHOD_GROUPS.items()},
-            {"main": 16, "dl_mobo": 8, "generative": 2},
+            {"main": 16, "dl_mobo": 13, "generative": 2},
         )
         self.assertTrue(
             set(run_all_methods.ALL_METHODS).isdisjoint(
@@ -80,12 +80,32 @@ class UnifiedDispatcherTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             run_all_methods.parse_args(["--dry-run"])
 
-    def test_two_experiment_groups_partition_the_18_default_methods(self):
+    def test_two_experiment_groups_partition_the_19_default_methods(self):
         primary = set(run_all_methods.PRIMARY_EXPERIMENT_METHODS)
         baselines = set(run_all_methods.BASELINE_EXPERIMENT_METHODS)
         self.assertEqual(len(primary), 6)
-        self.assertEqual(len(baselines), 12)
+        self.assertEqual(len(baselines), 13)
         self.assertIn("MultiHead-Vallina", baselines)
+        # In the default run on the user's decision.
+        self.assertIn("MOBO-Vallina", baselines)
+        self.assertIn(
+            "botorch", project_environment.METHOD_MODULES["MOBO-Vallina"].values()
+        )
+        # Registered on the user's decision, and selected by name.
+        for method in (
+            "End2End-GradNorm", "End2End-PcGrad",
+            "MultiHead-GradNorm", "MultiHead-PcGrad", "MultipleModels-ICT",
+        ):
+            self.assertIn(method, run_all_methods.ALL_METHODS)
+            self.assertIn(method, run_all_methods.OPTIONAL_BASELINE_METHODS)
+            self.assertIn("torch", project_environment.METHOD_MODULES[method].values())
+            self.assertEqual(
+                result_recording.baseline_result_path("out", method).name,
+                f"results_{method.lower().replace('-', '_')}.csv",
+            )
+        self.assertIn(
+            "higher", project_environment.METHOD_MODULES["MultipleModels-ICT"].values()
+        )
         self.assertIn("MultipleModels-IOM", baselines)
         self.assertIn("MultipleModels-RoMA", baselines)
         for method in (
@@ -105,7 +125,11 @@ class UnifiedDispatcherTest(unittest.TestCase):
         # Left out of the default run on the user's decision; still selectable.
         self.assertEqual(
             run_all_methods.OPTIONAL_BASELINE_METHODS,
-            ("MultipleModels-TriMentoring", "MOBO-Vallina"),
+            (
+                "End2End-GradNorm", "End2End-PcGrad",
+                "MultiHead-GradNorm", "MultiHead-PcGrad",
+                "MultipleModels-ICT", "MultipleModels-TriMentoring",
+            ),
         )
         self.assertTrue(baselines.isdisjoint(run_all_methods.OPTIONAL_BASELINE_METHODS))
         self.assertTrue(primary.isdisjoint(baselines))
@@ -320,13 +344,14 @@ class UnifiedDispatcherTest(unittest.TestCase):
     def test_optional_baselines_are_selectable_but_not_in_the_default_run(self, unified_main):
         run_baselines.main(["--dry-run"])
         default = run_all_methods.parse_args(unified_main.call_args.args[0])
-        self.assertNotIn("MOBO-Vallina", default.methods)
-        self.assertNotIn("MultipleModels-TriMentoring", default.methods)
+        self.assertIn("MOBO-Vallina", default.methods)
+        for method in run_all_methods.OPTIONAL_BASELINE_METHODS:
+            self.assertNotIn(method, default.methods)
         dl_command = dict(run_all_methods.build_commands(default))["dl_mobo"]
         self.assertEqual(
             dl_command[dl_command.index("--methods") + 1],
             "End2End-Vallina,MultiHead-Vallina,MultipleModels-Vallina,MultipleModels-COM,"
-            "MultipleModels-IOM,MultipleModels-RoMA",
+            "MultipleModels-IOM,MultipleModels-RoMA,MOBO-Vallina",
         )
 
         for method in run_all_methods.OPTIONAL_BASELINE_METHODS:

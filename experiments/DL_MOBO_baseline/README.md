@@ -1,7 +1,8 @@
 # Off-MOO DL and MOBO baselines
 
-The default baseline entry runs six neural methods from
-[Off-MOO-Bench](https://github.com/lamda-bbo/offline-moo).
+The default baseline entry runs seven methods from
+[Off-MOO-Bench](https://github.com/lamda-bbo/offline-moo): six neural methods
+and MOBO.
 The names retain the upstream spelling `Vallina`. The submodule is pinned to
 `1f62a521a171b94ab90e73715a272931f42a1395`.
 
@@ -11,17 +12,27 @@ The names retain the upstream spelling `Vallina`. The submodule is pinned to
 - `MultipleModels-COM` trains a separate conservative model per objective.
 - `MultipleModels-IOM` trains a separate invariant objective model per objective.
 - `MultipleModels-RoMA` trains a separate RoMA model per objective.
+- `MOBO-Vallina` fits a GP per objective and selects the solutions with one
+  round of Bayesian optimization ([details](#mobo-vallina)).
 
-Two more methods are available by explicit selection (`--methods`):
-`MultipleModels-TriMentoring`, which trains three proxies per objective and
-fine-tunes them with Tri-Mentoring and is left out for its
-[cost](#cost), and [MOBO-Vallina](#mobo-vallina). This directory's `run.py`
-also supports all eight methods directly.
+Six more methods are registered and run only by explicit selection
+(`--methods`):
+
+- `End2End-GradNorm`, `End2End-PcGrad`, `MultiHead-GradNorm` and
+  `MultiHead-PcGrad` train the End2End and the MultiHead model with the
+  upstream GradNorm and PcGrad trainers
+  ([details](#end2end-and-multihead-with-gradnorm-and-pcgrad)).
+- `MultipleModels-ICT` trains three proxies per objective and lets each pair
+  learn from the third around one candidate ([details](#multiplemodels-ict)).
+- `MultipleModels-TriMentoring` trains three proxies per objective and
+  fine-tunes them with Tri-Mentoring; it is left out for its [cost](#cost).
+
+This directory's `run.py` also supports all thirteen methods directly.
 
 ## Neural training and search
 
 `official_neural.py` uses the upstream networks, trainers and data loader.
-All seven neural methods (the six above and Tri-Mentoring) receive the same
+All twelve neural methods (every method except MOBO-Vallina) receive the same
 N-row offline subset without pruning.
 The loader's `val_ratio: 0.9` assigns `int(0.9 * N)` rows to training and the
 remainder to validation. The MultipleModels methods create a fresh split
@@ -117,8 +128,41 @@ top-20% filter and its fivefold loss multiplier. The official 90/10 split
 applies to all N rows. At N = 50, each model trains on 45 rows and validates
 on the other 5. All 50 rows remain available for search initialization.
 
+## End2End and MultiHead with GradNorm and PcGrad
+
+`End2End-GradNorm`, `End2End-PcGrad`, `MultiHead-GradNorm` and
+`MultiHead-PcGrad` use the upstream trainer classes `End2EndGradNormTrainer`,
+`End2EndPcGradTrainer`, `MultiHeadGradNormTrainer` and
+`MultiHeadPcGradTrainer` on the upstream `End2EndModel` and `MultiHeadModel`,
+called as `end2end/experiment.py` and `multi_head/experiment.py` call them.
+The `gradnorm` and `pcgrad` blocks of `config.yaml` hold the values of the
+upstream algorithm files, which are the same for the two models. As for COM,
+`data_pruning: false` keeps all N rows (upstream keeps the best 20%), and the
+90/10 split applies to all N rows. A unit test compares the trained weights
+with those of the upstream calls.
+
+These four methods are not part of the default baseline run. Select them with
+`--methods` on `run_baselines.py` or on this directory's `run.py`.
+
+Properties of the upstream code that apply here as well (the pinned commit
+and upstream main `64773b5`):
+
+- **The GradNorm task weights stay at 1.** `launch` computes the gradient
+  norms from the unweighted task losses, so its balancing loss does not depend
+  on the task weights. `gradnorm_loss.backward()` leaves the gradient of the
+  weights empty and adds the gradient of the balancing loss to the gradient of
+  the network, which the optimizer of the network then applies. The trainer is
+  therefore equal-weight training on the mean squared error of each objective
+  with a penalty on unbalanced gradient norms. It does not adapt the task
+  weights, as the GradNorm paper does. A unit test records this.
+- **PcGrad** draws the order of its projections from Python's `random`, which
+  the seed of the run fixes.
+- Both trainers average the squared errors of a batch per objective. The
+  Vallina trainers sum them over the batch.
+
 ## MultipleModels-IOM, MultipleModels-RoMA and MultipleModels-TriMentoring
 
+[MultipleModels-ICT](#multiplemodels-ict) is described further below.
 The trainers are the upstream classes `InvariantObjectiveTrainer`,
 `RoMATrainer` and `TriMentoringTrainer`, called as
 `multiple_models/experiment.py` calls them. As for COM, `data_pruning: false`
@@ -220,6 +264,46 @@ these three problems the hypervolume is lower by 0.08 to 0.21. One offline
 seed does not decide which of the two is better. MultipleModels-Vallina
 scored 4.69, 4.59 and 12.14 in the same runs.
 
+## MultipleModels-ICT
+
+The trainer is the upstream class `ICTTrainer` on the upstream `ICTModel`,
+called as `multiple_models/experiment.py` calls it. As for the trainers
+above, `data_pruning: false` keeps all N rows, the 90/10 split applies to all
+N rows, and the trainer receives the `num_solutions` best rows of the
+objective. Every other entry of the `ict` block of `config.yaml` is the value
+of the upstream algorithm file. ICT is not part of the default baseline run;
+select it with `--methods MultipleModels-ICT`.
+
+ICT trains three proxies per objective with the seeds 2024, 2025 and 2026, as
+Tri-Mentoring does. It then follows one candidate, the best offline row of
+the objective, for `Tmax: 100` steps. In every step the candidate descends
+the mean of the proxies, 128 points are drawn around it, and each pair of
+proxies is updated on the labels of the third, with sample weights that
+`higher` differentiates through a validation loss. NSGA-II searches the mean
+of the three proxies. The trainer needs the `higher` package
+(`requirements.txt`).
+
+**The upstream trainer stops without CUDA.** `loss_coteaching` sorts its
+losses with `np.argsort(...).cuda()` (also in upstream main `64773b5`).
+`sort_on_run_device` runs the upstream statements unchanged and lets that
+call move the sorted indices to the device of the run. On the default CUDA
+device the two are the same. A unit test compares the trained weights with
+those of the upstream calls under this bridge.
+
+Properties of the upstream code that apply here as well:
+
+- The validation rows of the sample weights are the `topk: 128` rows with the
+  highest values of the objective among the rows that the trainer receives
+  (`indexs[-self.topk:]`); below N = 128 these are all N rows.
+- One noise value is drawn per neighbour and added to every coordinate of the
+  candidate.
+- The eight sample weights multiply a column of losses and broadcast to a
+  matrix, so every loss is scaled by the sum of the weights. The update of a
+  proxy uses all 128 neighbours with that common factor.
+- `loss_coteaching` is written for 128 neighbours (`view(128)`), so `K` has
+  to stay 128. The trainer does not read `if_coteach`, `if_reweight` and
+  `interval`.
+
 ### Cost
 
 Measured on one Apple M1 thread with 30 variables, two objectives and the
@@ -227,8 +311,11 @@ configured network sizes, from a few epochs and steps each:
 
 | Method | N = 50 | N = 1000 |
 | --- | --- | --- |
+| End2End-GradNorm, MultiHead-GradNorm | 0.3 minutes | 0.8 to 1.5 minutes |
+| End2End-PcGrad, MultiHead-PcGrad | 0.6 minutes | 3.8 minutes |
 | IOM | 0.6 minutes | 5.5 minutes |
 | RoMA | 0.8 minutes | 1.3 minutes |
+| ICT | 2.9 minutes | 5.7 minutes |
 | Tri-Mentoring | 13 minutes | 2.6 hours |
 
 Tri-Mentoring spends this time in the mentoring steps: `min(N, 128)`
@@ -240,9 +327,8 @@ baseline run. Select it with `--methods MultipleModels-TriMentoring` on
 
 ## MOBO-Vallina
 
-MOBO-Vallina is not part of the default baseline run. Select it with
-`--methods MOBO-Vallina` on `run_baselines.py` or on this directory's
-`run.py`. The reasons, found while aligning it with the upstream code:
+MOBO-Vallina is part of the default baseline run. What applies to it, found
+while aligning it with the upstream code:
 
 - **Upstream normalizes the designs twice.** `mobo/experiment.py` min-max
   normalizes them, and `MOBOContinuous` normalizes the result again with the
@@ -256,7 +342,7 @@ MOBO-Vallina is not part of the default baseline run. Select it with
 - **Cost.** One run that selects 100 solutions took 1.6 minutes on RE21, 7
   minutes on ZDT1 and 15 minutes on DTLZ2 at `N=50` on one Apple M1 thread.
   A ZDT1 run at `N=1000` was stopped unfinished after 28 minutes. The
-  continuous tasks alone need 14,500 such runs.
+  continuous tasks alone need 14,500 such runs, and the 56 problems 28,000.
 - **The upstream sequence branch stops with an error.** For the MO-NAS and
   sequence tasks `mobo/experiment.py` unpacks three array dimensions from
   logits that the official tasks return as two-dimensional arrays (checked on
@@ -297,7 +383,7 @@ python3.11 scripts/setup_environment.py
 ```
 
 The DL requirements redirect to the repository's single Python 3.11 dependency
-set, which includes `higher` for Tri-Mentoring. Historical upstream pins are retained only as provenance in the vendored
+set, which includes `higher` for ICT and Tri-Mentoring. Historical upstream pins are retained only as provenance in the vendored
 source and must not be installed over this environment. Scientific-design
 tasks such as `molecule` additionally need their repository-owned task data.
 

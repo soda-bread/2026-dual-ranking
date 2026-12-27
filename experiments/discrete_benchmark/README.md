@@ -45,16 +45,17 @@ Use `--problems` to run a subset, for example `--problems BiTSP20,TriTSP20,BiKP5
 
 ## Baselines
 
-`run_baselines.py` runs its twelve baselines and the `D(best)` reference entry on these tasks as part of its default suite. `run_baselines.py --discrete` runs them on the discrete tasks alone and writes to `output/discrete_benchmark/`, the folder of the discrete primary entry. The runner uses the existing baseline configs for the five offline sample sizes (50, 100, 200, 400, and 1000), the 100 matched seed combinations per size, and each method's training and search budget. Use `--methods` or `--problems` to select a subset.
+`run_baselines.py` runs its thirteen baselines and the `D(best)` reference entry on these tasks as part of its default suite. `run_baselines.py --discrete` runs them on the discrete tasks alone and writes to `output/discrete_benchmark/`, the folder of the discrete primary entry. The runner uses the existing baseline configs for the five offline sample sizes (50, 100, 200, 400, and 1000), the 100 matched seed combinations per size, and each method's training and search budget. Use `--methods` or `--problems` to select a subset.
 
 ```bash
 python -u experiments/run_baselines.py --discrete --dry-run
 python -u experiments/run_baselines.py --discrete --max-workers 70 --resume
 ```
 
-TGPR-MO, DDMOEA-GAN, Prob-RVEA and Prob-MOEA/D use the discrete operators described above. The neural baselines search permutations directly and use normalized logits where applicable. MultipleModels-TriMentoring and MOBO-Vallina are not part of the default run and are selected with `--methods`. MOBO-Vallina follows Off-MOO's discrete GP and lower-confidence-bound search: the order kernel for permutation tasks, the transformed categorical kernel for the sequence and MO-NAS tasks, min-max objectives, and the GP training rows that the upstream code selects. NSGA-II searches the LCB with the same discrete operators for 200 generations and eliminates duplicates, as upstream does. Earlier MOBO results have a different protocol version and are rerun by `--resume`. PCD and ParetoFlow generate in continuous coordinates. Before scoring, they rank coordinates to recover permutations, or round and clamp the edit coordinates or architecture genes to their allowed values. DDMOEA-GAN uses the same projection for its synthetic training inputs.
+TGPR-MO, DDMOEA-GAN, Prob-RVEA and Prob-MOEA/D use the discrete operators described above. The neural baselines search permutations directly and use normalized logits where applicable. End2End-GradNorm, End2End-PcGrad, MultiHead-GradNorm, MultiHead-PcGrad, MultipleModels-ICT and MultipleModels-TriMentoring are not part of the default run and are selected with `--methods`. MOBO-Vallina follows Off-MOO's discrete GP and lower-confidence-bound search: the order kernel for permutation tasks, the transformed categorical kernel for the sequence and MO-NAS tasks, min-max objectives, and the GP training rows that the upstream code selects. NSGA-II searches the LCB with the same discrete operators for 200 generations and eliminates duplicates, as upstream does. Earlier MOBO results have a different protocol version and are rerun by `--resume`. PCD and ParetoFlow generate in continuous coordinates. Before scoring, they rank coordinates to recover permutations, or round and clamp the edit coordinates or architecture genes to their allowed values. DDMOEA-GAN uses the same projection for its synthetic training inputs.
 
-The three Vallina models and MultipleModels-COM, -IOM, -RoMA and -TriMentoring
+The three Vallina models, End2End and MultiHead with GradNorm and PcGrad, and
+MultipleModels-COM, -IOM, -RoMA, -ICT and -TriMentoring
 use the official logit encoder on discrete tasks that support it. The
 neural baselines use the 90/10 training and validation split without data
 pruning. Permutations enter their models without normalization. See

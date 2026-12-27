@@ -56,10 +56,16 @@ ALL_METHODS = tuple(
     method for methods in METHOD_GROUPS.values() for method in methods
 )
 # Selectable by name but not part of the default baseline run, on the user's
-# decision.  Tri-Mentoring needs up to hours for one model.  The upstream MOBO
-# code returns one repeated point on tasks whose bounds are not [0, 1] and
-# needs minutes for one run; see experiments/DL_MOBO_baseline/README.md.
-OPTIONAL_BASELINE_METHODS = ("MultipleModels-TriMentoring", "MOBO-Vallina")
+# decision: the GradNorm and PcGrad trainers, ICT, and Tri-Mentoring, which
+# needs up to hours for one model.  See experiments/DL_MOBO_baseline/README.md.
+OPTIONAL_BASELINE_METHODS = (
+    "End2End-GradNorm",
+    "End2End-PcGrad",
+    "MultiHead-GradNorm",
+    "MultiHead-PcGrad",
+    "MultipleModels-ICT",
+    "MultipleModels-TriMentoring",
+)
 DEFAULT_METHODS = tuple(
     method
     for method in ALL_METHODS
