@@ -327,15 +327,22 @@ baseline run. Select it with `--methods MultipleModels-TriMentoring` on
 
 ## MOBO-Vallina
 
-MOBO-Vallina is part of the default baseline run. What applies to it, found
-while aligning it with the upstream code:
+MOBO-Vallina is part of the default baseline run. For continuous tasks,
+`mobo.keep_upstream_normalization: false` (the default) normalizes designs
+once and uses `[0, 1]` bounds in the solver. The qNEHVI reference point is
+`1.1 * normalize_y(nadir)`, using the same per-objective minima and maxima
+as the training targets. This setting leaves discrete search and the final
+HV evaluation procedure unchanged.
+
+Set the flag to `true` to reproduce both upstream normalization choices.
 
 - **Upstream normalizes the designs twice.** `mobo/experiment.py` min-max
   normalizes them, and `MOBOContinuous` normalizes the result again with the
-  raw problem bounds. On a task whose bounds are not `[0, 1]`, every candidate
-  is mapped outside the box and then clamped by `Task.predict`. On RE21 at
+  raw problem bounds. With bounds other than `[0, 1]`, mapping candidates
+  back twice can send them outside the box, where `Task.predict` clamps them.
+  On RE21 at
   `N=50`, all 100 submitted solutions were the upper corner `(3, 3, 3, 3)` of
-  the box. ZDT1 and DTLZ2, whose bounds are `[0, 1]`, are not affected.
+  the box. On ZDT1 and DTLZ2 the second design transform is the identity.
 - **Upstream compares a raw reference point with normalized objectives.** The
   qNEHVI reference point is `1.1 * nadir` in raw objective units, while the
   objectives are min-max normalized.
@@ -354,11 +361,7 @@ What the implementation does:
   class, copied without changes; a unit test compares it with the submodule.
   The class fixes the qNEHVI settings (128 MC samples, 256 raw samples, 10
   restarts, 200 L-BFGS-B iterations, 100 solutions selected sequentially) and
-  the GP training cap of 256 rows in NSGA-II order. The module supplies the
-  data as `mobo/experiment.py` does: min-max normalized designs and
-  objectives, the problem bounds and `1.1 * nadir`.
-  `mobo.keep_upstream_normalization: false` normalizes the designs once and
-  expresses the reference point in normalized objective units instead.
+  the GP training cap of 256 rows in NSGA-II order.
 - BoTorch 0.10 does not accept the `partitioning` argument that the upstream
   class passes to qNEHVI. BoTorch 0.8.5, which upstream pins, accepts and
   ignores it, so the argument is dropped.

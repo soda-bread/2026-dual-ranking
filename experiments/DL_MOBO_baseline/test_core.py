@@ -311,7 +311,7 @@ class UpstreamCompatibilityTests(unittest.TestCase):
         self.assertEqual(BEST_ROWS_BLOCKS, ("iom", "roma", "ict", "trimentoring"))
         self.assertIs(config["iom"]["keep_upstream_gradient_accumulation"], False)
         self.assertIs(config["iom"]["keep_upstream_fixed_particles"], False)
-        self.assertIs(config["mobo"]["keep_upstream_normalization"], True)
+        self.assertIs(config["mobo"]["keep_upstream_normalization"], False)
         # Selected by name (user's decisions); MOBO-Vallina is in the default run.
         self.assertEqual(
             set(BASELINE_NAMES) - set(config["methods"]),

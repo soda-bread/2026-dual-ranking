@@ -274,7 +274,7 @@ mobo:
   # stays in raw objective units next to normalized objectives.
   # false: designs are normalized once and the reference point is expressed in
   # normalized objective units.
-  keep_upstream_normalization: true
+  keep_upstream_normalization: false
 
 output_dir: ../../output
 subset_cache_dir: ../data_subsets
