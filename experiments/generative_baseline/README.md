@@ -219,9 +219,10 @@ Example full run for one task:
 ```
 
 Defaults are defined in `config.yaml`. Run records are written to
-`results_pcd.csv` and `results_paretoflow.csv` directly under the selected output
-directory. Final candidates are stored in its `candidates/<method>/` subdirectory.
-Resume also reads an existing `generative_baselines.csv`.
+`results/results_pcd.csv` and `results/results_paretoflow.csv` in the selected
+output directory. Final candidates are stored in its `candidates/<method>/`
+subdirectory. Resume also reads a `generative_baselines.csv` of an older run
+that lies directly in the output directory.
 Successful rows are resumed by default. Use `--no-resume` to force a rerun.
 
 ## Implementation Scope

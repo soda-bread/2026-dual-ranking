@@ -8,8 +8,11 @@ VALLINA_NAMES = (
 BASELINE_NAMES = (
     *VALLINA_NAMES,
     "MultipleModels-COM",
+    "MultipleModels-IOM",
+    "MultipleModels-RoMA",
+    "MultipleModels-TriMentoring",
     "MOBO-Vallina",
 )
-PROTOCOL_VERSION = "off_moo_dl_baselines_official_pool_v3"
+PROTOCOL_VERSION = "off_moo_dl_baselines_official_pool_v4"
 
 __all__ = ["BASELINE_NAMES", "VALLINA_NAMES", "PROTOCOL_VERSION"]

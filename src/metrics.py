@@ -245,18 +245,44 @@ def score_percentiles(values, hv, obj_min, obj_max):
     }
 
 
+def clip_continuous_designs(problem, designs):
+    """Designs of a continuous task inside the problem bounds.
+
+    ``Task.predict`` of Off-MOO-Bench (upstream commit 64773b5, 2026-12-01)
+    clamps the designs of a continuous task into ``[xl, xu]`` before it
+    queries the true objective function.  This is its ``_clip_continuous_x``.
+    The designs of a discrete task are passed on as they are.
+    """
+
+    from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS
+
+    lower, upper = getattr(problem, "xl", None), getattr(problem, "xu", None)
+    if getattr(problem, "name", None) in DISCRETE_BENCHMARK_PROBLEMS or lower is None or upper is None:
+        return designs
+    return np.clip(designs, np.minimum(lower, upper), np.maximum(lower, upper))
+
+
 def evaluate_final_candidates(problem, candidates, metrics, *, surrogate_y=None, real_y=None):
-    """Evaluate a live run or score the already evaluated objectives of an archive."""
+    """Evaluate a live run or score the already evaluated objectives of an archive.
+
+    A live run is evaluated as Off-MOO-Bench evaluates a returned set:
+    continuous designs are clamped to the problem bounds first, and the
+    clamped designs are the candidates that this function returns.
+    """
     hv, obj_min, obj_max = metrics
+    finite_designs = None
     if candidates is not None or real_y is None:
         candidates = np.asarray(candidates, dtype=float)
         if candidates.ndim != 2 or candidates.shape[1] != int(problem.n_var) or not len(candidates):
             raise ValueError("Final candidates must be a nonempty decision matrix.")
+        # Upstream drops the rows with a non-finite design as it returned them.
+        finite_designs = np.isfinite(candidates).all(axis=1)
 
     feasible = None
     if real_y is None:
         from src.offline_moo_adapter import evaluate_offline_moo_objectives_and_feasibility
 
+        candidates = clip_continuous_designs(problem, candidates)
         real_y, feasible = evaluate_offline_moo_objectives_and_feasibility(problem, candidates)
     real_y = np.atleast_2d(real_y)
     count = len(real_y) if candidates is None else len(candidates)
@@ -264,8 +290,8 @@ def evaluate_final_candidates(problem, candidates, metrics, *, surrogate_y=None,
     if real_y.shape != expected_shape:
         raise ValueError(f"Expected real objectives of shape {expected_shape}, got {real_y.shape}.")
     valid = np.isfinite(real_y).all(axis=1)
-    if candidates is not None:
-        valid &= np.isfinite(candidates).all(axis=1)
+    if finite_designs is not None:
+        valid &= finite_designs
     if surrogate_y is not None:
         surrogate_y = np.atleast_2d(np.asarray(surrogate_y, dtype=float))
         if surrogate_y.shape != expected_shape:

@@ -81,5 +81,5 @@ sample_size_ablation:
   qr_memory_reserve_gb: 32
   qr_max_group_cap: 2
   qr_max_fit_cpus: 8
-  output_dir: ../output/standalone/official_pool
+  output_dir: ../output
   subset_cache_dir: data_subsets

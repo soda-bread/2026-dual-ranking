@@ -1,6 +1,6 @@
 # Off-MOO DL and MOBO baselines
 
-The default baseline entry runs four neural methods from
+The default baseline entry runs six neural methods from
 [Off-MOO-Bench](https://github.com/lamda-bbo/offline-moo).
 The names retain the upstream spelling `Vallina`. The submodule is pinned to
 `1f62a521a171b94ab90e73715a272931f42a1395`.
@@ -9,18 +9,25 @@ The names retain the upstream spelling `Vallina`. The submodule is pinned to
 - `MultiHead-Vallina` trains a shared feature extractor and one head per objective.
 - `MultipleModels-Vallina` trains a separate MLP per objective.
 - `MultipleModels-COM` trains a separate conservative model per objective.
+- `MultipleModels-IOM` trains a separate invariant objective model per objective.
+- `MultipleModels-RoMA` trains a separate RoMA model per objective.
 
-The fifth method, [MOBO-Vallina](#mobo-vallina), is available by explicit
-selection. This directory's `run.py` also supports all five methods directly.
+Two more methods are available by explicit selection (`--methods`):
+`MultipleModels-TriMentoring`, which trains three proxies per objective and
+fine-tunes them with Tri-Mentoring and is left out for its
+[cost](#cost), and [MOBO-Vallina](#mobo-vallina). This directory's `run.py`
+also supports all eight methods directly.
 
 ## Neural training and search
 
 `official_neural.py` uses the upstream networks, trainers and data loader.
-All four neural methods receive the same N-row offline subset without pruning.
+All seven neural methods (the six above and Tri-Mentoring) receive the same
+N-row offline subset without pruning.
 The loader's `val_ratio: 0.9` assigns `int(0.9 * N)` rows to training and the
-remainder to validation. The two MultipleModels methods create a fresh split
+remainder to validation. The MultipleModels methods create a fresh split
 per objective, following the upstream training loop. The joint models use
-one split across objectives. Search uses the final epoch's weights.
+one split across objectives. Search uses the weights that the trainer leaves
+in memory, as upstream does.
 
 The Vallina settings are 200 epochs, batch size 128 and Adam with an initial
 learning rate of 0.001 and cosine annealing. MultiHead uses the first entry
@@ -30,8 +37,9 @@ and prediction error measurement.
 
 NSGA-II starts from the offline rows in Pareto-front order and eliminates
 duplicates. The default budget is 100 generations with a population of 100.
-Continuous designs and logits use the min-max bounds of the official train
-and test designs. Permutations stay in their original representation.
+Continuous designs use the bounds `xl` and `xu` of the official problem, and
+logits the values that `to_logits` gives to the designs inside those bounds.
+Permutations stay in their original representation.
 Training uses only the selected offline subset. The final HV calculation
 uses the official train and test objective bounds and 2.2 times the
 normalized nadir point.
@@ -39,12 +47,24 @@ normalized nadir point.
 ### Where the search departs from the upstream code
 
 The search follows upstream `MOEASolver` as `end2end/experiment.py` and
-`multiple_models/experiment.py` call it: `[0, 1]` of the dataset min-max
-envelope, pymoo's default operators on continuous designs and logits, order
+`multiple_models/experiment.py` call it: a search in `[0, 1]`, pymoo's default
+operators on continuous designs and logits, order
 crossover, inversion mutation and start-from-zero repair on permutations,
 duplicate elimination, and a final population below 100 filled by repeating
 rows. The departures:
 
+- **Search bounds.** Upstream maps `[0, 1]` to the min-max envelope of its
+  dataset (training and test pool together). Here `[0, 1]` is mapped to the
+  bounds of the official problem, so that these baselines search the same
+  designs as every other method. The envelope never exceeds the bounds. On 28
+  of the 29 continuous problems it cuts at most 2.1% off a dimension; on
+  MO-Portfolio it cuts up to 88% off the upper bound, and End2End-Vallina and
+  MultipleModels-Vallina scored a lower hypervolume inside it (on average by
+  0.20 at `N = 50` and by 0.33 at `N = 1000`, six paired runs each). On the
+  logits tasks the two boxes are equal except on ZINC: its pools hold
+  positions up to 30 and tokens up to 19, while the problem allows positions
+  up to 256 and tokens up to 105. `search.keep_upstream_dataset_bounds: true`
+  selects the upstream envelope.
 - **Budget.** 100 generations with a population of 100; upstream runs 50
   generations with a population of 256.
 - **Decoding of searched logits.** On the MO-NAS and sequence tasks upstream
@@ -54,16 +74,27 @@ rows. The departures:
   other positions. None of the 12,084 official C-10/MOP1 training designs is
   recovered by `to_logits` followed by `to_integers` (58% of the positions
   match). `aligned_to_integers` reads the columns that belong to each
-  position. `search.keep_upstream_to_integers: true` calls upstream's
-  function instead.
+  position. `to_logits` also writes one class more than a position has; the
+  largest logit is therefore limited to the bounds of the position. This
+  matters where the values of a position start at 1 (14 of the 25 positions of
+  IN-1K/MOP1 to 3, 10 of the 21 of IN-1K/MOP7 and 8): every official design of
+  the logits tasks is recovered by `to_logits` followed by
+  `aligned_to_integers`. `search.keep_upstream_to_integers: true` calls
+  upstream's function instead.
 - **Model inputs on permutation tasks.** Upstream trains on the raw
   permutations (`normalize_xs: False`), but its surrogate problem passes every
   searched permutation through `denormalize_x` (min-max) and `normalize_x`
   (z-score) before the model. Here the model receives the permutation as it
   was trained.
 - **Small data.** Upstream fills a population shortage with its `lhs`
-  function, which returns real numbers. On permutation tasks the shortage is
-  filled with random permutations.
+  function, which returns real numbers of the searched cube. Continuous tasks
+  keep that fill; in task coordinates these are the rows that every other
+  method is filled up with. On the permutation, MO-NAS and sequence tasks the
+  shortage is filled with the uniformly drawn valid designs of
+  `src/official_initialization.py`, which every other method starts from; a
+  search over logits starts from the logits of those designs. With
+  `search.keep_upstream_dataset_bounds: true` a search over logits keeps
+  upstream's `lhs` fill.
 - **Infeasible architectures.** A search over logits can return C-10/MOP1
   architectures that the benchmark rejects. The shared evaluator drops them
   before scoring, as upstream does. In a trial at `N = 50` with 5 training
@@ -75,8 +106,8 @@ rows. The departures:
 
 To select MultiHead alone, use
 `.venv/bin/python experiments/run_baselines.py --methods MultiHead-Vallina`.
-Its results are written to `results_multihead_vallina.csv` in the selected
-output directory.
+Its results are written to `results/results_multihead_vallina.csv` in the
+selected output directory.
 
 ## MultipleModels-COM
 
@@ -85,6 +116,127 @@ conservative loss. Setting `com.data_pruning: false` disables both the
 top-20% filter and its fivefold loss multiplier. The official 90/10 split
 applies to all N rows. At N = 50, each model trains on 45 rows and validates
 on the other 5. All 50 rows remain available for search initialization.
+
+## MultipleModels-IOM, MultipleModels-RoMA and MultipleModels-TriMentoring
+
+The trainers are the upstream classes `InvariantObjectiveTrainer`,
+`RoMATrainer` and `TriMentoringTrainer`, called as
+`multiple_models/experiment.py` calls them. As for COM, `data_pruning: false`
+keeps all N rows (upstream keeps the best 20%), and the 90/10 split applies
+to all N rows. Every other entry of the `iom`, `roma` and `trimentoring`
+blocks of `config.yaml` is the value of the upstream algorithm file.
+
+Besides the data loaders, each trainer receives what upstream passes to it:
+
+- `best_x` and `best_y`: the `num_solutions` rows with the lowest standardized
+  value of the objective being trained, among all N rows.
+  `num_solutions: 256` is the value of upstream `configs/default.yaml`; below
+  N = 256 these are all N rows. IOM uses them as its particles, RoMA as its
+  solutions, and Tri-Mentoring takes its `topk: 128` candidates from them.
+- `x` and `y`: all N rows, from which Tri-Mentoring labels the neighbours of
+  a candidate.
+- `is_discrete`: the entry of the upstream task file
+  (`configs/task/<task>.yaml`). RoMA adds Gaussian noise to the training
+  designs unless it is true. It is true on the permutation, MO-NAS and
+  sequence tasks except NAS-Bench-201-Test, whose upstream file has no such
+  entry.
+
+Properties of the upstream code that apply here as well:
+
+- **IOM** fixes its network sizes (two hidden layers of 2048 units in the
+  representation and the forward model, a 128-unit representation, 512 units
+  in the discriminator) and does not read `hidden_size`.
+- **RoMA** fixes the hidden size at 64 and trains for `warmup_epochs: 50`; it
+  does not train for `n_epochs`. The 300 `updates` that follow change a copy
+  of the model and the solution particles, and upstream keeps neither. The
+  model that NSGA-II searches is the one after the warm-up: its weights are
+  identical with 0 and with 4 updates.
+- **Tri-Mentoring** always seeds its three proxies with 2024, 2025 and 2026;
+  the seed of the run decides the 90/10 split. After training, each of the
+  128 candidates is followed for `Tmax: 200` steps, and every step fine-tunes
+  the proxies. NSGA-II searches the mean of the three proxies. The trainer
+  needs the `higher` package (`requirements.txt`).
+
+### The upstream IOM training step does not run
+
+Two statements of `InvariantObjectiveTrainer.train_step` stop with an error.
+Both are in upstream main `64773b5`, and the upstream issue tracker does not
+mention them.
+
+- It passes two vectors to `spearman_correlation`, which reads the number of
+  columns of a matrix (`IndexError`). The value is only logged.
+  `vector_rank_correlation` passes the vectors on as one-column matrices.
+- It updates the forward model and then backpropagates the next loss through
+  the graph of the same forward pass. torch 1.5 and later stop there
+  (`modified by an inplace operation`); upstream installs torch 2.0.1.
+
+`apply_updates_after_backward` runs the upstream statements unchanged and
+applies the three updates when the step returns. Each optimizer applies the
+gradient of the loss whose `backward` call precedes its `step`:
+`mse - mmd_param * d_loss` for the forward and the representation model and
+`d_loss` for the discriminator. This is the training of the IOM paper: the
+discriminator learns to tell the two sets of representations apart, and the
+representation learns to make them alike.
+
+`iom.keep_upstream_gradient_accumulation: true` selects the other reading of
+the upstream statements, in which the gradients add up over the three
+`backward` calls, as `.grad` does. The discriminator then receives
+`1 - 2 * mmd_param = -3` times the gradient of its loss, so it moves to
+increase that loss. The upstream code does not show which of the two produced
+the published IOM results.
+
+### The upstream IOM particles do not move
+
+`InvariantObjectiveTrainer.optimize` computes the representation of the
+particles inside `torch.no_grad()`, and `entropy_coefficient` is 0. The
+gradient of the predicted score with respect to the particles is therefore
+zero, and the particles stay at the best offline rows for the whole training
+(`train/distance_from_start` stays 0; the same in upstream main `64773b5`).
+The IOM paper moves the particles through the representation,
+`x <- x + eta * grad_x f(phi(x))` (Algorithm 1, line 6), and upstream's COM
+trainer differentiates its score in the same step.
+
+`track_particle_gradient` runs the upstream statements of `optimize` with
+gradient tracking on. Each training step then moves the particles by
+`particle_lr` times the gradient of the predicted score, downhill because the
+benchmark minimizes. `iom.keep_upstream_fixed_particles: true` keeps the
+upstream behaviour.
+
+A local check at `N = 50` (offline seed 1, optimization seeds 1 to 3, the full
+budget) gave these means:
+
+| Problem | Particles | `MSEpre` | `MSEsur_real` | `HVreal` |
+| --- | --- | --- | --- | --- |
+| ZDT1 | fixed (upstream) | 0.48 | 0.31 | 4.26 |
+| ZDT1 | moving (default) | 1.52 | 0.07 | 4.18 |
+| RE21 | fixed (upstream) | 11,501 | 4,294 | 4.24 |
+| RE21 | moving (default) | 20,233 | 2,262 | 4.03 |
+| DTLZ2 | fixed (upstream) | 0.118 | 0.321 | 12.39 |
+| DTLZ2 | moving (default) | 0.100 | 0.051 | 12.26 |
+
+With moving particles the particles end 2 to 3 standardized units from their
+start, and the model is closer to the truth at the solutions it returns. On
+these three problems the hypervolume is lower by 0.08 to 0.21. One offline
+seed does not decide which of the two is better. MultipleModels-Vallina
+scored 4.69, 4.59 and 12.14 in the same runs.
+
+### Cost
+
+Measured on one Apple M1 thread with 30 variables, two objectives and the
+configured network sizes, from a few epochs and steps each:
+
+| Method | N = 50 | N = 1000 |
+| --- | --- | --- |
+| IOM | 0.6 minutes | 5.5 minutes |
+| RoMA | 0.8 minutes | 1.3 minutes |
+| Tri-Mentoring | 13 minutes | 2.6 hours |
+
+Tri-Mentoring spends this time in the mentoring steps: `min(N, 128)`
+candidates times 200 steps per objective, and every step passes all N rows
+through the three proxies. The 56 problems, five sample sizes and ten offline
+seeds need 2,800 such models, so Tri-Mentoring is not part of the default
+baseline run. Select it with `--methods MultipleModels-TriMentoring` on
+`run_baselines.py` or on this directory's `run.py`.
 
 ## MOBO-Vallina
 
@@ -145,7 +297,7 @@ python3.11 scripts/setup_environment.py
 ```
 
 The DL requirements redirect to the repository's single Python 3.11 dependency
-set. Historical upstream pins are retained only as provenance in the vendored
+set, which includes `higher` for Tri-Mentoring. Historical upstream pins are retained only as provenance in the vendored
 source and must not be installed over this environment. Scientific-design
 tasks such as `molecule` additionally need their repository-owned task data.
 
@@ -172,7 +324,7 @@ Small End2End smoke run:
   --device cpu
 ```
 
-The following command includes MOBO-Vallina alongside the four neural baselines.
+The following command runs MOBO-Vallina alongside four of the neural baselines.
 
 ```bash
 .venv/bin/python experiments/DL_MOBO_baseline/run.py \
@@ -216,18 +368,22 @@ allocation, start with 24--36 workers and use measured peak RSS to decide whethe
 more concurrent qNEHVI groups fit in the available RAM.
 
 Successful runs are skipped by default. Use `--no-resume` to run them again.
-Runs write one `results_<method>.csv` per method directly under the selected
-output directory and store candidate objectives under `candidates/<method>/`.
-Resume reads both the per-method files and an existing `dl_baselines.csv`.
+Runs write one `results/results_<method>.csv` per method in the selected
+output directory and store the final solutions under `candidates/<method>/`.
+Resume reads the per-method files and a `dl_baselines.csv` of an older run that
+lies directly in the output directory.
 
-The `+com_unpruned_90_10_v1` revision in `protocol_version` separates COM
-results from earlier runs with pruning or no validation holdout. Resume
+The `+com_unpruned_90_10_v2` revision in `protocol_version` separates COM
+results from earlier runs with pruning or no validation holdout, and the
+`_v2` revisions of the Vallina methods and COM separate their results from
+earlier runs that searched the dataset envelope. IOM, RoMA and Tri-Mentoring
+carry `+iom_unpruned_90_10_v2`, `+roma_unpruned_90_10_v1` and
+`+trimentoring_unpruned_90_10_v1`; `_v2` separates IOM results from runs whose
+particles did not move. Resume
 and summary selection use the current method revision.
 
-Protocol v3 fixes the LHS-fill seed used by neural methods when `N < 256`.
-Existing neural results for `N=50/100/200` must therefore be rerun. Neural
-results for `N=400/1000` and all MOBO results are numerically unaffected, but
-the v3 resume key intentionally treats their v2 rows as incomplete too. To
-retain those unaffected rows, change only their `protocol_version` field in the
-CSV from `off_moo_dl_baselines_official_pool_v2` to
-`off_moo_dl_baselines_official_pool_v3` before resuming.
+Protocol v4 (`off_moo_dl_baselines_official_pool_v4`) changes three things:
+the decoding of searched logits on the tasks with positions whose values start
+at 1, the fill-up of the initial population on the logits tasks, and the
+clipping of continuous designs before the true evaluation (see the root
+README). Rows of v3 and earlier are treated as incomplete and run again.

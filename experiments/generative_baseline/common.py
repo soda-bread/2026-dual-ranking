@@ -339,7 +339,7 @@ def result_key(row):
 
 
 def read_success_keys(path: Path):
-    from experiments.result_recording import candidate_archive_exists
+    from experiments.result_recording import candidate_archive_exists, run_directory
     from src.metrics import evaluation_references_are_current
     from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS
 
@@ -355,7 +355,7 @@ def read_success_keys(path: Path):
                 continue
             if (
                 row["problem"] in DISCRETE_BENCHMARK_PROBLEMS
-                and not candidate_archive_exists(path.parent, row)
+                and not candidate_archive_exists(run_directory(path), row)
             ):
                 continue
             for name in ("training_size", "offline_seed", "opt_seed", "configured_output_size"):

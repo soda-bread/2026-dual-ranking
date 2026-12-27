@@ -28,21 +28,43 @@ def candidate_archive_exists(output_dir, row):
     return bool(path) and (Path(output_dir) / path).is_file()
 
 
+# Every runner writes one file per method: results/results_<name>.csv.
+RESULT_DIRECTORY = "results"
+D_BEST_RESULT_NAME = "d_best"
+BASELINE_RESULT_NAMES = {
+    "Prob-RVEA": "prob_rvea",
+    "Prob-MOEA/D": "prob_moead",
+    "TGPR-MO": "tgpr_mo",
+    "DDMOEA-GAN": "ddmoea_gan",
+    "End2End-Vallina": "end2end_vallina",
+    "MultiHead-Vallina": "multihead_vallina",
+    "MultipleModels-Vallina": "multiplemodels_vallina",
+    "MultipleModels-COM": "multiplemodels_com",
+    "MultipleModels-IOM": "multiplemodels_iom",
+    "MultipleModels-RoMA": "multiplemodels_roma",
+    "MultipleModels-TriMentoring": "multiplemodels_trimentoring",
+    "MOBO-Vallina": "mobo_vallina",
+    "PCD": "pcd",
+    "ParetoFlow": "paretoflow",
+}
+
+
+def result_directory(output_dir):
+    return Path(output_dir) / RESULT_DIRECTORY
+
+
+def result_path(output_dir, name):
+    return result_directory(output_dir) / f"results_{name}.csv"
+
+
+def run_directory(result_file):
+    """The run folder of a result file; its rows name their candidate files from there."""
+    parent = Path(result_file).parent
+    return parent.parent if parent.name == RESULT_DIRECTORY else parent
+
+
 def baseline_result_path(output_dir, method):
-    names = {
-        "Prob-RVEA": "prob_rvea",
-        "Prob-MOEA/D": "prob_moead",
-        "TGPR-MO": "tgpr_mo",
-        "DDMOEA-GAN": "ddmoea_gan",
-        "End2End-Vallina": "end2end_vallina",
-        "MultiHead-Vallina": "multihead_vallina",
-        "MultipleModels-Vallina": "multiplemodels_vallina",
-        "MultipleModels-COM": "multiplemodels_com",
-        "MOBO-Vallina": "mobo_vallina",
-        "PCD": "pcd",
-        "ParetoFlow": "paretoflow",
-    }
-    return Path(output_dir) / f"results_{names[method]}.csv"
+    return result_path(output_dir, BASELINE_RESULT_NAMES[method])
 
 
 def append_csv_rows(path, fields, rows, *, keep_other_fields=False):

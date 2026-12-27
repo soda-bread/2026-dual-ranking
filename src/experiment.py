@@ -19,7 +19,6 @@ from pymoo.util.misc import from_dict
 from src.survival import (
     Survival_dr,
     Survival_eb_shrinkage,
-    Survival_ebu_only,
     Survival_ebu_only_sort,
     Survival_nsga3_ebu,
     Survival_sms_emoa,
@@ -73,7 +72,6 @@ def make_survival(
         )
     ebu_survival_types = {
         "ebu_dr": Survival_eb_shrinkage,
-        "ebu_only": Survival_ebu_only,
         "ebu_only_sort": Survival_ebu_only_sort,
     }
     if method not in ebu_survival_types:
@@ -209,10 +207,9 @@ def build_optimization_algorithm(
         from src.discrete_benchmark import integer_decisions
 
         initial_population = integer_decisions(initial_population)
-    # Official-pool experiments can intentionally use fewer offline rows than
-    # the optimizer population (for example, N=50 with pop_size=100). Their
-    # deterministic initializer then samples with replacement. If pymoo removed
-    # those repeated rows, generation 1 would be undersized and the shared
+    # The initial population holds each offline row once, but the offline rows
+    # of a discrete task can repeat a design. If pymoo removed those repeated
+    # rows, generation 1 would be undersized and the shared
     # population/evaluation budget would be violated.
     repeated_initial_rows = (
         initial_population is not None
@@ -655,7 +652,6 @@ def run_experiment(
             problem_name=problem_name,
             use_surrogate=use_surrogate,
             models=models,
-            objective_transform=getattr(survival_function, "objective_transform", None),
         )
 
         snapshots = None
@@ -731,14 +727,9 @@ def run_experiment(
                     f"got {live_count}."
                 )
 
-        # Use the original surrogate objectives to measure prediction error.
-        prediction_key = (
-            "F_sur" if benchmark_problem_GPR.objective_transform is not None else "F"
-        )
-
         def score_population(members):
             """True-objective metrics of decisions, with the surrogate error at them."""
-            predicted = benchmark_problem_GPR.evaluate(members, return_values_of=[prediction_key])
+            predicted = benchmark_problem_GPR.evaluate(members, return_values_of=["F"])
             return evaluate_final_candidates(
                 problem, members, (hv, obj_min, obj_max), surrogate_y=predicted,
             )

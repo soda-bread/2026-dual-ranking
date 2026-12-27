@@ -31,8 +31,7 @@ from experiments.method_registry import D_BEST_METHOD  # noqa: E402
 from src.problem_specs import PROBLEM_SPECS, canonical_problem_name  # noqa: E402
 
 
-PROTOCOL_VERSION = "d_best_v2_offline_subset_off_moo_selection"
-RESULT_FILENAME = "results_d_best.csv"
+PROTOCOL_VERSION = "d_best_v3_offline_subset_one_hv_for_every_percentile"
 RESULT_FIELDS = (
     "problem", "method", "dataset_source", "protocol_version",
     "configured_n_gen", "configured_pop_size", "training_size",
@@ -56,7 +55,9 @@ def _csv(value, cast=str):
 
 
 def result_path(output_dir):
-    return Path(output_dir) / RESULT_FILENAME
+    from experiments.result_recording import D_BEST_RESULT_NAME, result_path as method_result_path
+
+    return method_result_path(output_dir, D_BEST_RESULT_NAME)
 
 
 def _key(row):
@@ -92,10 +93,10 @@ def score_subset(problem, data, output_size):
     """Return the D(best) hypervolume of one offline subset and its context."""
 
     from src.metrics import (
+        HV_COLUMNS,
         best_solution_indices,
         candidate_metric_context,
         score_objectives,
-        score_percentiles,
     )
 
     stored = np.asarray(data["y_offline"], dtype=float)
@@ -105,9 +106,10 @@ def score_subset(problem, data, output_size):
         problem, None, data["metric_reference_values"],
     )
     return {
-        "HVreal": score_objectives(selected, hv, obj_min, obj_max),
-        # Scored like a returned set, so D(best) can be ranked at every percentile.
-        **score_percentiles(selected, hv, obj_min, obj_max),
+        # Off-MOO-Bench computes one D(best) hypervolume and enters it in the
+        # 100th, 75th and 50th percentile tables alike (process_results.py);
+        # it does not remove the best rows of D(best) for a percentile.
+        **dict.fromkeys(HV_COLUMNS, score_objectives(selected, hv, obj_min, obj_max)),
         "objective_min": obj_min,
         "objective_max": obj_max,
         "normalized_ref": hv.ref_point,
@@ -201,7 +203,7 @@ def parse_args(argv=None):
         args.output_size = args.pop_size
     args.output_dir = (
         args.output_dir.resolve() if args.output_dir
-        else REPO_ROOT / "output" / "baselines"
+        else REPO_ROOT / "output"
     )
     args.subset_cache_dir = (
         args.subset_cache_dir.resolve() if args.subset_cache_dir

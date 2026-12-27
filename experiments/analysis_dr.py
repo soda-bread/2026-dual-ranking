@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create paired primary comparisons, including the EBU-only ablation."""
+"""Create paired comparisons of EBU-DR with the other primary categories."""
 
 from __future__ import annotations
 
@@ -183,14 +183,14 @@ def main(argv=None):
     parser.add_argument(
         "--results-dir",
         type=Path,
-        default=REPO_ROOT / "output" / "primary_methods",
+        default=REPO_ROOT / "output",
     )
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--metric", default="HVreal")
     parser.add_argument(
         "--controls",
         default="normal,dr,ctrl_duplicate",
-        help="comma-separated controls: normal, dr, ebu_only, ebu_only_sort, ctrl_duplicate",
+        help="comma-separated controls: normal, dr, ebu_only_sort, ctrl_duplicate",
     )
     args = parser.parse_args(argv)
     controls = tuple(value.strip() for value in args.controls.split(",") if value.strip())

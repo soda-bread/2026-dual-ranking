@@ -229,6 +229,71 @@ class SelectionTests(unittest.TestCase):
         )
 
 
+class BoundaryClippingTests(unittest.TestCase):
+    """Task.predict of upstream main clamps continuous designs before the oracle."""
+
+    def test_continuous_designs_are_clamped_as_upstream_clamps_them(self):
+        from src.metrics import clip_continuous_designs
+
+        problem = SimpleNamespace(
+            name="re21", n_var=3,
+            xl=np.array([0.0, -1.0, 5.0]), xu=np.array([1.0, 1.0, 2.0]),
+        )
+        designs = np.array([[-0.5, 0.25, 3.0], [1.5, -2.0, 9.0], [np.nan, 2.0, 1.0]])
+        # Upstream's _clip_continuous_x: np.clip between min(xl, xu) and max(xl, xu).
+        expected = np.clip(designs, [0.0, -1.0, 2.0], [1.0, 1.0, 5.0])
+        clipped = clip_continuous_designs(problem, designs)
+        np.testing.assert_array_equal(clipped, expected)
+        np.testing.assert_array_equal(clipped[:2], [[0.0, 0.25, 3.0], [1.0, -1.0, 5.0]])
+        self.assertEqual(clipped.dtype, designs.dtype)
+        # A discrete task has no boundary repair upstream.
+        discrete = SimpleNamespace(name="bitsp20", n_var=3, xl=problem.xl, xu=problem.xu)
+        self.assertIs(clip_continuous_designs(discrete, designs), designs)
+
+    def test_upstream_main_clamps_in_task_predict(self):
+        from src.offline_moo_adapter import offline_moo_root
+
+        try:
+            source = (offline_moo_root() / "off_moo_bench" / "task.py").read_text(encoding="utf-8")
+        except (OSError, RuntimeError) as error:
+            self.skipTest(f"Off-MOO-Bench is not available: {error}")
+        if "_clip_continuous_x" not in source:
+            self.skipTest("The pinned Off-MOO-Bench revision precedes upstream commit 64773b5.")
+        for statement in (
+            "lb = np.minimum(xl, xu)", "ub = np.maximum(xl, xu)",
+            "clipped = np.clip(x_batch, lb, ub)",
+        ):
+            self.assertIn(statement, source)
+
+    def test_final_evaluation_scores_the_clamped_designs(self):
+        from pymoo.core.problem import Problem
+
+        from src.metrics import evaluate_final_candidates
+
+        class Sum(Problem):
+            name = "re21"
+
+            def __init__(self):
+                super().__init__(n_var=2, n_obj=2, xl=np.zeros(2), xu=np.ones(2))
+
+            def _evaluate(self, x, out, *args, **kwargs):
+                out["F"] = np.column_stack((x.sum(axis=1), 2.0 - x.sum(axis=1)))
+
+        metrics = candidate_metric_context("re21", None, np.array([[0.0, 0.0], [2.0, 2.0]]))
+        designs = np.array([[0.25, 0.5], [1.75, -3.0], [np.inf, 0.5], [0.5, np.nan]])
+        evaluation = evaluate_final_candidates(Sum(), designs, metrics)
+        # The design outside the box is evaluated at its nearest point of the
+        # box; a non-finite design is dropped as upstream drops it.
+        np.testing.assert_array_equal(evaluation["candidates"], [[0.25, 0.5], [1.0, 0.0]])
+        np.testing.assert_array_equal(evaluation["real_y"], [[0.75, 1.25], [1.0, 1.0]])
+        # Objectives that are already evaluated are scored as they are.
+        archived = evaluate_final_candidates(
+            Sum(), designs[:2], metrics, real_y=np.array([[0.75, 1.25], [0.2, 0.3]]),
+        )
+        np.testing.assert_array_equal(archived["candidates"], designs[:2])
+        np.testing.assert_array_equal(archived["real_y"], [[0.75, 1.25], [0.2, 0.3]])
+
+
 class DBestTests(unittest.TestCase):
     @staticmethod
     def _data():
@@ -248,9 +313,11 @@ class DBestTests(unittest.TestCase):
         self.assertEqual(scored["selected_count"], 5)
         best = FRONTS[[0, 1, 2, 3, 6]]
         self.assertEqual(scored["HVreal"], score_objectives(best, hv, lower, upper))
-        self.assertEqual(
-            {name: scored[name] for name in ("HVreal_75th", "HVreal_50th")},
-            score_percentiles(best, hv, lower, upper),
+        # As in the Off-MOO-Bench tables: the one D(best) hypervolume at every
+        # percentile, not the hypervolume left after its best rows are removed.
+        self.assertEqual({scored[name] for name in HV_COLUMNS}, {scored["HVreal"]})
+        self.assertLess(
+            score_percentiles(best, hv, lower, upper)["HVreal_50th"], scored["HVreal"]
         )
         # With fewer offline rows than requested, every finite row is kept.
         self.assertEqual(d_best.score_subset("zdt1", self._data(), 100)["selected_count"], 7)
@@ -269,7 +336,7 @@ class DBestTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             path = d_best.result_path(directory)
-            self.assertEqual(path, Path(directory) / "results_d_best.csv")
+            self.assertEqual(path, Path(directory) / "results" / "results_d_best.csv")
             self.assertEqual(d_best.read_success_keys(path), set())
             failed = dict(rows[1], opt_seed=3, status="failed", HVreal="")
             stale = dict(rows[1], opt_seed=4, hv_reference_point_normalized="[1.1, 1.1]")

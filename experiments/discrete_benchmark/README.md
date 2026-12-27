@@ -1,6 +1,6 @@
 # Discrete benchmark
 
-The discrete Off-MOO-Bench tasks that have at most three objectives and at most 100 items are part of the default problem suite: `experiments/run_primary_methods.py` and `experiments/run_baselines.py` run them together with the continuous problems and write to `output/primary_methods/` and `output/baselines/`. The primary entry runs `NSGA-II`, `NSGA-II + DR`, `NSGA-II + EBU-DR`, and `NSGA-II + EBU-only` with GPR-RBF, GPR-Matérn, QR, and BNN on them. This page describes the tasks, their assets, and the two entries that run the discrete tasks alone. The runner uses the offline sample sizes and seeds in `experiments/config_official_pool.yaml`. By default it runs $N \in \{50,100,200,400,1000\}$, with 100 matched seed combinations per method, problem, and size, and 10,000 surrogate evaluations per run.
+The discrete Off-MOO-Bench tasks that have at most three objectives and at most 100 items are part of the default problem suite: `experiments/run_primary_methods.py` and `experiments/run_baselines.py` run them together with the continuous problems and write to `output/`. The primary entry runs `NSGA-II` and `NSGA-II + DR` with GPR-RBF, GPR-Matérn, and QR on them; `NSGA-II + EBU-DR` and the BNN methods run when they are selected with `--methods`. This page describes the tasks, their assets, and the two entries that run the discrete tasks alone. The runner uses the offline sample sizes and seeds in `experiments/config_official_pool.yaml`. By default it runs $N \in \{50,100,200,400,1000\}$, with 100 matched seed combinations per method, problem, and size, and 10,000 surrogate evaluations per run.
 
 | Family | Problems | Decision variables |
 |---|---|---|
@@ -45,22 +45,22 @@ Use `--problems` to run a subset, for example `--problems BiTSP20,TriTSP20,BiKP5
 
 ## Baselines
 
-`run_baselines.py` runs its ten baselines and the `D(best)` reference entry on these tasks as part of its default suite. `run_baselines.py --discrete` runs them on the discrete tasks alone and writes to `output/discrete_benchmark/baselines/`. The runner uses the existing baseline configs for the five offline sample sizes (50, 100, 200, 400, and 1000), the 100 matched seed combinations per size, and each method's training and search budget. Use `--methods` or `--problems` to select a subset.
+`run_baselines.py` runs its twelve baselines and the `D(best)` reference entry on these tasks as part of its default suite. `run_baselines.py --discrete` runs them on the discrete tasks alone and writes to `output/discrete_benchmark/`, the folder of the discrete primary entry. The runner uses the existing baseline configs for the five offline sample sizes (50, 100, 200, 400, and 1000), the 100 matched seed combinations per size, and each method's training and search budget. Use `--methods` or `--problems` to select a subset.
 
 ```bash
 python -u experiments/run_baselines.py --discrete --dry-run
 python -u experiments/run_baselines.py --discrete --max-workers 70 --resume
 ```
 
-TGPR-MO, DDMOEA-GAN, Prob-RVEA and Prob-MOEA/D use the discrete operators described above. The neural baselines search permutations directly and use normalized logits where applicable. MOBO-Vallina is not part of the default run and is selected with `--methods MOBO-Vallina`. It follows Off-MOO's discrete GP and lower-confidence-bound search: the order kernel for permutation tasks, the transformed categorical kernel for the sequence and MO-NAS tasks, min-max objectives, and the GP training rows that the upstream code selects. NSGA-II searches the LCB with the same discrete operators for 200 generations and eliminates duplicates, as upstream does. Earlier MOBO results have a different protocol version and are rerun by `--resume`. PCD and ParetoFlow generate in continuous coordinates. Before scoring, they rank coordinates to recover permutations, or round and clamp the edit coordinates or architecture genes to their allowed values. DDMOEA-GAN uses the same projection for its synthetic training inputs.
+TGPR-MO, DDMOEA-GAN, Prob-RVEA and Prob-MOEA/D use the discrete operators described above. The neural baselines search permutations directly and use normalized logits where applicable. MultipleModels-TriMentoring and MOBO-Vallina are not part of the default run and are selected with `--methods`. MOBO-Vallina follows Off-MOO's discrete GP and lower-confidence-bound search: the order kernel for permutation tasks, the transformed categorical kernel for the sequence and MO-NAS tasks, min-max objectives, and the GP training rows that the upstream code selects. NSGA-II searches the LCB with the same discrete operators for 200 generations and eliminates duplicates, as upstream does. Earlier MOBO results have a different protocol version and are rerun by `--resume`. PCD and ParetoFlow generate in continuous coordinates. Before scoring, they rank coordinates to recover permutations, or round and clamp the edit coordinates or architecture genes to their allowed values. DDMOEA-GAN uses the same projection for its synthetic training inputs.
 
-End2End-Vallina, MultiHead-Vallina, MultipleModels-Vallina and MultipleModels-COM
-use the official logit encoder on discrete tasks that support it. The four
+The three Vallina models and MultipleModels-COM, -IOM, -RoMA and -TriMentoring
+use the official logit encoder on discrete tasks that support it. The
 neural baselines use the 90/10 training and validation split without data
 pruning. Permutations enter their models without normalization. See
 [the neural baseline protocol](../DL_MOBO_baseline/README.md#neural-training-and-search).
 
-With `--discrete`, the output root is `output/discrete_benchmark/baselines/`. The raw result files are `csv/results_tgpr_mo.csv`, `csv/results_ddmoea_gan.csv`, `csv/results_prob_rvea.csv`, `csv/results_prob_moead.csv`, and per-method CSVs for the neural and generative methods, including `results_multihead_vallina.csv`. Each `candidate_file` path is relative to the output root. With `--resume`, saved successful rows with candidate archives are skipped. Failed rows, missing rows, and rows with missing archives are run again.
+With `--discrete`, the output root is `output/discrete_benchmark/`. Every method has one raw result file under `results/`, for example `results/results_tgpr_mo.csv`, `results/results_prob_rvea.csv` and `results/results_multihead_vallina.csv`. Each `candidate_file` path is relative to the output root. With `--resume`, saved successful rows with candidate archives are skipped. Failed rows, missing rows, and rows with missing archives are run again.
 
 ## Server files and Slurm submission
 

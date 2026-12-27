@@ -146,5 +146,5 @@ paretoflow:
   # and ranks the negated predictions as if they were minimized.
   keep_upstream_selection: false
 
-output_dir: ../../output/standalone/generative
+output_dir: ../../output
 subset_cache_dir: ../data_subsets

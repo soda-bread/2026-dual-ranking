@@ -821,14 +821,83 @@ def _evaluate_solution(
         "hv_real": evaluation["HVreal"],
         "hv_percentiles": {name: evaluation[name] for name in HV_PERCENTILES},
         "non_finite_candidate_count": non_finite_candidate_count,
-    }
-    if getattr(benchmark_problem, "name", None) in DISCRETE_BENCHMARK_PROBLEMS:
-        result["candidate_arrays"] = {
+        # Saved by the runner as the candidate archive of the run.
+        "candidate_arrays": {
             "X": evaluation["candidates"],
             "F_real": evaluation["real_y"],
             "F_surrogate": evaluation["surrogate_y"],
-        }
+        },
+    }
     return result
+
+
+def _history_values(result):
+    """Metrics of one scored population that are recorded per generation."""
+
+    if result.get("no_feasible_solution"):
+        raise ValueError(result.get("no_feasible_reason") or "no finite feasible solution")
+    return {
+        "MSEsur_real": result["mse_sur_real"],
+        "HVreal": result["hv_real"],
+        **result["hv_percentiles"],
+        "solution_count": int(result["solution_count"]),
+    }
+
+
+def _record_desdeo_generations(evolver, generations):
+    """Copy the live population of the generations that are scored later.
+
+    Generation 1 is the initial population, and every ``_next_gen`` call of a
+    DESDEO evolver completes one more.  Only copies are taken, so the search
+    is unchanged.  Call this after the evolver is fully set up.
+    """
+
+    generations = frozenset(int(generation) for generation in generations or ())
+    snapshots = {}
+    if not generations:
+        return snapshots
+
+    def copy_population():
+        generation = 1 + int(getattr(evolver, "_current_gen_count", 0))
+        if generation in generations:
+            snapshots[generation] = {
+                "X": np.array(evolver.population.individuals, dtype=float, copy=True),
+                "F": np.array(evolver.population.objectives, dtype=float, copy=True),
+            }
+
+    next_gen = evolver._next_gen
+
+    def recorded_next_gen():
+        outcome = next_gen()
+        copy_population()
+        return outcome
+
+    evolver._next_gen = recorded_next_gen
+    copy_population()
+    return snapshots
+
+
+def _add_generation_history(result, snapshots, score, n_gen):
+    """Score the recorded populations, after the search and its timing.
+
+    ``score(snapshot)`` evaluates one recorded population like the final one.
+    The population of generation ``n_gen`` is the final one, whose metrics
+    ``result`` holds already.  The time spent here is reported separately, so
+    that the runner keeps it out of the measured runtimes.
+    """
+
+    if not snapshots:
+        return
+    from src.generation_history import collect_history
+
+    started = time.time()
+    known = {}
+    if not result.get("no_feasible_solution"):
+        known[int(n_gen)] = _history_values(result)
+    result["generation_metrics"] = collect_history(
+        snapshots, lambda snapshot: _history_values(score(snapshot)), known=known,
+    )
+    result["history_time"] = time.time() - started
 
 
 def _predict_desdeo_surrogate(surrogate_problem, x_data):
@@ -1054,6 +1123,9 @@ def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds, *, me
                     repair_population_add=True,
                 )
                 _install_discrete_desdeo_variation(evolver.population, benchmark_problem, seed)
+            snapshots = _record_desdeo_generations(
+                evolver, config.get("history_generations") if official_pool_mode else None
+            )
             while evolver.continue_evolution():
                 evolver.iterate()
             elapsed = time.time() - start_time
@@ -1086,6 +1158,18 @@ def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds, *, me
                 obj_min,
                 obj_max,
                 final_output_size=population_size if official_pool_mode else None,
+            )
+            _add_generation_history(
+                result,
+                snapshots,
+                # As _fixed_desdeo_output: the surrogate means at the designs.
+                lambda snapshot: _evaluate_solution(
+                    benchmark_problem,
+                    snapshot["X"],
+                    _predict_desdeo_surrogate(surrogate_problem, snapshot["X"]),
+                    hv, obj_min, obj_max, final_output_size=population_size,
+                ),
+                config.get("n_gen", 100),
             )
             result.update(run_counters)
             result["offline_test_mse"] = float(offline_test_mse)
@@ -1218,10 +1302,14 @@ def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds, *, m
                     (int(config.get("n_gen", 100)) - 1) * population_size
                 )
                 evolver.selection_operator.use_absolute_pbi_projection = True
+                snapshots = _record_desdeo_generations(
+                    evolver, config.get("history_generations")
+                )
                 # Exactly one iteration containing n_gen - 1 offspring
                 # generations; the initial population is generation 1.
                 evolver.iterate()
             else:
+                snapshots = {}
                 _install_prob_moead_numeric_compatibility(evolver.population)
                 while evolver.continue_evolution():
                     evolver.iterate()
@@ -1243,6 +1331,16 @@ def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds, *, m
                 obj_min,
                 obj_max,
                 final_output_size=population_size if official_pool_mode else None,
+            )
+            _add_generation_history(
+                result,
+                snapshots,
+                # As the final population: the objectives that the evolver holds.
+                lambda snapshot: _evaluate_solution(
+                    benchmark_problem, snapshot["X"], snapshot["F"],
+                    hv, obj_min, obj_max, final_output_size=population_size,
+                ),
+                config.get("n_gen", 100),
             )
             result.update(run_counters)
             result["offline_test_mse"] = float(offline_test_mse)
@@ -1364,6 +1462,9 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds, *, metr
                     repair_population_add=True,
                 )
                 _install_discrete_desdeo_variation(evolver.population, benchmark_problem, seed)
+            snapshots = _record_desdeo_generations(
+                evolver, config.get("history_generations") if official_pool_mode else None
+            )
             while evolver.continue_evolution():
                 evolver.iterate()
             elapsed = time.time() - start_time
@@ -1391,6 +1492,18 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds, *, metr
                 obj_min,
                 obj_max,
                 final_output_size=population_size if official_pool_mode else None,
+            )
+            _add_generation_history(
+                result,
+                snapshots,
+                # As _fixed_desdeo_output: the surrogate means at the designs.
+                lambda snapshot: _evaluate_solution(
+                    benchmark_problem,
+                    snapshot["X"],
+                    _predict_desdeo_surrogate(surrogate_problem, snapshot["X"]),
+                    hv, obj_min, obj_max, final_output_size=population_size,
+                ),
+                config.get("n_gen", 100),
             )
             result.update(run_counters)
             result["offline_test_mse"] = float(offline_test_mse)
@@ -1544,8 +1657,7 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, m
                 if official_pool_mode
                 else initial_population
             )
-            # N < pop_size intentionally repeats offline rows to preserve the
-            # shared population and evaluation budget.  pymoo 0.6 removes
+            # An initial population can repeat a design.  pymoo 0.6 removes
             # those rows when duplicate elimination is enabled, leaving an
             # undersized first generation and fewer than pop_size*n_gen
             # surrogate evaluations.
@@ -1576,6 +1688,12 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, m
                 algorithm_kwargs["sampling"] = integer_decisions(seed_initial_population)
                 algorithm_kwargs["eliminate_duplicates"] = False
             algorithm = NSGA2(**algorithm_kwargs)
+            recorder = None
+            if official_pool_mode and config.get("history_generations"):
+                from src.generation_history import PopulationSnapshots
+
+                # Copies the populations of the recorded generations only.
+                recorder = PopulationSnapshots(config["history_generations"])
             result_minimize = minimize(
                 dd_problem,
                 algorithm,
@@ -1583,6 +1701,7 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, m
                 seed=seed,
                 verbose=False,
                 save_history=False,
+                **({} if recorder is None else {"callback": recorder}),
             )
             elapsed = time.time() - start_time
             final_opt = (
@@ -1617,6 +1736,18 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, m
                 obj_min,
                 obj_max,
                 final_output_size=population_size if official_pool_mode else None,
+            )
+            _add_generation_history(
+                result,
+                None if recorder is None else recorder.snapshots,
+                # As the final population: the ensemble mean at the designs.
+                lambda snapshot: _evaluate_solution(
+                    benchmark_problem,
+                    snapshot["X"],
+                    surrogate_predict_with_ensemble(snapshot["X"], surrogate_pools),
+                    hv, obj_min, obj_max, final_output_size=population_size,
+                ),
+                n_generations,
             )
             result["optimizer_generation_count"] = int(n_generations)
             result["surrogate_evaluation_count"] = actual_evaluations

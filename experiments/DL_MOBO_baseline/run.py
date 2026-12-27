@@ -42,6 +42,7 @@ from experiments.DL_MOBO_baseline.core import (  # noqa: E402
     read_success_keys,
     result_key,
     run_group,
+    trainer_configs,
 )
 from src.problem_specs import canonical_problem_name  # noqa: E402
 
@@ -114,7 +115,12 @@ def parse_args(argv=None):
     )
     if args.epochs is not None:
         config["neural"]["n_epochs"] = int(args.epochs)
-        config["com"]["n_epochs"] = int(args.epochs)
+        for settings in trainer_configs(config).values():
+            settings["n_epochs"] = int(args.epochs)
+        # RoMA trains its model for warmup_epochs and does not read n_epochs.
+        config["roma"]["warmup_epochs"] = min(
+            int(config["roma"]["warmup_epochs"]), int(args.epochs)
+        )
     args.max_workers = int(
         args.max_workers
         if args.max_workers is not None
@@ -328,7 +334,7 @@ def main(argv=None) -> int:
 
     def configuration_hash_for(method):
         return method_configuration_hash(
-            method, config["neural"], config["com"], config["mobo"],
+            method, config["neural"], trainer_configs(config), config["mobo"],
             config.get("search"),
         )
 
@@ -372,7 +378,7 @@ def main(argv=None) -> int:
             "n_gen": args.n_gen,
             "pop_size": args.pop_size,
             "neural_config": config["neural"],
-            "com_config": config["com"],
+            "trainer_configs": trainer_configs(config),
             "mobo_config": config["mobo"],
             "search_config": config.get("search"),
             "device_name": args.device,

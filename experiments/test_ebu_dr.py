@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,7 +20,7 @@ from experiments.sample_size_common import _cached_ebu_survival
 from src.models import qr_prediction_mean_std
 from src.survival import (
     Survival_eb_shrinkage,
-    Survival_ebu_only,
+    Survival_ebu_only_sort,
     Survival_standard,
 )
 from src.uncertainty import _positive_part, cv_oof_predictions, eb_shrinkage_params
@@ -289,12 +290,14 @@ class EBUCacheTests(unittest.TestCase):
                 _cached_ebu_survival(directory, spec, data, "zdt1", 20, 3)
                 first_count = _LinearUncertaintyModel.fit_count
                 _cached_ebu_survival(directory, spec, data, "zdt1", 20, 3)
-                single_view, _ = _cached_ebu_survival(
+                sorting_only, _ = _cached_ebu_survival(
                     directory,
-                    MethodSpec("test EBU-only", "gpr_rbf", "ebu_only"),
+                    MethodSpec("test EBU-only-ori-sorting", "gpr_rbf", "ebu_only_sort"),
                     data, "zdt1", 20, 3,
                 )
-                self.assertIsInstance(single_view, Survival_ebu_only)
+                self.assertIsInstance(sorting_only, Survival_ebu_only_sort)
+                # The calibration is kept as a cache only; no parameter table is written.
+                self.assertEqual(os.listdir(directory), ["ebu_dr_cache"])
         self.assertEqual(first_count, 10)
         self.assertEqual(_LinearUncertaintyModel.fit_count, first_count)
 

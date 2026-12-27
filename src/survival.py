@@ -317,21 +317,3 @@ class Survival_sms_emoa(Survival):
             survivors.append(front)
             remaining -= len(front)
         return pop[np.concatenate(survivors)]
-
-
-class Survival_ebu_only(Survival_eb_shrinkage):
-    """Single EBU view; the problem transforms F before mating and survival.
-
-    Raw surrogate predictions remain available as F_sur for reporting.  Never
-    shrink F again here: it already contains the adjusted objectives.
-    """
-
-    def objective_transform(self, F, std):
-        return self.adjusted(F, std)
-
-    def _do(self, problem, pop, *args, random_state=None, n_survive=None, **kwargs):
-        F = pop.get("F").astype(float, copy=False)
-        return _rank_and_crowd(
-            pop, F, F, n_survive, random_state,
-            nds=self.nds, crowding_func=self.crowding_func,
-        )

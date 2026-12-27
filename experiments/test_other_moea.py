@@ -16,9 +16,10 @@ from src.survival import Survival_eb_shrinkage, Survival_nsga3_ebu, Survival_sms
 class OtherMoeaComparisonTests(unittest.TestCase):
     def test_default_comparison_pairs_all_three_optimizers_for_each_surrogate(self):
         args = parse_args(["--problems", "zdt1", "--dry-run"], other_moea=True)
+        # BNN is left out of every default plan on the user's decision.
         expected = {
             (family, optimizer, variant)
-            for family in ("gpr_rbf", "gpr_matern", "qr", "bnn")
+            for family in ("gpr_rbf", "gpr_matern", "qr")
             for optimizer in ("NSGA-II", "NSGA-III", "SMS-EMOA")
             for variant in ("normal", "ebu_dr")
         }
@@ -26,6 +27,11 @@ class OtherMoeaComparisonTests(unittest.TestCase):
         self.assertEqual(len(specs), len(expected))
         self.assertEqual({(spec.family, spec.optimizer_name, spec.category) for spec in specs}, expected)
         self.assertTrue(args.paired_resume)
+        selected = parse_args(
+            ["--problems", "zdt1", "--dry-run", "--methods", "BNN + SMS-EMOA + EBU-DR"],
+            other_moea=True,
+        )
+        self.assertEqual(selected.methods, ["BNN + SMS-EMOA + EBU-DR"])
 
     def test_only_sms_emoa_receives_the_merged_pool_hv_protocol(self):
         for optimizer in ("NSGA-II", "NSGA-III", "SMS-EMOA"):

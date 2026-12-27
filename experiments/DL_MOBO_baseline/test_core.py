@@ -12,8 +12,11 @@ from unittest.mock import patch
 
 import numpy as np
 
+from experiments.DL_MOBO_baseline import BASELINE_NAMES
 from experiments.DL_MOBO_baseline.core import (
+    BEST_ROWS_KEY,
     COM_ALGORITHM_KEYS,
+    TRAINER_METHODS,
     VALLINA_ALGORITHM_KEYS,
     MOBO_ALGORITHM_KEYS,
     OFFLINE_MOO_ROOT,
@@ -28,6 +31,7 @@ from experiments.DL_MOBO_baseline.core import (
     read_success_keys,
     result_key,
     optimize_neural,
+    trainer_configs,
 )
 
 
@@ -82,12 +86,12 @@ class DiscreteMoboTests(unittest.TestCase):
         )
         self.assertEqual(
             current_protocol_version("MultipleModels-COM", "zdt1"),
-            f"{PROTOCOL_VERSION}+com_unpruned_90_10_v1",
+            f"{PROTOCOL_VERSION}+com_unpruned_90_10_v2",
         )
         for method in ("End2End-Vallina", "MultiHead-Vallina", "MultipleModels-Vallina"):
             self.assertEqual(
                 current_protocol_version(method, "zdt1"),
-                f"{PROTOCOL_VERSION}+upstream_vallina_v1",
+                f"{PROTOCOL_VERSION}+upstream_vallina_v2",
             )
 
 
@@ -177,6 +181,45 @@ class SharedEvaluationTests(unittest.TestCase):
                             calculate()
 
 
+class GenerationMetricsTests(unittest.TestCase):
+    def test_result_rows_have_the_generation_column(self):
+        from experiments.DL_MOBO_baseline.core import RESULT_FIELDS
+        from src.generation_history import HISTORY_COLUMN
+
+        self.assertIn(HISTORY_COLUMN, RESULT_FIELDS)
+
+    def test_recorded_generations_are_scored_like_the_final_population(self):
+        from experiments.DL_MOBO_baseline.core import _generation_metrics
+        from src.generation_history import history_from_json
+
+        def evaluation(value, count):
+            return {
+                "MSEsur_real": value, "HVreal": value + 1, "HVreal_75th": value + 2,
+                "HVreal_50th": value + 3, "candidates": np.zeros((count, 2)),
+            }
+
+        calls = []
+
+        def evaluate(designs):
+            calls.append(float(designs[0, 0]))
+            if designs[0, 0] == 10:
+                raise RuntimeError("No finite feasible candidates remained.")
+            return evaluation(float(designs[0, 0]), len(designs))
+
+        designs = {generation: np.full((4, 2), generation) for generation in (1, 10, 20, 30)}
+        text = _generation_metrics(designs, evaluate, 30, evaluation(0.5, 3))
+        history = history_from_json(text)
+        self.assertEqual(history["generation"], [1, 10, 20, 30])
+        # A generation without a scorable solution has empty values, and the
+        # last one is the final evaluation, which is not computed again.
+        self.assertEqual(history["MSEsur_real"], [1.0, None, 20.0, 0.5])
+        self.assertEqual(history["HVreal"], [2.0, None, 21.0, 1.5])
+        self.assertEqual(history["HVreal_75th"], [3.0, None, 22.0, 2.5])
+        self.assertEqual(history["HVreal_50th"], [4.0, None, 23.0, 3.5])
+        self.assertEqual(history["solution_count"], [4, None, 4, 3])
+        self.assertEqual(calls, [1.0, 10.0, 20.0])
+
+
 class StandardizerTests(unittest.TestCase):
     def test_round_trip_and_constant_column(self):
         values = np.asarray([[1.0, 4.0], [3.0, 4.0], [5.0, 4.0]])
@@ -196,7 +239,7 @@ class StandardizerTests(unittest.TestCase):
 class UpstreamCompatibilityTests(unittest.TestCase):
     def test_default_budget_matches_shared_comparison_protocol(self):
         config = load_config(Path(__file__).with_name("config.yaml"))
-        self.assertEqual(PROTOCOL_VERSION, "off_moo_dl_baselines_official_pool_v3")
+        self.assertEqual(PROTOCOL_VERSION, "off_moo_dl_baselines_official_pool_v4")
         self.assertEqual(config["optimizer"], {"n_gen": 100, "pop_size": 100})
 
     def test_upstream_settings_except_com_data_selection(self):
@@ -206,25 +249,49 @@ class UpstreamCompatibilityTests(unittest.TestCase):
         folder = OFFLINE_MOO_ROOT / "configs" / "algorithm"
         if not folder.exists():
             self.skipTest("Off-MOO-Bench is not available.")
-        for block, keys, name in (
-            ("neural", VALLINA_ALGORITHM_KEYS, "MultiHead-Vallina.yaml"),
-            ("com", COM_ALGORITHM_KEYS, "MultipleModels-COM.yaml"),
-            ("mobo", MOBO_ALGORITHM_KEYS, "MOBO-Vallina.yaml"),
-        ):
+        trainer_blocks = {
+            block: (keys, f"{method}.yaml")
+            for method, (block, keys) in TRAINER_METHODS.items()
+        }
+        self.assertEqual(set(trainer_blocks), {"com", "iom", "roma", "trimentoring"})
+        for block, (keys, name) in {
+            "neural": (VALLINA_ALGORITHM_KEYS, "MultiHead-Vallina.yaml"),
+            **trainer_blocks,
+            "mobo": (MOBO_ALGORITHM_KEYS, "MOBO-Vallina.yaml"),
+        }.items():
             upstream = yaml.safe_load((folder / name).read_text(encoding="utf-8"))
             if block == "mobo":
                 # Read by experiment.py only; MOBO does not prune its data.
                 self.assertIs(upstream.pop("data_pruning"), False)
-            elif block == "com":
+            elif block in trainer_blocks:
+                # Upstream keeps the best 20 % of the rows for these trainers.
+                self.assertEqual(
+                    (upstream["data_pruning"], upstream["data_preserved_ratio"]),
+                    (True, 0.2),
+                )
                 upstream.update(data_pruning=False, data_preserved_ratio=1.0)
             self.assertEqual(set(upstream), set(keys))
             self.assertEqual({key: config[block][key] for key in keys}, upstream)
         self.assertIn("MultiHead-Vallina", config["methods"])
         self.assertEqual(config["neural"]["hidden_size"][0], 2048)
         self.assertEqual(config["neural"]["val_ratio"], 0.9)
-        self.assertEqual(config["com"]["hidden_size"], [2048, 2048])
-        self.assertEqual(config["com"]["val_ratio"], 0.9)
+        # Entries that upstream fixes in experiment.py and configs/default.yaml.
+        default = yaml.safe_load(
+            (OFFLINE_MOO_ROOT / "configs" / "default.yaml").read_text(encoding="utf-8")
+        )
+        for block in trainer_blocks:
+            self.assertEqual(config[block]["hidden_size"], [2048, 2048])
+            self.assertEqual(config[block]["val_ratio"], 0.9)
+            if block != "com":
+                self.assertEqual(config[block][BEST_ROWS_KEY], default[BEST_ROWS_KEY])
+        self.assertIs(config["iom"]["keep_upstream_gradient_accumulation"], False)
+        self.assertIs(config["iom"]["keep_upstream_fixed_particles"], False)
         self.assertIs(config["mobo"]["keep_upstream_normalization"], True)
+        # Tri-Mentoring and MOBO are selected by name (user's decision).
+        self.assertEqual(
+            set(BASELINE_NAMES) - set(config["methods"]),
+            {"MultipleModels-TriMentoring", "MOBO-Vallina"},
+        )
 
     def test_duplicate_elimination_keeps_the_budget_and_the_population_size(self):
         from pymoo.core.problem import Problem
@@ -328,7 +395,8 @@ class OfficialMultiHeadTests(unittest.TestCase):
         y = np.column_stack((x[:, 0], x[:, 1] + 10, -x[:, 2]))
         data = {"X_train": x, "y_train": y}
         predictor = fit_neural_predictor(
-            "MultiHead-Vallina", data, neural, config["com"], 1, torch.device("cpu")
+            "MultiHead-Vallina", data, neural, trainer_configs(config), 1,
+            torch.device("cpu"),
         )
         self.assertTrue(predictor.joint)
         self.assertEqual(predictor.fit_size, 36)
@@ -348,13 +416,22 @@ class OfficialMultiHeadTests(unittest.TestCase):
     def test_multihead_resume_hash_tracks_neural_settings(self):
         from experiments.DL_MOBO_baseline.core import method_configuration_hash
 
-        def key(epochs, alpha):
-            return method_configuration_hash(
-                "MultiHead-Vallina", {"n_epochs": epochs}, {"alpha": alpha}, {}
-            )
+        blocks = ("com", "iom", "roma", "trimentoring")
+
+        def key(epochs, alpha, method="MultiHead-Vallina", changed="com"):
+            trainers = {block: {"alpha": 0.1} for block in blocks}
+            trainers[changed] = {"alpha": alpha}
+            return method_configuration_hash(method, {"n_epochs": epochs}, trainers, {})
 
         self.assertNotEqual(key(1, 0.1), key(2, 0.1))
         self.assertEqual(key(1, 0.1), key(1, 0.2))
+        # A trainer method follows its own block and no other one.
+        for method, (block, _) in TRAINER_METHODS.items():
+            with self.subTest(method=method):
+                self.assertEqual(key(1, 0.1, method), key(2, 0.1, method))
+                self.assertNotEqual(key(1, 0.1, method), key(1, 0.2, method, block))
+                other = next(name for name in blocks if name != block)
+                self.assertEqual(key(1, 0.1, method), key(1, 0.2, method, other))
 
 
 class OfficialComTests(unittest.TestCase):
@@ -451,6 +528,385 @@ class OfficialComTests(unittest.TestCase):
         np.testing.assert_array_equal(predictor.x_scaler.scale, np.ones(3))
         # Objectives are standardized on every task.
         self.assertFalse(np.allclose(predictor.y_scaler.scale, 1.0))
+
+
+def _trainer_config(block, **changes):
+    config = dict(load_config(Path(__file__).with_name("config.yaml"))[block])
+    config.update(n_epochs=2, batch_size=16, hidden_size=[8, 8])
+    config.update(changes)
+    return config
+
+
+def _weights(model):
+    """Tensors of a trained model; Tri-Mentoring keeps its proxies in a list."""
+
+    parts = getattr(model, "models", [model])
+    return [value for part in parts for value in part.state_dict().values()]
+
+
+def _reference_models(
+    train_mode, data, config, seed, *, task_config=None, set_seed=None,
+    prepare=None, bridge=None,
+):
+    """multiple_models/experiment.py::run from set_seed to trainer.launch."""
+
+    import contextlib
+    import io
+    import warnings
+    from copy import deepcopy
+
+    import torch
+
+    from experiments.DL_MOBO_baseline import core
+    from experiments.DL_MOBO_baseline.official_neural import upstream_modules
+
+    modules = upstream_modules()
+    upstream_data, nets, trainer_module = (
+        modules.data, modules.multiple_nets, modules.multiple_trainer
+    )
+    tkwargs = upstream_data.tkwargs
+    x_all, y_all = data["X_train"], data["y_train"]
+    X = (x_all - x_all.mean(axis=0)) / x_all.std(axis=0)
+    y = (y_all - y_all.mean(axis=0)) / y_all.std(axis=0)
+    keys = TRAINER_METHODS[f"MultipleModels-{train_mode}"][1]
+    settings = {key: config[key] for key in keys}
+    settings.update(
+        use_wandb=False, save_ckpt_metric="rank_corr",
+        num_solutions=config[BEST_ROWS_KEY], **(task_config or {}),
+    )
+    (set_seed or core.set_seed)(seed)
+    with (
+        tempfile.TemporaryDirectory() as folder,
+        contextlib.redirect_stdout(io.StringIO()),
+        warnings.catch_warnings(),
+        (bridge or contextlib.nullcontext)(trainer_module),
+    ):
+        warnings.simplefilter("ignore")
+        model = nets.MultipleModels(
+            n_dim=X.shape[1], n_obj=y.shape[1], train_mode=train_mode,
+            hidden_size=config["hidden_size"], save_dir=folder, save_prefix="reference",
+        )
+        model.set_kwargs(**tkwargs)
+        trainer_func = trainer_module.get_trainer(train_mode)
+        for which_obj in range(y.shape[1]):
+            y0 = y[:, which_obj].copy().reshape(-1, 1)
+            settings["which_obj"] = which_obj
+            settings["input_shape"] = X[0].shape
+
+            indexs = np.argsort(y0.squeeze())
+            index = indexs[: settings["num_solutions"]]
+            settings["best_x"] = torch.from_numpy(deepcopy(X[index])).to(**tkwargs)
+            settings["best_y"] = torch.from_numpy(deepcopy(y0[index])).to(**tkwargs)
+
+            settings["x"] = torch.from_numpy(deepcopy(X)).to(**tkwargs)
+            settings["y"] = torch.from_numpy(deepcopy(y0)).to(**tkwargs)
+
+            trainer = trainer_func(
+                model=list(model.obj2model.values())[which_obj], config=settings
+            )
+            if prepare is not None:
+                prepare(trainer)
+            train, valid, test = upstream_data.get_dataloader(
+                X, y0, X[:1], y0[:1], val_ratio=0.9, batch_size=settings["batch_size"]
+            )
+            trainer.launch(train, valid, test, retrain_model=True)
+        return list(model.obj2model.values())
+
+
+class OfficialTrainerTests(unittest.TestCase):
+    """IOM, RoMA and Tri-Mentoring: the upstream trainers on unpruned rows."""
+
+    def setUp(self):
+        if not OFFLINE_MOO_ROOT.exists():
+            self.skipTest("Off-MOO-Bench is not available.")
+
+    def assert_same_weights(self, ours, theirs):
+        self.assertEqual(len(ours), len(theirs))
+        for mine, reference in zip(ours, theirs):
+            own, expected = _weights(mine), _weights(reference)
+            self.assertTrue(expected)
+            self.assertEqual(len(own), len(expected))
+            for value, target in zip(own, expected):
+                self.assertTrue(np.array_equal(value.numpy(), target.numpy()))
+
+    def fit(self, method, data, config, seed, **options):
+        import torch
+
+        from experiments.DL_MOBO_baseline.official_neural import fit_official_predictor
+
+        predictor = fit_official_predictor(
+            method, data, config, seed, torch.device("cpu"), **options
+        )
+        np.testing.assert_array_equal(predictor.search_rows, np.arange(len(data["X_train"])))
+        self.assertEqual(predictor.fit_size, int(0.9 * len(data["X_train"])))
+        prediction = predictor.predict(data["X_train"][:4])
+        self.assertEqual(prediction.shape, (4, data["y_train"].shape[1]))
+        self.assertTrue(np.all(np.isfinite(prediction)))
+        return predictor
+
+    def test_roma_equals_the_upstream_training_calls(self):
+        from experiments.DL_MOBO_baseline.official_neural import upstream_modules
+
+        data, seed = _com_data(rows=50), 5
+        config = _trainer_config("roma", warmup_epochs=2, updates=2)
+        fitted = {}
+        # RoMA perturbs the training designs unless the task file says
+        # is_discrete; the entry comes from the upstream task configuration.
+        for name, task_config in (("continuous", {}), ("discrete", {"is_discrete": True})):
+            predictor = self.fit(
+                "MultipleModels-RoMA", data, config, seed, task_config=task_config
+            )
+            self.assertTrue(all(
+                isinstance(model, upstream_modules().multiple_nets.RoMAModel)
+                for model in predictor.models
+            ))
+            self.assert_same_weights(
+                predictor.models,
+                _reference_models("RoMA", data, config, seed, task_config=task_config),
+            )
+            fitted[name] = _weights(predictor.models[0])
+        self.assertFalse(all(
+            np.array_equal(a.numpy(), b.numpy())
+            for a, b in zip(fitted["continuous"], fitted["discrete"])
+        ))
+        # Upstream's update steps act on a copy of the model and on the
+        # solution particles; the model that is searched stays as it was.
+        warmed_up = self.fit(
+            "MultipleModels-RoMA", data, dict(config, updates=0), seed,
+            task_config={"is_discrete": True},
+        )
+        for a, b in zip(fitted["discrete"], _weights(warmed_up.models[0])):
+            self.assertTrue(np.array_equal(a.numpy(), b.numpy()))
+
+    def test_trimentoring_equals_the_upstream_training_calls(self):
+        from experiments.DL_MOBO_baseline.official_neural import (
+            upstream_modules,
+            upstream_utils,
+        )
+
+        data, seed = _com_data(rows=50), 9
+        config = _trainer_config("trimentoring", Tmax=2, topk=3)
+        predictor = self.fit("MultipleModels-TriMentoring", data, config, seed)
+        # The trainer returns to the seed of the run after each proxy.
+        self.assertEqual(upstream_utils().now_seed, seed)
+        for model in predictor.models:
+            self.assertIsInstance(model, upstream_modules().multiple_nets.TriMentoringModel)
+            self.assertEqual([proxy.seed for proxy in model.models], [2024, 2025, 2026])
+        self.assert_same_weights(
+            predictor.models,
+            _reference_models(
+                "TriMentoring", data, config, seed, set_seed=upstream_utils().set_seed
+            ),
+        )
+        # The mentoring steps change the proxies that NSGA-II later queries.
+        untouched = self.fit(
+            "MultipleModels-TriMentoring", data, dict(config, Tmax=0), seed
+        )
+        self.assertFalse(all(
+            np.array_equal(a.numpy(), b.numpy())
+            for a, b in zip(_weights(predictor.models[0]), _weights(untouched.models[0]))
+        ))
+
+    def test_iom_equals_the_upstream_training_calls_with_the_bridges(self):
+        from experiments.DL_MOBO_baseline.official_neural import (
+            apply_updates_after_backward,
+            track_particle_gradient,
+            upstream_modules,
+            vector_rank_correlation,
+        )
+
+        def late_updates_and_moving_particles(trainer):
+            apply_updates_after_backward(trainer)
+            track_particle_gradient(trainer, upstream_modules().multiple_trainer)
+
+        data, seed = _com_data(rows=50), 3
+        config = _trainer_config("iom")
+        predictor = self.fit("MultipleModels-IOM", data, config, seed)
+        self.assertTrue(all(
+            isinstance(model, upstream_modules().multiple_nets.InvariantObjectiveModel)
+            for model in predictor.models
+        ))
+        self.assert_same_weights(
+            predictor.models,
+            _reference_models(
+                "IOM", data, config, seed,
+                prepare=late_updates_and_moving_particles, bridge=vector_rank_correlation,
+            ),
+        )
+        # Each switch selects the upstream behaviour that its bridge replaces.
+        fixed_particles = self.fit(
+            "MultipleModels-IOM", data,
+            dict(config, keep_upstream_fixed_particles=True), seed,
+        )
+        self.assert_same_weights(
+            fixed_particles.models,
+            _reference_models(
+                "IOM", data, config, seed,
+                prepare=apply_updates_after_backward, bridge=vector_rank_correlation,
+            ),
+        )
+        accumulated = self.fit(
+            "MultipleModels-IOM", data,
+            dict(config, keep_upstream_gradient_accumulation=True), seed,
+        )
+        for other in (fixed_particles, accumulated):
+            self.assertFalse(all(
+                np.array_equal(a.numpy(), b.numpy())
+                for a, b in zip(_weights(predictor.models[0]), _weights(other.models[0]))
+            ))
+
+    def test_iom_particles_follow_the_gradient_of_the_predicted_score(self):
+        import torch
+
+        from experiments.DL_MOBO_baseline.official_neural import (
+            apply_updates_after_backward,
+            track_particle_gradient,
+            upstream_modules,
+            vector_rank_correlation,
+        )
+
+        trainer_module = upstream_modules().multiple_trainer
+        trainers = []
+
+        def keep(trainer):
+            apply_updates_after_backward(trainer)
+            trainers.append(trainer)
+
+        _reference_models(
+            "IOM", _com_data(rows=50), _trainer_config("iom"), 3,
+            prepare=keep, bridge=vector_rank_correlation,
+        )
+        trainer = trainers[0]
+        self.assertEqual(trainer.entropy_coefficient, 0.0)
+        # The upstream defect: two epochs of training left every particle on
+        # its offline row, and one more upstream step does the same.
+        self.assertTrue(torch.equal(trainer.g, trainer.g0))
+        trainer.optimize(trainer.g, 1)
+        self.assertTrue(torch.equal(trainer.g, trainer.g0))
+
+        start = trainer.g.detach().clone().requires_grad_(True)
+        representation = trainer.rep_model(start)
+        representation = representation / (
+            torch.sqrt(torch.sum(representation**2, dim=-1, keepdim=True) + 1e-6) + 1e-6
+        )
+        gradient = torch.autograd.grad(trainer.forward_model(representation).sum(), start)[0]
+        self.assertGreater(float(gradient.abs().max()), 0.0)
+        expected = start.detach() - trainer.particle_lr * gradient
+
+        track_particle_gradient(trainer, trainer_module)
+        moved = trainer.optimize(trainer.g, 1)
+        self.assertIs(moved, trainer.g)
+        self.assertTrue(torch.equal(moved, expected))
+        self.assertIsNone(moved.grad_fn)
+        # The upstream module has its own torch again, also after an error.
+        self.assertIs(trainer_module.torch, torch)
+        with self.assertRaises(TypeError):
+            trainer.optimize(trainer.g, None)
+        self.assertIs(trainer_module.torch, torch)
+
+    def test_upstream_iom_step_stops_without_the_two_bridges(self):
+        """The two upstream defects that the IOM bridges exist for."""
+
+        from experiments.DL_MOBO_baseline.official_neural import vector_rank_correlation
+
+        data, config = _com_data(rows=50), _trainer_config("iom", n_epochs=1)
+        with self.assertRaises(IndexError):
+            _reference_models("IOM", data, config, 3)
+        with self.assertRaisesRegex(RuntimeError, "inplace operation"):
+            _reference_models("IOM", data, config, 3, bridge=vector_rank_correlation)
+
+    def test_iom_updates_use_the_gradient_of_the_preceding_loss(self):
+        import torch
+
+        from experiments.DL_MOBO_baseline.official_neural import apply_updates_after_backward
+
+        def step(bridge):
+            forward, rep, discriminator = (
+                torch.nn.Parameter(torch.tensor(value)) for value in (2.0, 3.0, 5.0)
+            )
+            optimizers = [
+                torch.optim.SGD([parameter], lr=1.0)
+                for parameter in (forward, rep, discriminator)
+            ]
+            trainer = SimpleNamespace(
+                forward_opt=optimizers[0], rep_opt=optimizers[1],
+                discriminator_opt=optimizers[2],
+            )
+
+            def train_step(x, y, statistics):
+                # Order of the statements in the upstream train_step.
+                d_loss = rep * discriminator
+                total_loss = forward * rep - 2.0 * d_loss
+                for optimizer in optimizers:
+                    optimizer.zero_grad()
+                total_loss.backward(retain_graph=True)
+                trainer.forward_opt.step()
+                total_loss.backward(retain_graph=True)
+                trainer.rep_opt.step()
+                d_loss.backward(retain_graph=True)
+                trainer.discriminator_opt.step()
+                return statistics
+
+            trainer.train_step = train_step
+            if bridge is not None:
+                apply_updates_after_backward(trainer, accumulate=bridge)
+            trainer.train_step(None, None, {})
+            return forward.item(), rep.item(), discriminator.item()
+
+        with self.assertRaisesRegex(RuntimeError, "inplace operation"):
+            step(None)
+        # d total/d forward = 3, d total/d rep = 2 - 2 * 5, d d_loss/d discriminator = 3
+        self.assertEqual(step(False), (2.0 - 3.0, 3.0 + 8.0, 5.0 - 3.0))
+        # .grad summed over the calls: 3, 2 * (-8), 2 * (-2 * 3) + 3
+        self.assertEqual(step(True), (2.0 - 3.0, 3.0 + 16.0, 5.0 + 9.0))
+
+    def test_best_rows_are_the_lowest_values_of_each_objective(self):
+        from experiments.DL_MOBO_baseline import official_neural
+
+        data, config = _com_data(rows=50), _trainer_config("roma", warmup_epochs=1, updates=0)
+        seen = []
+        modules = official_neural.upstream_modules()
+        original = modules.multiple_trainer.get_trainer("RoMA")
+
+        def trainer_class(model, config):
+            seen.append({key: config[key].clone() for key in ("best_x", "best_y", "x", "y")})
+            return original(model=model, config=config)
+
+        with patch.object(modules.multiple_trainer, "get_trainer", return_value=trainer_class):
+            self.fit("MultipleModels-RoMA", data, dict(config, num_solutions=7), 1)
+        self.assertEqual(len(seen), 2)
+        y = data["y_train"]
+        standardized = (y - y.mean(axis=0)) / y.std(axis=0)
+        for which_obj, tensors in enumerate(seen):
+            order = np.argsort(standardized[:, which_obj])[:7]
+            np.testing.assert_allclose(
+                tensors["best_y"].numpy()[:, 0], standardized[order, which_obj], rtol=1e-6
+            )
+            self.assertEqual(tuple(tensors["best_x"].shape), (7, 3))
+            # All rows, not the training part of the 90/10 split.
+            self.assertEqual(tuple(tensors["x"].shape), (50, 3))
+            self.assertEqual(tuple(tensors["y"].shape), (50, 1))
+
+    def test_task_entries_come_from_the_upstream_task_files(self):
+        from experiments.DL_MOBO_baseline.official_neural import upstream_task_config
+        from src.discrete_benchmark import PERMUTATION_ASSETS
+        from src.problem_specs import DISCRETE_DEFAULT_PROBLEMS, EXPERIMENT_PROBLEMS
+
+        continuous = [name for name in EXPERIMENT_PROBLEMS if name != "molecule"]
+        problems = (*continuous, *DISCRETE_DEFAULT_PROBLEMS)
+        self.assertEqual(len(problems), 56)
+        for problem in problems:
+            with self.subTest(problem=problem):
+                entries = upstream_task_config(problem)
+                # The entry that run_group passes on as normalize_x.
+                self.assertEqual(entries["normalize_xs"], problem not in PERMUTATION_ASSETS)
+                if problem in PERMUTATION_ASSETS:
+                    self.assertIs(entries["is_discrete"], True)
+                elif problem in continuous:
+                    self.assertNotIn("is_discrete", entries)
+        self.assertIs(upstream_task_config("c10mop1")["is_discrete"], True)
+        # Upstream's file of this task has no is_discrete entry.
+        self.assertNotIn("is_discrete", upstream_task_config("nb201_test"))
 
 
 class OfficialMoboTests(unittest.TestCase):

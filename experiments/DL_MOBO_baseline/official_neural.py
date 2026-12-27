@@ -1,9 +1,11 @@
-"""Train the neural Vallina and COM baselines with Off-MOO-Bench classes.
+"""Train the neural Off-MOO-Bench baselines with the upstream classes.
 
 The models, the data loaders and the trainers are the upstream objects in
 ``external/offline-moo``.  This module issues the calls of
 the upstream end2end, multi_head and multiple_models experiments on the
 N-row offline dataset of this repository and returns the trained models.
+The methods are the three Vallina models and the MultipleModels trainers
+COM, IOM, RoMA and Tri-Mentoring.
 """
 
 from __future__ import annotations
@@ -17,13 +19,17 @@ import sys
 import tempfile
 import types
 import warnings
+from copy import deepcopy
+from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
 
 from experiments.DL_MOBO_baseline import VALLINA_NAMES
 from experiments.DL_MOBO_baseline.core import (
-    COM_ALGORITHM_KEYS,
+    BEST_ROWS_KEY,
+    OFFLINE_MOO_ROOT,
+    TRAINER_METHODS,
     VALLINA_ALGORITHM_KEYS,
     Predictor,
     Standardizer,
@@ -32,16 +38,25 @@ from experiments.DL_MOBO_baseline.core import (
     set_seed,
 )
 
-# The trainer modules import these at module level; only their other trainers
-# and their experiment tracking use them.
+# The trainer modules import these at module level.  wandb only tracks the
+# experiment.  In those modules ``higher`` serves the ICT trainer alone;
+# Tri-Mentoring uses the installed package through its own utilities.
 _UNUSED_TRAINER_IMPORTS = ("higher", "wandb")
 
 # Keys of the upstream ``configs/algorithm/<method>.yaml`` file and the
 # ``train_mode`` that upstream derives from the method name.
 METHOD_SETTINGS = {
     **dict.fromkeys(VALLINA_NAMES, (VALLINA_ALGORITHM_KEYS, "Vallina")),
-    "MultipleModels-COM": (COM_ALGORITHM_KEYS, "com"),
+    **{
+        method: (keys, method.split("-", 1)[1])
+        for method, (_, keys) in TRAINER_METHODS.items()
+    },
 }
+TRI_MENTORING = "MultipleModels-TriMentoring"
+# Project switches of the IOM block, see ``apply_updates_after_backward`` and
+# ``track_particle_gradient``.
+IOM_ACCUMULATION_KEY = "keep_upstream_gradient_accumulation"
+IOM_FIXED_PARTICLES_KEY = "keep_upstream_fixed_particles"
 
 
 def upstream_modules():
@@ -74,6 +89,167 @@ def upstream_modules():
     finally:
         for name in placeholders:
             sys.modules.pop(name, None)
+
+
+def upstream_utils():
+    """Upstream's top-level ``utils`` module, which keeps the seed of the run.
+
+    The Tri-Mentoring model and trainer import it by that name.
+    """
+
+    ensure_import_paths()
+    module = importlib.import_module("utils")
+    if Path(module.__file__).resolve().parent != OFFLINE_MOO_ROOT.resolve():
+        raise RuntimeError(
+            f"`import utils` resolves to {module.__file__}; Tri-Mentoring needs "
+            "utils.py of external/offline-moo under that name."
+        )
+    return module
+
+
+def upstream_task_config(problem_name: str) -> dict[str, Any]:
+    """Entries of the upstream ``configs/task`` file of a problem.
+
+    As ``process_args`` in upstream ``utils.py``: the file named after the
+    task, and ``default.yaml`` for a task without one.
+    """
+
+    import yaml
+
+    from src.official_pool import official_task_name
+
+    ensure_import_paths()
+    task_id = official_task_name(problem_name)
+    names = importlib.import_module("off_moo_bench.task_set").ALLTASKSDICT
+    folder = OFFLINE_MOO_ROOT / "configs" / "task"
+    paths = [folder / f"{name}.yaml" for name, value in names.items() if value == task_id]
+    if not paths:
+        raise ValueError(f"{task_id} is not an upstream task name.")
+    path = next((path for path in paths if path.exists()), folder / "default.yaml")
+    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+
+@contextlib.contextmanager
+def vector_rank_correlation(trainer_module):
+    """Let the IOM trainer compute the rank correlation that it logs.
+
+    Its ``train_step`` passes two vectors to ``spearman_correlation``, which
+    reads the number of columns of a matrix and stops on a vector (upstream
+    main ``64773b5`` included).  The value only enters the training
+    statistics; the vectors are passed on as one-column matrices.
+    """
+
+    original = trainer_module.spearman_correlation
+
+    def spearman_correlation(x, y):
+        if x.dim() == 1:
+            x, y = x.reshape(-1, 1), y.reshape(-1, 1)
+        return original(x, y)
+
+    trainer_module.spearman_correlation = spearman_correlation
+    try:
+        yield
+    finally:
+        trainer_module.spearman_correlation = original
+
+
+def apply_updates_after_backward(trainer, accumulate: bool = False) -> None:
+    """Let the IOM trainer finish a training step on torch 1.5 and later.
+
+    Upstream's ``train_step`` (main ``64773b5`` included) updates the forward
+    model and then backpropagates the next loss through the graph of the same
+    forward pass.  torch stops there, because the weights that the graph
+    holds have changed.  Here the upstream statements run unchanged and the
+    three updates are applied when the step returns.
+
+    Each optimizer applies the gradient of the loss whose ``backward`` call
+    precedes its ``step``: ``mse - mmd_param * d_loss`` for the forward and
+    the representation model, ``d_loss`` for the discriminator, as the IOM
+    paper trains them.  With ``accumulate`` the gradients add up over the
+    ``backward`` calls instead, as ``.grad`` does in the upstream statements;
+    the discriminator then receives ``(1 - 2 * mmd_param)`` times the
+    gradient of its loss.
+    """
+
+    optimizers = (trainer.forward_opt, trainer.rep_opt, trainer.discriminator_opt)
+    parameters = [
+        parameter
+        for optimizer in optimizers
+        for group in optimizer.param_groups
+        for parameter in group["params"]
+    ]
+    pending = []
+
+    def defer(optimizer):
+        step = optimizer.step
+        own = [parameter for group in optimizer.param_groups for parameter in group["params"]]
+
+        def record():
+            gradients = [None if p.grad is None else p.grad.clone() for p in own]
+            pending.append((step, own, gradients))
+            if not accumulate:
+                for parameter in parameters:
+                    parameter.grad = None
+
+        optimizer.step = record
+
+    for optimizer in optimizers:
+        defer(optimizer)
+    train_step = trainer.train_step
+
+    def run(x, y, statistics):
+        pending.clear()
+        statistics = train_step(x, y, statistics)
+        for step, own, gradients in pending:
+            for parameter, gradient in zip(own, gradients):
+                parameter.grad = gradient
+            step()
+        return statistics
+
+    trainer.train_step = run
+
+
+class _GradientTrackingTorch:
+    """``torch`` for the upstream particle step, with a ``no_grad`` that tracks."""
+
+    def __init__(self, torch):
+        self._torch = torch
+
+    def __getattr__(self, name):
+        return getattr(self._torch, name)
+
+    @staticmethod
+    def no_grad():
+        return contextlib.nullcontext()
+
+
+def track_particle_gradient(trainer, trainer_module) -> None:
+    """Let the IOM particles follow the gradient of the predicted score.
+
+    Upstream's ``optimize`` (main ``64773b5`` included) computes the
+    representation of the particles inside ``torch.no_grad()``, so the
+    predicted score has no path back to them.  Their gradient is then
+    ``entropy_coefficient`` times the entropy gradient, which is zero with
+    the upstream value 0: the particles never leave the best offline rows.
+    The comment on that line asks for inference mode, and the upstream COM
+    trainer differentiates the score in the same step.
+
+    Here the upstream statements run unchanged, and ``torch.no_grad()`` does
+    nothing while ``optimize`` runs.  Its other use there wraps the update of
+    ``.data``, which records no gradient either way.
+    """
+
+    optimize = trainer.optimize
+
+    def run(x, steps, **kwargs):
+        torch = trainer_module.torch
+        trainer_module.torch = _GradientTrackingTorch(torch)
+        try:
+            return optimize(x, steps, **kwargs)
+        finally:
+            trainer_module.torch = torch
+
+    trainer.optimize = run
 
 
 def upstream_z_score(values: np.ndarray) -> Standardizer:
@@ -110,23 +286,33 @@ def fit_official_predictor(
     *,
     encode_x: Callable[[np.ndarray], np.ndarray] | None = None,
     normalize_x: bool = True,
+    task_config: dict[str, Any] | None = None,
 ) -> Predictor:
-    """Train one of the four DNN baselines with the upstream trainer.
+    """Train one of the DNN baselines with the upstream trainer.
 
     ``normalize_x`` is the ``normalize_xs`` entry of the upstream task
     configuration: false for the permutation tasks, whose tours and item
-    orders enter the model as they are.
+    orders enter the model as they are.  ``task_config`` holds the entries of
+    that configuration (``upstream_task_config``); RoMA reads ``is_discrete``.
     """
 
     import torch
 
     algorithm_keys, train_mode = METHOD_SETTINGS[method]
+    if method == TRI_MENTORING and importlib.util.find_spec("higher") is None:
+        raise RuntimeError(
+            f"{method} needs the `higher` package of requirements.txt."
+        )
     upstream = upstream_modules()
     tkwargs = upstream.data.tkwargs
     # Upstream places every tensor with this module-level setting.
     tkwargs["device"] = torch.device(device)
 
     set_seed(model_seed)
+    if method == TRI_MENTORING:
+        # The model and the trainer seed each proxy on their own and return to
+        # the seed of the run, which upstream's set_seed records.
+        upstream_utils().set_seed(int(model_seed))
     x_train = _matrix(data["X_train"], "X_train")
     y_train = _matrix(data["y_train"], "y_train")
     features = x_train if encode_x is None else encode_x(x_train)
@@ -145,6 +331,8 @@ def fit_official_predictor(
     if config["data_pruning"]:
         config["data_preserved_ratio"] = float(config["data_preserved_ratio"])
     config.update(use_wandb=False, save_ckpt_metric="rank_corr")
+    if "is_discrete" in (task_config or {}):
+        config["is_discrete"] = task_config["is_discrete"]
     n_dim, n_obj = X.shape[1], y.shape[1]
     hidden_size = [int(width) for width in method_config["hidden_size"]]
     val_ratio = float(method_config["val_ratio"])
@@ -217,15 +405,34 @@ def fit_official_predictor(
             )
             model.set_kwargs(**tkwargs)
             trainer_class = upstream.multiple_trainer.get_trainer(train_mode)
+            bridge = (
+                vector_rank_correlation if train_mode == "IOM" else contextlib.nullcontext
+            )
             for which_obj in range(n_obj):
                 y0 = y[:, which_obj].copy().reshape(-1, 1)
                 config["which_obj"] = which_obj
                 config["input_shape"] = X[0].shape
+                if BEST_ROWS_KEY in method_config:
+                    # As upstream: the best rows of this objective among all
+                    # rows that are split into training and validation.
+                    index = np.argsort(y0.squeeze())[: int(method_config[BEST_ROWS_KEY])]
+                    config["best_x"] = torch.from_numpy(deepcopy(X[index])).to(**tkwargs)
+                    config["best_y"] = torch.from_numpy(deepcopy(y0[index])).to(**tkwargs)
+                    config["x"] = torch.from_numpy(deepcopy(X)).to(**tkwargs)
+                    config["y"] = torch.from_numpy(deepcopy(y0)).to(**tkwargs)
                 trainer = trainer_class(
                     model=list(model.obj2model.values())[which_obj], config=config
                 )
+                if train_mode == "IOM":
+                    apply_updates_after_backward(
+                        trainer,
+                        accumulate=bool(method_config.get(IOM_ACCUMULATION_KEY, False)),
+                    )
+                    if not method_config.get(IOM_FIXED_PARTICLES_KEY, False):
+                        track_particle_gradient(trainer, upstream.multiple_trainer)
                 train_loader, val_loader, test_loader = loaders(y0)
-                launch(trainer, train_loader, val_loader, test_loader)
+                with bridge(upstream.multiple_trainer):
+                    launch(trainer, train_loader, val_loader, test_loader)
             models = tuple(model.obj2model.values())
         training_rows = len(train_loader.dataset)
 

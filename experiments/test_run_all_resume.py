@@ -128,36 +128,113 @@ class MainRunnerResumeTests(unittest.TestCase):
         self.assertEqual(groups, [("zdt1", 50, 1, "TGPR-MO", (1,))])
 
     def test_resume_still_skips_successful_row(self):
-        with patch.object(run_all, "read_result_rows", return_value=[self._row("success")]):
-            groups, skipped = run_all.build_plan(self._args())
+        args, row = self._args(), self._row("success")
+        self._attach_candidate(args, row)
+        with patch.object(run_all, "read_result_rows", return_value=[row]):
+            groups, skipped = run_all.build_plan(args)
 
         self.assertEqual(skipped, 1)
         self.assertEqual(groups, [])
 
-    def test_discrete_baseline_results_require_candidate_archive_for_resume(self):
-        args = self._args()
-        args.output_dir = self.archive_dir
-        args.problems = ["bitsp20"]
-        row = dict(self._row("success"), problem="bitsp20", **_reference_fields("bitsp20"))
-        row["protocol_version"] = current_protocol_version("official_pool", "TGPR-MO", "bitsp20")
-        append_rows(args.output_dir, [row])
-        self.assertTrue((args.output_dir / "results_tgpr_mo.csv").is_file())
-        self.assertEqual(run_all.build_plan(args)[1], 0)
+    def test_baseline_results_require_candidate_archive_for_resume(self):
+        # Continuous and discrete problems alike: a baseline saves its final
+        # solutions, and a row without them is run again.
+        for problem in ("zdt1", "bitsp20"):
+            with self.subTest(problem=problem), tempfile.TemporaryDirectory() as directory:
+                self.archive_dir = Path(directory)
+                args = self._args()
+                args.output_dir = self.archive_dir
+                args.problems = [problem]
+                row = dict(self._row("success"), problem=problem, **_reference_fields(problem))
+                row["protocol_version"] = current_protocol_version(
+                    "official_pool", "TGPR-MO", problem
+                )
+                append_rows(args.output_dir, [row])
+                self.assertTrue((args.output_dir / "results" / "results_tgpr_mo.csv").is_file())
+                self.assertEqual(run_all.build_plan(args)[1], 0)
 
-        self._attach_candidate(args, row)
-        append_rows(args.output_dir, [row])
-        self.assertEqual(run_all.build_plan(args), ([], 1))
+                self._attach_candidate(args, row)
+                append_rows(args.output_dir, [row])
+                self.assertEqual(run_all.build_plan(args), ([], 1))
 
-    def test_legacy_baseline_csv_moves_to_the_shared_output_directory(self):
+    def test_shared_results_folder_keeps_the_files_of_the_other_runners(self):
+        """Every runner writes to results/; the main runner reads and rewrites only its own files."""
+
+        from experiments.d_best import result_path as d_best_path
+        from experiments.result_recording import baseline_result_path
+
         row = self._row("success")
-        csv_dir = self.archive_dir / "csv"
+        self._attach_candidate(self._args(), row)
+        append_rows(self.archive_dir, [row, dict(row, method="XGBoost + NSGA-II")])
+        results = self.archive_dir / "results"
+        own = {"results_tgpr_mo.csv", "results_xgboost.csv"}
+        self.assertEqual({path.name for path in results.glob("*.csv")}, own)
+
+        # Rows of another runner have other columns and methods the main runner does not know.
+        other = {
+            baseline_result_path(self.archive_dir, "MultipleModels-COM"): "MultipleModels-COM",
+            baseline_result_path(self.archive_dir, "PCD"): "PCD",
+            d_best_path(self.archive_dir): "D(best)",
+        }
+        for path, method in other.items():
+            self.assertEqual(path.parent, results)
+            path.write_text(f"problem,method,own_column\nzdt1,{method},1\n", encoding="utf-8")
+        before = {path: path.read_bytes() for path in other}
+
+        own_paths = sample_size_common.raw_result_paths(results)
+        self.assertEqual({path.name for path in own_paths}, own)
+        self.assertEqual(
+            {path.name for path in sample_size_common.raw_result_paths(results, every_runner=True)},
+            own | {path.name for path in other},
+        )
+        self.assertEqual(
+            {found["method"] for found in run_all.read_result_rows(self.archive_dir)},
+            {"TGPR-MO", "XGBoost + NSGA-II"},
+        )
+        reconcile_result_csvs(self.archive_dir)
+        self.assertEqual({path: path.read_bytes() for path in other}, before)
+        self.assertEqual(
+            {path.name for path in results.glob("*.csv")}, own | {path.name for path in other}
+        )
+
+    def test_primary_and_baseline_runs_keep_separate_manifests(self):
+        from experiments.sample_size_common import load_run_method_settings, write_manifest
+
+        primary, baseline = "GPR-RBF + NSGA-II + EBU-DR", "DDMOEA-GAN"
+        write_manifest(self.archive_dir, {
+            "methods": [primary], "method_settings": {"ebu_dr": {"n_folds": 2}},
+        })
+        write_manifest(self.archive_dir, {
+            "methods": [baseline, "TGPR-MO"], "method_settings": {"ddmoea_gan": {"epochs": 3}},
+        })
+        self.assertEqual(
+            {path.name for path in self.archive_dir.iterdir()},
+            {"experiment_manifest.json", "experiment_manifest_baselines.json"},
+        )
+        self.assertEqual(
+            load_run_method_settings(self.archive_dir, [primary]), {"ebu_dr": {"n_folds": 2}}
+        )
+        self.assertEqual(
+            load_run_method_settings(self.archive_dir, [baseline]), {"ddmoea_gan": {"epochs": 3}}
+        )
+        # A folder with one manifest serves every method, as before.
+        (self.archive_dir / "experiment_manifest_baselines.json").unlink()
+        self.assertEqual(
+            load_run_method_settings(self.archive_dir, [baseline]), {"ebu_dr": {"n_folds": 2}}
+        )
+        self.assertEqual(load_run_method_settings(self.archive_dir), {"ebu_dr": {"n_folds": 2}})
+
+    def test_legacy_baseline_csv_moves_to_the_file_of_its_method(self):
+        row = self._row("success")
+        self._attach_candidate(self._args(), row)
+        csv_dir = self.archive_dir / "results"
         csv_dir.mkdir()
         with (csv_dir / "exp1_results.csv").open("w", newline="") as handle:
             writer = csv.DictWriter(handle, RESULT_FIELDS)
             writer.writeheader()
             writer.writerow(row)
         reconcile_result_csvs(self.archive_dir)
-        path = self.archive_dir / "results_tgpr_mo.csv"
+        path = csv_dir / "results_tgpr_mo.csv"
         self.assertTrue(path.is_file())
         self.assertEqual(len(run_all.read_result_rows(self.archive_dir)), 1)
         args = self._args()
@@ -184,14 +261,19 @@ class MainRunnerResumeTests(unittest.TestCase):
                 ])
             self.assertEqual(status, 1)
             self.assertEqual([row["status"] for row in run_all.read_result_rows(root / "run")], ["success", "failed"])
+            # The results folder holds result rows only; the diagnostics of
+            # the run are written with the summary.
             self.assertEqual(
-                {path.name for path in (root / "run" / "csv").glob("*.csv")},
-                {
-                    "results_gpr_rbf_normal.csv",
-                    "protocol_inventory.csv",
-                    "failed_runs.csv",
-                    "stale_protocol_rows.csv",
-                },
+                {path.name for path in (root / "run" / "results").glob("*.csv")},
+                {"results_gpr_rbf_normal.csv"},
+            )
+            self.assertEqual(
+                {path.name for path in (root / "run" / "summary" / "csv").glob("*.csv")},
+                {"protocol_inventory.csv", "failed_runs.csv", "stale_protocol_rows.csv"},
+            )
+            self.assertEqual(
+                {path.name for path in (root / "run").iterdir()},
+                {"results", "logs", "summary", "experiment_manifest.json"},
             )
 
     def test_dr_resume_distinguishes_quantiles(self):
@@ -211,22 +293,22 @@ class MainRunnerResumeTests(unittest.TestCase):
             self.assertEqual(run_all.build_plan(args), ([], 1))
 
     def test_hv_reference_update_can_replace_a_legacy_success(self):
-        with tempfile.TemporaryDirectory() as directory:
-            args = self._args()
-            args.output_dir = Path(directory)
-            current = self._row("success")
-            # The reference point used before the Off-MOO-Bench one.
-            old = dict(current, hv_reference_point_normalized="[1.1, 1.1]")
-            self.assertEqual(append_rows(args.output_dir, [old]), 1)
-            self.assertEqual(run_all.build_plan(args)[1], 0)
-            self.assertEqual(append_rows(args.output_dir, [current]), 1)
-            self.assertEqual(append_rows(args.output_dir, [old, current]), 0)
-            self.assertEqual(run_all.build_plan(args), ([], 1))
+        args = self._args()
+        current = self._row("success")
+        self._attach_candidate(args, current)
+        # The reference point used before the Off-MOO-Bench one.
+        old = dict(current, hv_reference_point_normalized="[1.1, 1.1]")
+        self.assertEqual(append_rows(args.output_dir, [old]), 1)
+        self.assertEqual(run_all.build_plan(args)[1], 0)
+        self.assertEqual(append_rows(args.output_dir, [current]), 1)
+        self.assertEqual(append_rows(args.output_dir, [old, current]), 0)
+        self.assertEqual(run_all.build_plan(args), ([], 1))
 
     def test_resume_checks_the_reference_against_the_recorded_bounds(self):
         args = self._args()
         args.problems = ["vlmop3"]
         row = dict(self._row("success"), problem="vlmop3", **_reference_fields("vlmop3"))
+        self._attach_candidate(args, row)
         with patch.object(run_all, "read_result_rows", return_value=[row]):
             self.assertEqual(run_all.build_plan(args), ([], 1))
         # Other bounds move the normalized nadir point, so 2.2 is no longer its reference.
@@ -234,11 +316,11 @@ class MainRunnerResumeTests(unittest.TestCase):
         with patch.object(run_all, "read_result_rows", return_value=[row]):
             self.assertEqual(run_all.build_plan(args)[1], 0)
 
-    def test_ebu_only_supports_all_sizes_and_ten_optimization_seeds(self):
-        from experiments.method_registry import EBU_ONLY_METHODS
+    def test_sorting_ablation_supports_all_sizes_and_ten_optimization_seeds(self):
+        from experiments.method_registry import EBU_ONLY_SORT_METHODS
 
         args = self._args()
-        args.methods = list(EBU_ONLY_METHODS)
+        args.methods = list(EBU_ONLY_SORT_METHODS)
         args.train_sizes = [50, 100, 200, 400, 1000]
         args.opt_seeds = list(range(1, 11))
         with patch.object(run_all, "read_result_rows", return_value=[]):
@@ -250,7 +332,7 @@ class MainRunnerResumeTests(unittest.TestCase):
 
     def test_resume_preserves_existing_success_and_adds_only_new_ablation(self):
         args = self._args()
-        args.methods = ["GPR-RBF + NSGA-II + EBU-DR", "GPR-RBF + NSGA-II + EBU-only"]
+        args.methods = ["GPR-RBF + NSGA-II + EBU-DR", "GPR-RBF + NSGA-II + EBU-only-ori-sorting"]
         row = self._row("success")
         row["method"] = args.methods[0]
         row["protocol_version"] = current_protocol_version("official_pool", row["method"])
@@ -267,9 +349,7 @@ class MainRunnerResumeTests(unittest.TestCase):
         args.methods = [method]
         old = dict(self._row("success"), method=method,
                    protocol_version=current_protocol_version("official_pool", method))
-        old.pop("MSEpre")
         self.assertEqual(append_rows(args.output_dir, [old]), 1)
-        self.assertNotIn("MSEpre", run_all.read_result_rows(args.output_dir)[0])
         self.assertEqual(run_all.build_plan(args), ([("zdt1", 50, 1, method, (1,))], 0))
         current = dict(old)
         self._attach_candidate(args, current)
@@ -289,16 +369,34 @@ class MainRunnerResumeTests(unittest.TestCase):
         old = dict(self._row("success"), method=method,
                    protocol_version=version.replace(f"+{PRIMARY_RUN_PROTOCOL_VERSION}", ""))
         current = dict(old, opt_seed=2, protocol_version=version)
-        current.pop("MSEpre")
         for row in (old, current):
             self._attach_candidate(args, row)
         self.assertEqual(append_rows(args.output_dir, [old, current]), 2)
         self.assertEqual(run_all.build_plan(args), ([("zdt1", 50, 1, method, (1,))], 1))
 
+    def test_every_method_needs_the_test_error_for_a_saved_success(self):
+        # MSEpre is recorded by the primary methods and the baselines alike;
+        # a row without it is run again.
+        for method in ("GPR-RBF + NSGA-II + EBU-DR", "TGPR-MO"):
+            with self.subTest(method=method):
+                args = self._args()
+                args.methods = [method]
+                row = dict(self._row("success"), method=method,
+                           protocol_version=current_protocol_version("official_pool", method))
+                self._attach_candidate(args, row)
+                self.assertTrue(sample_size_common.valid_success(row))
+                with patch.object(run_all, "read_result_rows", return_value=[row]):
+                    self.assertEqual(run_all.build_plan(args), ([], 1))
+                missing = {name: value for name, value in row.items() if name != "MSEpre"}
+                self.assertFalse(sample_size_common.valid_success(missing))
+                self.assertFalse(sample_size_common.valid_success(dict(row, MSEpre="")))
+                with patch.object(run_all, "read_result_rows", return_value=[missing]):
+                    self.assertEqual(run_all.build_plan(args), ([("zdt1", 50, 1, method, (1,))], 0))
+
     def test_paired_resume_requires_one_fit_for_the_entire_family_cell(self):
         args = self._args()
         args.paired_resume = True
-        args.methods = ["GPR-RBF + NSGA-II + EBU-DR", "GPR-RBF + NSGA-II + EBU-only"]
+        args.methods = ["GPR-RBF + NSGA-II + EBU-DR", "GPR-RBF + NSGA-II + EBU-only-ori-sorting"]
         rows = [
             dict(self._row("success"), method=method, surrogate_fit_id=f"fit-{index}",
                  protocol_version=current_protocol_version("official_pool", method))
@@ -334,7 +432,7 @@ class MainRunnerResumeTests(unittest.TestCase):
             protocol_version=current_protocol_version("official_pool", method),
         )
         append_rows(self.archive_dir, [old])
-        path = self.archive_dir / "csv/results_qr_nsga_iii_ebu_dr.csv"
+        path = self.archive_dir / "results/results_qr_nsga_iii_ebu_dr.csv"
         with path.open("a", newline="", encoding="utf-8") as handle:
             csv.DictWriter(handle, fieldnames=RESULT_FIELDS).writerow(dict(old, surrogate_fit_id="new"))
         reconcile_result_csvs(self.archive_dir)
@@ -344,7 +442,7 @@ class MainRunnerResumeTests(unittest.TestCase):
     def test_reconcile_keeps_only_current_protocol_replacement(self):
         with tempfile.TemporaryDirectory() as directory:
             output_dir = Path(directory)
-            csv_dir = output_dir / "csv"
+            csv_dir = output_dir / "results"
             csv_dir.mkdir()
             current = self._row("success")
             current["method"] = "GPR-RBF + NSGA-II"
@@ -377,7 +475,7 @@ class MainRunnerResumeTests(unittest.TestCase):
             "GPR-RBF + NSGA-II",
             "GPR-RBF + NSGA-II + DR",
             "GPR-RBF + NSGA-II + EBU-DR",
-            "GPR-RBF + NSGA-II + EBU-only",
+            "GPR-RBF + NSGA-II + EBU-only-ori-sorting",
         )
         with tempfile.TemporaryDirectory() as directory:
             output_dir = Path(directory)
@@ -391,7 +489,7 @@ class MainRunnerResumeTests(unittest.TestCase):
                 rows.append(row)
             append_rows(output_dir, rows)
 
-            csv_dir = output_dir / "csv"
+            csv_dir = output_dir / "results"
             self.assertEqual(
                 {path.name for path in csv_dir.glob("*_results.csv")},
                 set(),
@@ -400,7 +498,7 @@ class MainRunnerResumeTests(unittest.TestCase):
                 "results_gpr_rbf_normal.csv",
                 "results_gpr_rbf_dr.csv",
                 "results_gpr_rbf_ebu_dr.csv",
-                "results_gpr_rbf_ebu_only.csv",
+                "results_gpr_rbf_ebu_only_sort.csv",
             }
             self.assertEqual(
                 {path.name for path in csv_dir.glob("results_*.csv")},
@@ -414,10 +512,9 @@ class MainRunnerResumeTests(unittest.TestCase):
 
 
 class MixedProblemPlanTests(unittest.TestCase):
-    def test_the_four_ranking_variants_run_on_discrete_problems(self):
+    def test_the_ranking_variants_run_on_discrete_problems(self):
         for method in (
-            "GPR-RBF + NSGA-II", "QR + NSGA-II + DR", "BNN + NSGA-II + EBU-DR",
-            "GPR-Matern + NSGA-II + EBU-only", "Prob-RVEA",
+            "GPR-RBF + NSGA-II", "QR + NSGA-II + DR", "BNN + NSGA-II + EBU-DR", "Prob-RVEA",
         ):
             with self.subTest(method=method):
                 self.assertTrue(run_all.method_supports_problem(method, "bitsp20"))
@@ -448,10 +545,38 @@ class MixedProblemPlanTests(unittest.TestCase):
             # A method that fits none of the requested problems is still an error.
             with self.assertRaises(SystemExit):
                 run_all.parse_args([*common, "--problems", "bitsp20", "--methods", "TabPFN + NSGA-II"])
-            # The discrete entry runs the same four variants as the unified one.
+            # The discrete entry has the defaults of the unified one: the EBU
+            # variants and BNN are left out and stay selectable.
             discrete = run_all.parse_args(common, discrete_benchmark=True)
-            self.assertEqual(discrete.methods, list(run_all.DISCRETE_PRIMARY_METHODS))
-            self.assertEqual(len(discrete.methods), 16)
+            self.assertEqual(
+                discrete.methods,
+                [
+                    method for method in run_all.DISCRETE_PRIMARY_METHODS
+                    if method not in run_all.OPTIONAL_PRIMARY_METHODS
+                ],
+            )
+            self.assertEqual(len(discrete.methods), 6)
+            for method in ("GPR-RBF + NSGA-II + EBU-DR", "BNN + NSGA-II + DR"):
+                selected = run_all.parse_args(
+                    [*common, "--methods", method], discrete_benchmark=True
+                )
+                self.assertEqual(selected.methods, [method])
+
+    def test_lhs_plan_writes_to_its_own_folder_without_optional_methods(self):
+        args = run_all.parse_args(["--dry-run"])
+        self.assertEqual(args.dataset_source, "lhs")
+        self.assertEqual(args.output_dir.resolve(), run_all.REPO_ROOT / "output" / "lhs")
+        self.assertFalse(set(args.methods) & set(run_all.OPTIONAL_PRIMARY_METHODS))
+        self.assertFalse([method for method in args.methods if "EBU" in method or "BNN" in method])
+        self.assertIn("GPR-RBF + NSGA-II + DR", args.methods)
+        self.assertIn("TGPR-MO", args.methods)
+        # other_MOEA.py is the comparison of Normal with EBU-DR: it keeps
+        # EBU-DR and leaves out BNN like every default plan.
+        other = run_all.parse_args(["--dry-run"], other_moea=True)
+        self.assertIn("GPR-RBF + NSGA-III + EBU-DR", other.methods)
+        self.assertIn("QR + NSGA-II + EBU-DR", other.methods)
+        self.assertFalse([method for method in other.methods if "BNN" in method])
+        self.assertEqual(len(other.methods), 18)
 
 
 class SharedSurrogateSchedulingTests(unittest.TestCase):
@@ -459,7 +584,7 @@ class SharedSurrogateSchedulingTests(unittest.TestCase):
         "GPR-RBF + NSGA-II",
         "GPR-RBF + NSGA-II + DR",
         "GPR-RBF + NSGA-II + EBU-DR",
-        "GPR-RBF + NSGA-II + EBU-only",
+        "GPR-RBF + NSGA-II + EBU-only-ori-sorting",
     )
 
     def test_qr_auto_layout_uses_one_group_on_288_gib_server(self):
@@ -681,7 +806,7 @@ class SharedSurrogateSchedulingTests(unittest.TestCase):
             "QR + NSGA-II",
             "QR + NSGA-II + DR",
             "QR + NSGA-II + EBU-DR",
-            "QR + NSGA-II + EBU-only",
+            "QR + NSGA-II + EBU-only-ori-sorting",
         )
         method_opt_seeds = (
             (methods[0], (1, 2)),

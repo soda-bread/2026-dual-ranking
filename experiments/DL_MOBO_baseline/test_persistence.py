@@ -153,7 +153,7 @@ class ParentWriterTests(unittest.TestCase):
     def test_cli_resume_skips_saved_seeds_after_partial_group_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            path = root / "results_mobo_vallina.csv"
+            path = root / "results" / "results_mobo_vallina.csv"
             crash_after = 1
 
             def stage_runner(stage, workers, payload_for, record_group):
@@ -164,7 +164,7 @@ class ParentWriterTests(unittest.TestCase):
                         "csv_path": path, "crash_after": crash_after,
                         "configuration_hash": core.method_configuration_hash(
                             task[0], payload["neural_config"],
-                            payload["com_config"], payload["mobo_config"],
+                            payload["trainer_configs"], payload["mobo_config"],
                         ),
                     }
 
@@ -217,7 +217,7 @@ class GroupEmissionTests(unittest.TestCase):
                 "offline_seed": 1, "opt_seeds": (1, 2, 3),
                 "all_training_sizes": (50,), "subset_cache_dir": root / "cache",
                 "output_dir": root, "n_gen": 100, "pop_size": 100,
-                "neural_config": {}, "com_config": {}, "mobo_config": {},
+                "neural_config": {}, "trainer_configs": {}, "mobo_config": {},
                 "device_name": "cpu", "completed": set(),
                 "on_result": lambda row: core.append_row(path, row),
             }
@@ -264,7 +264,7 @@ class GroupEmissionTests(unittest.TestCase):
                 method="MOBO-Vallina", problem="re34", training_size=50,
                 offline_seed=1, opt_seeds=(1, 2), all_training_sizes=(50,),
                 subset_cache_dir=Path("unused"), output_dir=Path("unused"),
-                n_gen=100, pop_size=100, neural_config={}, com_config={},
+                n_gen=100, pop_size=100, neural_config={}, trainer_configs={},
                 mobo_config={}, device_name="cpu", completed=set(),
                 on_result=emitted.append,
             )

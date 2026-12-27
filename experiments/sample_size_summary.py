@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Create hierarchical summaries for sample-size ablation results."""
+"""Summarize experiment results with the statistics of Off-MOO-Bench.
+
+Mean, Std and Rank are computed by the official ``process_results.py`` (see
+``src/off_moo_statistics.py``).  A seed of the benchmark's tables is one run
+here: one offline dataset seed with one optimization seed.
+"""
 
 from __future__ import annotations
 
@@ -19,6 +24,16 @@ HV_METRICS = ("HVreal", "HVreal_75th", "HVreal_50th")
 METRICS = ("MSEpre", "MSEsur_real", *HV_METRICS)
 RANK_SETTING_KEYS = ["dataset_source", "configured_n_gen", "configured_pop_size", "training_size"]
 PROBLEM_KEYS = [*RANK_SETTING_KEYS[:-1], "problem", "method", "training_size"]
+# One run.  The benchmark's tables call it a seed.
+RUN_KEYS = ["lhs_seed", "opt_seed"]
+STATISTICS_COLUMNS = [
+    *PROBLEM_KEYS, "task_type", "protocol_version", "result_source",
+    "metric", "runs", "mean", "std",
+]
+RANK_COLUMNS = [
+    *RANK_SETTING_KEYS, "metric", "method", "task_type",
+    "mean_rank", "std_rank", "seeds",
+]
 EXPERIMENTS_DIR = Path(__file__).resolve().parent
 if str(EXPERIMENTS_DIR.parent) not in sys.path:
     sys.path.insert(0, str(EXPERIMENTS_DIR.parent))
@@ -90,24 +105,14 @@ def _expected_protocol_version(method, dataset_source, problem, method_settings=
     return None
 
 
-def bootstrap_ci(values, seed=2026, samples=10_000):
-    values = np.asarray(values, dtype=float)
-    values = values[np.isfinite(values)]
-    if not len(values):
-        return np.nan, np.nan
-    rng = np.random.default_rng(seed)
-    means = np.mean(rng.choice(values, (samples, len(values)), replace=True), axis=1)
-    return tuple(np.quantile(means, [0.025, 0.975]))
-
-
 def result_paths(input_dirs, *, include_combined_baselines=True):
-    from experiments.sample_size_common import raw_result_paths
+    from experiments.sample_size_common import raw_result_paths, result_directory
 
     if isinstance(input_dirs, (str, Path)):
         input_dirs = [Path(input_dirs)]
     paths = []
     for input_dir in (Path(value) for value in input_dirs):
-        paths.extend(raw_result_paths(input_dir / "csv"))
+        paths.extend(raw_result_paths(result_directory(input_dir), every_runner=True))
         paths.extend(sorted(input_dir.glob("exp*_results.csv")))
         paths.extend(sorted(input_dir.glob("results_*.csv")))
         if include_combined_baselines:
@@ -119,7 +124,7 @@ def result_paths(input_dirs, *, include_combined_baselines=True):
 
 
 def read_result_frame(path, method_settings=None):
-    from experiments.result_recording import LEGACY_METRIC_FIELDS
+    from experiments.result_recording import LEGACY_METRIC_FIELDS, run_directory
     from experiments.sample_size_common import load_run_method_settings
 
     frame = pd.read_csv(path).drop(columns=list(LEGACY_METRIC_FIELDS), errors="ignore")
@@ -142,8 +147,9 @@ def read_result_frame(path, method_settings=None):
         frame["dataset_source"] = frame["dataset_source"].fillna("lhs").astype(str).str.strip().str.lower()
         frame.loc[frame["dataset_source"] == "", "dataset_source"] = "lhs"
     if method_settings is None:
-        result_dir = path.parent.parent if path.parent.name in {"csv", "baseline_csv"} else path.parent
-        method_settings = load_run_method_settings(result_dir)
+        method_settings = load_run_method_settings(
+            run_directory(path), frame["method"].dropna().unique()
+        )
     frame["expected_protocol_version"] = [
         _expected_protocol_version(method, source, problem, method_settings)
         for method, source, problem in zip(frame["method"], frame["dataset_source"], frame["problem"])
@@ -186,18 +192,64 @@ def generation_curves(successful):
     return curves.reset_index()[columns]
 
 
-def _paired_metric_means(successful, latest, metric):
-    """Average a metric over the same run seeds for every method in each setting."""
-    valid = successful.loc[np.isfinite(successful[metric])].copy()
-    method_counts = latest.groupby(RANK_SETTING_KEYS)["method"].nunique().rename("method_count")
-    valid = valid.join(method_counts, on=RANK_SETTING_KEYS)
-    seed_keys = [*RANK_SETTING_KEYS, "problem", "lhs_seed", "opt_seed"]
-    coverage = valid.groupby(seed_keys)["method"].transform("nunique")
-    paired = valid.loc[coverage == valid["method_count"]]
-    offline_means = paired.groupby([*PROBLEM_KEYS, "lhs_seed"], as_index=False)[metric].mean()
-    return offline_means.groupby(PROBLEM_KEYS, as_index=False)[metric].mean().rename(
-        columns={metric: "overall_mean"}
-    ).assign(metric=metric)
+def metric_statistics(successful, metrics):
+    """Mean and Std of every metric over the runs of a method on a problem."""
+    from src.off_moo_statistics import mean_std, task_type
+
+    records = []
+    for keys, group in successful.groupby(PROBLEM_KEYS):
+        key = dict(zip(PROBLEM_KEYS, keys))
+        for metric in metrics:
+            values = group[metric].to_numpy(float)
+            values = values[np.isfinite(values)]
+            # D(best) and PCD have no surrogate, so no MSEpre.
+            if metric not in HV_METRICS and not len(values):
+                continue
+            mean, std = mean_std(values) if len(values) else (np.nan, np.nan)
+            records.append({
+                **key,
+                "task_type": task_type(key["problem"]),
+                "protocol_version": group["protocol_version"].iloc[-1],
+                "result_source": group["result_source"].iloc[-1],
+                "metric": metric, "runs": len(values), "mean": mean, "std": std,
+            })
+    return pd.DataFrame.from_records(records, columns=STATISTICS_COLUMNS)
+
+
+def metric_average_ranks(successful, metrics):
+    """Rank of every method: mean and Std over the runs of its average rank.
+
+    The methods are ranked on each problem within one run.  The ranks are
+    averaged over the problems of a task type and over all problems, and the
+    mean and the standard deviation of these averages over the runs are
+    reported.  The hypervolumes rank the larger value first and the errors the
+    smaller one.
+    """
+    from src.off_moo_statistics import average_ranks, task_type
+
+    frames = []
+    for setting, group in successful.groupby(RANK_SETTING_KEYS):
+        methods = sorted(group["method"].unique())
+        problems = sorted(group["problem"].unique())
+        task_types = {problem: task_type(problem) for problem in problems}
+        for metric in metrics:
+            valid = group.loc[np.isfinite(group[metric])]
+            seed_tables = {
+                seed: rows.pivot(index="method", columns="problem", values=metric)
+                .reindex(index=methods, columns=problems)
+                for seed, rows in valid.groupby(RUN_KEYS)
+            }
+            ranks = average_ranks(
+                seed_tables, task_types, larger_is_better=metric in HV_METRICS
+            )
+            ranks = ranks.loc[ranks["seeds"] > 0].copy()
+            ranks.insert(0, "metric", metric)
+            for name, value in reversed(list(zip(RANK_SETTING_KEYS, setting))):
+                ranks.insert(0, name, value)
+            frames.append(ranks)
+    if not frames:
+        return pd.DataFrame(columns=RANK_COLUMNS)
+    return pd.concat(frames, ignore_index=True)[RANK_COLUMNS]
 
 
 def summarize(
@@ -298,77 +350,10 @@ def summarize(
     if not curves.empty:
         curves.to_csv(csv_output_dir / "generation_curves.csv", index=False)
 
-    # Stage 1: optimizer variability within each LHS dataset.
-    lhs = successful.groupby([*PROBLEM_KEYS, "lhs_seed"], as_index=False).agg(
-        protocol_version=("protocol_version", "last"),
-        result_source=("result_source", "last"),
-        optimization_runs=("opt_seed", "nunique"),
-        MSEsur_real_opt_mean=("MSEsur_real", "mean"),
-        MSEsur_real_opt_std=("MSEsur_real", "std"),
-        **{
-            f"{name}_opt_{statistic}": (name, statistic)
-            for name in HV_METRICS if name in metrics
-            for statistic in ("mean", "std")
-        },
-        **({"MSEpre": ("MSEpre", "first")} if "MSEpre" in metrics else {}),
-    )
-
-    # Stage 2: LHS-level variability. MSEpre is already one observation per LHS;
-    # optimization-dependent metrics use the per-LHS optimizer mean.
-    records = []
-    for keys, group in lhs.groupby(PROBLEM_KEYS):
-        for metric, column in (
-            ("MSEpre", "MSEpre"),
-            ("MSEsur_real", "MSEsur_real_opt_mean"),
-            *((name, f"{name}_opt_mean") for name in HV_METRICS),
-        ):
-            if metric not in metrics:
-                continue
-            values = group[column].dropna().to_numpy(float)
-            # D(best) has no surrogate, and primary methods record no MSEpre.
-            if metric not in HV_METRICS and not len(values):
-                continue
-            low, high = bootstrap_ci(values)
-            records.append({
-                **dict(zip(PROBLEM_KEYS, keys)),
-                "protocol_version": group["protocol_version"].iloc[-1],
-                "result_source": group["result_source"].iloc[-1],
-                "metric": metric, "lhs_count": len(values),
-                "overall_mean": np.mean(values) if len(values) else np.nan,
-                "std": np.std(values, ddof=1) if len(values) > 1 else 0.0 if len(values) else np.nan,
-                "median": np.median(values) if len(values) else np.nan,
-                "q25": np.quantile(values, 0.25) if len(values) else np.nan,
-                "q75": np.quantile(values, 0.75) if len(values) else np.nan,
-                "bootstrap_ci95_low": low, "bootstrap_ci95_high": high,
-            })
-    value_columns = ["lhs_count", "overall_mean", "std", "median", "q25", "q75",
-                     "bootstrap_ci95_low", "bootstrap_ci95_high"]
-    problem_summary = pd.DataFrame.from_records(
-        records, columns=[*PROBLEM_KEYS, "protocol_version", "result_source", "metric", *value_columns],
-    )
-
-    rank_columns = [*PROBLEM_KEYS, "metric", "overall_mean"]
-    paired_metrics = tuple(name for name in HV_METRICS if name in metrics)
-    ranking_rows = pd.concat([
-        problem_summary.loc[~problem_summary["metric"].isin(paired_metrics), rank_columns],
-        *(_paired_metric_means(successful, latest, metric) for metric in paired_metrics),
-    ], ignore_index=True)
-    ranks = []
-    for (source, n_gen, pop_size, size, metric), group in ranking_rows.groupby([*RANK_SETTING_KEYS, "metric"]):
-        ascending = metric not in HV_METRICS
-        ranked = group.dropna(subset=["overall_mean"]).copy()
-        ranked["rank"] = ranked.groupby("problem")["overall_mean"].rank(
-            ascending=ascending, method="average")
-        average = ranked.groupby("method", as_index=False)["rank"].mean()
-        average.insert(0, "metric", metric)
-        average.insert(0, "training_size", size)
-        average.insert(0, "configured_pop_size", pop_size)
-        average.insert(0, "configured_n_gen", n_gen)
-        average.insert(0, "dataset_source", source)
-        ranks.append(average.rename(columns={"rank": "average_rank"}))
-    average_ranks = pd.concat(ranks, ignore_index=True) if ranks else pd.DataFrame(
-        columns=[*RANK_SETTING_KEYS, "metric", "method", "average_rank"],
-    )
+    problem_summary = metric_statistics(successful, metrics)
+    average_ranks = metric_average_ranks(successful, metrics)
+    problem_summary.to_csv(csv_output_dir / "mean_std.csv", index=False)
+    average_ranks.to_csv(csv_output_dir / "average_rank.csv", index=False)
 
     if write_plots and not average_ranks.empty:
         import matplotlib
@@ -379,7 +364,10 @@ def summarize(
         matplotlib.rcParams["text.usetex"] = False
         import matplotlib.pyplot as plt
 
-        for (source, n_gen, pop_size, metric), source_metric in average_ranks.groupby(
+        from src.off_moo_statistics import ALL_TASKS
+
+        overall = average_ranks.loc[average_ranks["task_type"] == ALL_TASKS]
+        for (source, n_gen, pop_size, metric), source_metric in overall.groupby(
             [
                 "dataset_source", "configured_n_gen", "configured_pop_size",
                 "metric",
@@ -388,7 +376,7 @@ def summarize(
             figure, axis = plt.subplots(figsize=(10, 6))
             for method, group in source_metric.groupby("method"):
                 group = group.sort_values("training_size")
-                axis.plot(group["training_size"], group["average_rank"], marker="o", label=method)
+                axis.plot(group["training_size"], group["mean_rank"], marker="o", label=method)
             axis.set_xscale("log")
             axis.set_xlabel("Training size")
             axis.set_ylabel("Average rank (lower is better)")
@@ -405,7 +393,7 @@ def summarize(
                 dpi=180,
             )
             plt.close(figure)
-    return lhs, problem_summary, average_ranks, failed
+    return problem_summary, average_ranks, failed
 
 
 def main(argv=None):
@@ -414,25 +402,22 @@ def main(argv=None):
         "--input-dir",
         type=Path,
         action="append",
-        help="result directory; repeat to merge primary and baseline outputs",
+        help="result directory (default: output/); repeat to merge several",
     )
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--config", type=Path, help="method settings for older or exported result CSVs")
     args = parser.parse_args(argv)
     output_root = Path(__file__).resolve().parents[1] / "output"
-    inputs = args.input_dir or [
-        output_root / "primary_methods",
-        output_root / "baselines",
-    ]
+    inputs = args.input_dir or [output_root]
     output = args.output_dir or output_root / "summary"
     method_settings = None
     if args.config is not None:
         from experiments.sample_size_common import load_config_file
 
         method_settings = load_config_file(args.config)
-    lhs, problem, ranks, failed = summarize(inputs, output, method_settings=method_settings)
-    print(f"Computed {len(lhs)} LHS summaries, {len(problem)} method/problem summaries "
-          f"and {len(ranks)} average ranks. Wrote protocol inventory, stale rows, "
+    problem, ranks, failed = summarize(inputs, output, method_settings=method_settings)
+    print(f"Wrote {len(problem)} rows of Mean and Std (mean_std.csv), {len(ranks)} "
+          f"rows of Rank (average_rank.csv), the protocol inventory, stale rows, "
           f"{len(failed)} failed runs and the generation curves of the runs that "
           f"recorded them to {output / 'csv'}.")
     return 0

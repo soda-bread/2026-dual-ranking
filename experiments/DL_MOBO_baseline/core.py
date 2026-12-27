@@ -2,7 +2,7 @@
 
 The upstream experiment entry points mix data loading, tracking, model fitting,
 optimization, and evaluation.  This module keeps the algorithms but plugs them
-into this repository's paired official-pool protocol.  The four DNN baselines
+into this repository's paired official-pool protocol.  The DNN baselines
 are trained by the upstream trainer classes (``official_neural.py``) and
 searched as upstream ``MOEASolver`` does; MOBO-Vallina runs the upstream
 classes (``official_mobo.py``, ``discrete_mobo.py``).  Heavy optional imports
@@ -55,18 +55,90 @@ COM_ALGORITHM_KEYS = (
     "entropy_coefficient",
     "noise_std",
 )
+# Keys of upstream ``configs/algorithm/MultipleModels-IOM.yaml``.
+IOM_ALGORITHM_KEYS = (
+    "data_pruning",
+    "data_preserved_ratio",
+    "n_epochs",
+    "batch_size",
+    "forward_lr",
+    "forward_lr_decay",
+    "alpha",
+    "alpha_lr",
+    "overestimation_limit",
+    "particle_lr",
+    "particle_gradient_steps",
+    "entropy_coefficient",
+    "mmd_param",
+    "discriminator_lr",
+    "discriminator_betas",
+    "rep_lr",
+    "noise_std",
+)
+# Keys of upstream ``configs/algorithm/MultipleModels-RoMA.yaml``.
+ROMA_ALGORITHM_KEYS = (
+    "data_pruning",
+    "data_preserved_ratio",
+    "n_epochs",
+    "batch_size",
+    "forward_lr",
+    "forward_lr_decay",
+    "alpha",
+    "sol_x_opt_lr",
+    "coef_stddev",
+    "inner_lr",
+    "steps_per_update",
+    "region",
+    "updates",
+    "warmup_epochs",
+)
+# Keys of upstream ``configs/algorithm/MultipleModels-TriMentoring.yaml``.
+TRIMENTORING_ALGORITHM_KEYS = (
+    "data_pruning",
+    "data_preserved_ratio",
+    "n_epochs",
+    "batch_size",
+    "forward_lr",
+    "forward_lr_decay",
+    "soft_label",
+    "majority_voting",
+    "Tmax",
+    "ft_lr",
+    "topk",
+    "interval",
+    "K",
+    "method",
+)
 # Constants written in upstream ``end2end/experiment.py`` and
 # ``multiple_models/experiment.py``.
 NEURAL_EXPERIMENT_KEYS = ("hidden_size", "val_ratio")
+# ``num_solutions`` of upstream ``configs/default.yaml``.  The upstream
+# experiment hands that many best rows of each objective to the trainer, which
+# IOM, RoMA and Tri-Mentoring start their particles and solutions from.
+BEST_ROWS_KEY = "num_solutions"
+# MultipleModels methods that have their own upstream trainer: the block of
+# the configuration file and the keys of the upstream algorithm file.
+TRAINER_METHODS = {
+    "MultipleModels-COM": ("com", COM_ALGORITHM_KEYS),
+    "MultipleModels-IOM": ("iom", IOM_ALGORITHM_KEYS),
+    "MultipleModels-RoMA": ("roma", ROMA_ALGORITHM_KEYS),
+    "MultipleModels-TriMentoring": ("trimentoring", TRIMENTORING_ALGORITHM_KEYS),
+}
 # Keys of upstream ``configs/algorithm/MOBO-Vallina.yaml``.
 MOBO_ALGORITHM_KEYS = ("train_gp_data_size", "permutation_n_gen", "sequence_n_gen")
 # Revisions of the methods; a change invalidates the saved rows of a method.
 METHOD_REVISIONS = {
-    **dict.fromkeys(VALLINA_NAMES, "upstream_vallina_v1"),
-    "MultipleModels-COM": "com_unpruned_90_10_v1",
+    **dict.fromkeys(VALLINA_NAMES, "upstream_vallina_v2"),
+    "MultipleModels-COM": "com_unpruned_90_10_v2",
+    "MultipleModels-IOM": "iom_unpruned_90_10_v2",
+    "MultipleModels-RoMA": "roma_unpruned_90_10_v1",
+    "MultipleModels-TriMentoring": "trimentoring_unpruned_90_10_v1",
     "MOBO-Vallina": "upstream_mobo_v1",
 }
-DEFAULT_SEARCH_CONFIG = {"keep_upstream_to_integers": False}
+DEFAULT_SEARCH_CONFIG = {
+    "keep_upstream_to_integers": False,
+    "keep_upstream_dataset_bounds": False,
+}
 
 
 RESULT_FIELDS = (
@@ -102,6 +174,8 @@ RESULT_FIELDS = (
     "candidate_file",
     "status",
     "error_message",
+    # JSON with the metrics of generations 1, 10, 20, ... of an NSGA-II search.
+    "generation_metrics",
 )
 
 
@@ -234,9 +308,16 @@ def load_config(path: Path) -> dict[str, Any]:
             "DL/MOBO baselines currently require dataset_source=official_pool."
         )
     check_neural_config(config.get("neural") or {})
-    check_com_config(config.get("com") or {})
+    for method in TRAINER_METHODS:
+        check_trainer_config(method, config)
     check_mobo_config(config.get("mobo") or {})
     return config
+
+
+def trainer_configs(config: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Configuration blocks of the methods with their own upstream trainer."""
+
+    return {block: config[block] for block, _ in TRAINER_METHODS.values()}
 
 
 def check_neural_config(neural: dict[str, Any]) -> None:
@@ -250,16 +331,21 @@ def check_neural_config(neural: dict[str, Any]) -> None:
         raise ValueError("neural.val_ratio must be in (0, 1).")
 
 
-def check_com_config(com: dict[str, Any]) -> None:
-    missing = [
-        key for key in (*COM_ALGORITHM_KEYS, *NEURAL_EXPERIMENT_KEYS) if key not in com
-    ]
+def check_trainer_config(method: str, config: dict[str, Any]) -> None:
+    block, algorithm_keys = TRAINER_METHODS[method]
+    settings = config.get(block) or {}
+    required = [*algorithm_keys, *NEURAL_EXPERIMENT_KEYS]
+    if method != "MultipleModels-COM":
+        required.append(BEST_ROWS_KEY)
+    missing = [key for key in required if key not in settings]
     if missing:
-        raise ValueError(f"COM configuration is missing keys: {missing}.")
-    if not 0.0 < float(com["data_preserved_ratio"]) <= 1.0:
-        raise ValueError("com.data_preserved_ratio must be in (0, 1].")
-    if not 0.0 < float(com["val_ratio"]) < 1.0:
-        raise ValueError("com.val_ratio must be in (0, 1).")
+        raise ValueError(f"{method} configuration ({block}) is missing keys: {missing}.")
+    if not 0.0 < float(settings["data_preserved_ratio"]) <= 1.0:
+        raise ValueError(f"{block}.data_preserved_ratio must be in (0, 1].")
+    if not 0.0 < float(settings["val_ratio"]) < 1.0:
+        raise ValueError(f"{block}.val_ratio must be in (0, 1).")
+    if BEST_ROWS_KEY in settings and int(settings[BEST_ROWS_KEY]) < 1:
+        raise ValueError(f"{block}.{BEST_ROWS_KEY} must be positive.")
 
 
 def check_mobo_config(mobo: dict[str, Any]) -> None:
@@ -326,63 +412,81 @@ def fit_neural_predictor(
     method: str,
     data: dict[str, np.ndarray],
     neural_config: dict[str, Any],
-    com_config: dict[str, Any],
+    trainer_configs: dict[str, dict[str, Any]],
     model_seed: int,
     device,
     *,
     encode_x: Callable[[np.ndarray], np.ndarray] | None = None,
     normalize_x: bool = True,
+    task_config: dict[str, Any] | None = None,
 ) -> Predictor:
-    """Fit one of the four DNN baselines with the upstream trainer class.
+    """Fit one of the DNN baselines with the upstream trainer class.
 
-    ``normalize_x`` follows the upstream task configuration (see
-    ``official_neural.fit_official_predictor``).
+    ``trainer_configs`` holds the blocks of ``TRAINER_METHODS`` by block name.
+    ``normalize_x`` and ``task_config`` follow the upstream task configuration
+    (see ``official_neural.fit_official_predictor``).
     """
 
     from experiments.DL_MOBO_baseline.official_neural import fit_official_predictor
 
-    method_config = com_config if method == "MultipleModels-COM" else neural_config
+    method_config = (
+        trainer_configs[TRAINER_METHODS[method][0]]
+        if method in TRAINER_METHODS
+        else neural_config
+    )
     return fit_official_predictor(
         method, data, method_config, model_seed, device,
-        encode_x=encode_x, normalize_x=normalize_x,
+        encode_x=encode_x, normalize_x=normalize_x, task_config=task_config,
     )
 
 
 @dataclass(frozen=True)
 class SearchSpace:
-    """Variables that upstream's NSGA-II searches on one task.
+    """Variables that NSGA-II searches on one task.
 
-    ``lower`` and ``span`` describe the min-max envelope of the official
-    dataset, which upstream maps to ``[0, 1]``.  Both are ``None`` on the
-    permutation tasks, whose designs are searched as they are
-    (``normalize_xs: False`` in the upstream task files).  ``decode`` turns
-    searched logits into designs on the MO-NAS and sequence tasks.
+    ``lower`` and ``span`` describe the box that is mapped to ``[0, 1]``, the
+    cube that upstream searches.  Both are ``None`` on the permutation tasks,
+    whose designs are searched as they are (``normalize_xs: False`` in the
+    upstream task files).  ``decode`` turns searched logits into designs on
+    the MO-NAS and sequence tasks.  ``fill_with_designs`` says how an initial
+    population is filled up when there are fewer offline rows than members:
+    with the logits of the valid designs that every other method starts from,
+    or, when it is false, with upstream's ``lhs`` rows of the cube.
     """
 
     lower: np.ndarray | None = None
     span: np.ndarray | None = None
     decode: Callable[[np.ndarray], np.ndarray] | None = None
+    fill_with_designs: bool = False
 
 
-def aligned_to_integers(dataset, logits: np.ndarray) -> np.ndarray:
+def aligned_to_integers(dataset, logits: np.ndarray, lower=None, upper=None) -> np.ndarray:
     """Invert upstream ``DiscreteDataset.to_logits`` position by position.
 
-    ``to_logits`` adds a dummy class and writes ``k`` columns for a position
-    with ``k`` classes.  Upstream ``to_integers`` reads ``k - 1`` columns per
+    ``to_logits`` adds a class and writes ``k`` columns for a position with
+    ``k`` classes.  Upstream ``to_integers`` reads ``k - 1`` columns per
     position, so from the second position on it reads columns of other
     positions.  This function reads the ``k`` columns that belong to each
     position and applies the same rule (largest logit, the first class having
     logit zero).
+
+    The ``k`` columns stand for the values 0 to ``k``, one more than the
+    position has.  The value that no design takes is ``k`` where the values
+    start at 0 and 0 where they start at 1, as on 14 positions of IN1K/MOP1
+    to 3 and 10 of IN1K/MOP7 and 8.  ``lower`` and ``upper`` are the bounds
+    of the positions; without them the values are taken to start at 0.
     """
 
     logits = np.asarray(logits, dtype=float)
+    class_counts = [int(classes) for classes in dataset.num_classes_on_each_position]
+    if lower is None:
+        lower, upper = np.zeros(len(class_counts)), np.asarray(class_counts) - 1
+    lower, upper = np.asarray(lower), np.asarray(upper)
     designs = []
     start = 0
-    for classes in dataset.num_classes_on_each_position:
-        classes = int(classes)
+    for position, classes in enumerate(class_counts):
         block = np.pad(logits[:, start:start + classes], [[0, 0], [1, 0]])
-        # The dummy class is not a design value.
-        designs.append(np.minimum(np.argmax(block, axis=1), classes - 1))
+        designs.append(np.clip(np.argmax(block, axis=1), lower[position], upper[position]))
         start += classes
     if start != logits.shape[1]:
         raise ValueError(
@@ -391,25 +495,33 @@ def aligned_to_integers(dataset, logits: np.ndarray) -> np.ndarray:
     return np.stack(designs, axis=1).astype(np.int64)
 
 
-def official_search_space(
-    problem_name: str,
-    task,
-    encode_x: Callable[[np.ndarray], np.ndarray] | None = None,
-    *,
-    keep_upstream_to_integers: bool = False,
-) -> SearchSpace:
-    """Return the upstream neural baselines' NSGA-II search space.
+def problem_bounds(task, encode_x=None):
+    """Bounds of the searched variables that the official problem defines.
 
-    Upstream searches ``[0, 1]`` and maps it through the min-max statistics of
-    its dataset, which ``DatasetBuilder.get_xy_min_max`` takes from the
-    training and the test pool together.  The same pools give the envelope
-    here, so the box does not depend on ``N`` or on the offline seed.
+    Continuous designs have the problem's ``xl`` and ``xu``.  On a logits task
+    the bounds are the smallest and the largest logit that ``to_logits`` gives
+    to a design inside ``xl`` and ``xu``.
     """
 
-    from src.discrete_benchmark import PERMUTATION_ASSETS
+    lower = np.asarray(task.problem.xl, dtype=float)
+    upper = np.asarray(task.problem.xu, dtype=float)
+    if encode_x is None:
+        return lower, upper
+    # Row k holds the k-th allowed value of every position, so the rows hold
+    # every allowed value and their logits every entry a design can have.
+    steps = np.arange(int((upper - lower).max()) + 1)[:, None]
+    logits = np.asarray(encode_x(np.minimum(lower + steps, upper)), dtype=float)
+    return logits.min(axis=0), logits.max(axis=0)
 
-    if canonical_problem_name(problem_name) in PERMUTATION_ASSETS:
-        return SearchSpace()
+
+def dataset_bounds(task, encode_x=None):
+    """Bounds that upstream searches: the min-max envelope of its dataset.
+
+    ``DatasetBuilder.get_xy_min_max`` takes the statistics from the training
+    and the test pool together, so the envelope does not depend on ``N`` or on
+    the offline seed.
+    """
+
     lower = upper = None
     for pool in (task.x, task.x_test):
         pool = np.asarray(pool)
@@ -421,8 +533,33 @@ def official_search_space(
             low, high = block.min(axis=0), block.max(axis=0)
             lower = low if lower is None else np.minimum(lower, low)
             upper = high if upper is None else np.maximum(upper, high)
+    return lower, upper
+
+
+def official_search_space(
+    problem_name: str,
+    task,
+    encode_x: Callable[[np.ndarray], np.ndarray] | None = None,
+    *,
+    keep_upstream_to_integers: bool = False,
+    keep_upstream_dataset_bounds: bool = False,
+) -> SearchSpace:
+    """Return the NSGA-II search space of the neural baselines.
+
+    NSGA-II searches ``[0, 1]`` as upstream does.  The cube is mapped to the
+    bounds of the official problem, which every other method searches too.
+    Upstream maps it to the min-max envelope of its dataset instead;
+    ``keep_upstream_dataset_bounds`` selects that envelope.
+    """
+
+    from src.discrete_benchmark import PERMUTATION_ASSETS
+
+    if canonical_problem_name(problem_name) in PERMUTATION_ASSETS:
+        return SearchSpace()
+    bounds = dataset_bounds if keep_upstream_dataset_bounds else problem_bounds
+    lower, upper = bounds(task, encode_x)
     # Upstream divides by ``x_max - x_min`` as it is; a constant column would
-    # give NaN there.  The official pools hold no constant column.
+    # give NaN there.
     span = np.where(upper > lower, upper - lower, 1.0)
     decode = None
     if encode_x is not None:
@@ -430,11 +567,18 @@ def official_search_space(
             decode = task.to_integers
         else:
             dataset = task.dataset
+            lower_bound, upper_bound = task.problem.xl, task.problem.xu
 
             def decode(logits):
-                return aligned_to_integers(dataset, logits)
+                return aligned_to_integers(dataset, logits, lower_bound, upper_bound)
 
-    return SearchSpace(lower=lower, span=span, decode=decode)
+    return SearchSpace(
+        lower=lower, span=span, decode=decode,
+        # The logits of a valid design lie inside the box of the problem
+        # bounds.  The dataset envelope has no such guarantee, and upstream's
+        # own fill-up is the lhs rows.
+        fill_with_designs=encode_x is not None and not keep_upstream_dataset_bounds,
+    )
 
 
 def fit_mobo_predictor(data, mobo_config, model_seed, device, task, output_size):
@@ -463,24 +607,35 @@ def optimize_neural(
     pop_size: int,
     opt_seed: int,
     space: SearchSpace,
+    generation_designs: dict[int, np.ndarray] | None = None,
 ):
     """Search the surrogate as upstream ``MOEASolver`` does.
 
     The calls are those of ``end2end/experiment.py`` and
     ``multiple_models/experiment.py``: the initial population holds the rows
     that upstream passes to the solver in Pareto-front order (the kept rows
-    under data pruning), a shortage is filled by upstream's ``lhs`` function,
+    under data pruning), a shortage is filled as ``SearchSpace`` describes,
     NSGA-II eliminates duplicates, and a final population below ``pop_size``
     is filled up by repeating rows.  Continuous designs and logits are
-    searched in ``[0, 1]`` of the dataset min-max envelope with pymoo's
-    default operators; permutations are searched as they are with upstream's
-    order crossover, inversion mutation and start-from-zero repair.
+    searched in ``[0, 1]`` of the box of ``space`` with pymoo's default
+    operators; permutations are searched as they are with upstream's order
+    crossover, inversion mutation and start-from-zero repair.
+
+    A dict passed as ``generation_designs`` receives the population of
+    generations 1, 10, 20, ... as designs of the task, for scoring after the
+    run.  The search only copies them.  A recorded population that duplicate
+    elimination left below ``pop_size`` is kept as it is; only the returned
+    final population is filled up.
     """
 
     from pymoo.core.problem import Problem
     from pymoo.core.repair import Repair
-    from pymoo.util.nds.non_dominated_sorting import NonDominatedSorting
 
+    from src.official_initialization import (
+        nds_order,
+        official_initial_population,
+        upstream_lhs,
+    )
     from src.offline_moo_adapter import (
         get_offline_moo_repair,
         repair_offline_moo_decisions,
@@ -495,43 +650,38 @@ def optimize_neural(
     pop_size = int(pop_size)
     if pop_size < 2:
         raise ValueError("pop_size must be at least 2.")
-    order = np.concatenate(NonDominatedSorting().do(y_train))[:pop_size]
-    shortage = pop_size - len(order)
 
     if space.lower is None:
-        from src.discrete_benchmark import (
-            discrete_nsga2_operators,
-            integer_decisions,
-            sample_discrete_decisions,
-        )
+        from src.discrete_benchmark import discrete_nsga2_operators, integer_decisions
 
-        initial = integer_decisions(x_train[order])
-        if shortage > 0:
-            # Upstream's lhs returns real numbers, which are not permutations.
-            extra = sample_discrete_decisions(
-                true_problem, shortage, np.random.default_rng(opt_seed)
+        initial = integer_decisions(
+            official_initial_population(
+                true_problem, x_train, y_train, pop_size, opt_seed
             )
-            initial = np.vstack((initial, extra))
+        )
         operators = discrete_nsga2_operators(true_problem)
         n_var = int(true_problem.n_var)
         lower_bound = np.asarray(true_problem.xl, dtype=float)
         upper_bound = np.asarray(true_problem.xu, dtype=float)
         predict = predictor.predict
     else:
-        features = x_train[order]
+        # The same designs as ``official_initial_population``, in the searched
+        # variables.  On a continuous task upstream's lhs rows are rows of
+        # the cube.  lhs rows of a logits cube would decode to other designs
+        # than the valid designs that the other methods are filled up with,
+        # so there the shared designs are encoded.
+        if space.fill_with_designs:
+            features = official_initial_population(
+                true_problem, x_train, y_train, pop_size, opt_seed
+            )
+        else:
+            features = x_train[nds_order(y_train, pop_size)]
         if predictor.encode_x is not None:
             features = predictor.encode_x(features)
         initial = (np.asarray(features, dtype=float) - space.lower) / space.span
+        shortage = pop_size - len(initial)
         if shortage > 0:
-            ensure_import_paths()
-            from off_moo_baselines.mo_solver.external import lhs as upstream_lhs
-
-            saved_state = np.random.get_state()
-            np.random.seed(int(opt_seed))
-            try:
-                extra = upstream_lhs(initial.shape[1], shortage)
-            finally:
-                np.random.set_state(saved_state)
+            extra = upstream_lhs(initial.shape[1], shortage, opt_seed)
             initial = np.vstack((initial, extra))
         operators = {}
         if get_offline_moo_repair(true_problem) is not None:
@@ -558,22 +708,35 @@ def optimize_neural(
         def _evaluate(self, x, out, *args, **kwargs):
             out["F"] = predict(x)
 
+    recorder = None
+    if generation_designs is not None:
+        from src.generation_history import PopulationSnapshots, history_generations
+
+        recorder = PopulationSnapshots(history_generations(n_gen))
     population, evaluations = _run_nsga2(
         SurrogateProblem(), initial, operators, n_gen, opt_seed,
-        eliminate_duplicates=True, fill_population=True,
+        eliminate_duplicates=True, fill_population=True, callback=recorder,
     )
-    if space.lower is None:
-        return np.asarray(population, dtype=float), evaluations
-    designs = space.lower + np.asarray(population, dtype=float) * space.span
-    if space.decode is not None:
-        from src.discrete_benchmark import project_discrete_decisions
 
-        designs = project_discrete_decisions(
-            true_problem, np.asarray(space.decode(designs.astype(np.float32)))
-        )
-    else:
-        designs = repair_offline_moo_decisions(true_problem, designs)
-    return np.asarray(designs, dtype=float), evaluations
+    def to_designs(searched):
+        if space.lower is None:
+            return np.asarray(searched, dtype=float)
+        designs = space.lower + np.asarray(searched, dtype=float) * space.span
+        if space.decode is not None:
+            from src.discrete_benchmark import project_discrete_decisions
+
+            designs = project_discrete_decisions(
+                true_problem, np.asarray(space.decode(designs.astype(np.float32)))
+            )
+        else:
+            designs = repair_offline_moo_decisions(true_problem, designs)
+        return np.asarray(designs, dtype=float)
+
+    final_designs = to_designs(population)
+    if recorder is not None:
+        for generation, snapshot in recorder.snapshots.items():
+            generation_designs[generation] = to_designs(snapshot["X"])
+    return final_designs, evaluations
 
 
 def _run_nsga2(
@@ -585,8 +748,13 @@ def _run_nsga2(
     *,
     eliminate_duplicates,
     fill_population=False,
+    callback=None,
 ):
-    """Run pymoo's NSGA-II from ``initial`` and return its final population."""
+    """Run pymoo's NSGA-II from ``initial`` and return its final population.
+
+    ``callback`` is a pymoo callback that observes the generations, such as
+    the recorder of ``src.generation_history``.
+    """
 
     set_seed(opt_seed)
     from pymoo.algorithms.moo.nsga2 import NSGA2
@@ -606,6 +774,7 @@ def _run_nsga2(
         seed=int(opt_seed),
         verbose=False,
         save_history=False,
+        **({} if callback is None else {"callback": callback}),
     )
     candidates = result.algorithm.pop.get("X")
     evaluations = int(result.algorithm.evaluator.n_eval)
@@ -705,6 +874,31 @@ def evaluate_candidates(
     return evaluation
 
 
+def _generation_metrics(generation_designs, evaluate, final_generation, final_evaluation):
+    """JSON of the metrics of the recorded generations of one search.
+
+    ``evaluate(designs)`` scores a population like the final one.  The last
+    generation is the final population, whose evaluation is passed in.
+    """
+
+    from src.generation_history import collect_history, history_to_json
+    from src.metrics import HV_COLUMNS
+
+    def values(evaluation):
+        return {
+            "MSEsur_real": evaluation["MSEsur_real"],
+            **{name: evaluation[name] for name in HV_COLUMNS},
+            "solution_count": int(len(evaluation["candidates"])),
+        }
+
+    history = collect_history(
+        generation_designs,
+        lambda designs: values(evaluate(designs)),
+        known={int(final_generation): values(final_evaluation)},
+    )
+    return history_to_json(history)
+
+
 def test_mse(predictor, data: dict[str, np.ndarray]) -> float:
     from src.metrics import mse_or_nan
 
@@ -744,30 +938,35 @@ def current_protocol_version(method, problem):
 def method_configuration_hash(
     method: str,
     neural_config: dict[str, Any],
-    com_config: dict[str, Any],
+    trainer_configs: dict[str, dict[str, Any]],
     mobo_config: dict[str, Any],
     search_config: dict[str, Any] | None = None,
 ) -> str:
     """Return the run identity hash for one DL/MOBO method."""
 
     vallina = method in VALLINA_NAMES
+    block = TRAINER_METHODS[method][0] if method in TRAINER_METHODS else None
     relevant_config = {
         "method": method,
         "neural": neural_config if vallina else None,
-        "com": com_config if method == "MultipleModels-COM" else None,
+        "com": trainer_configs["com"] if block == "com" else None,
         "mobo": mobo_config if method == "MOBO-Vallina" else None,
         "search": (
             None if method == "MOBO-Vallina"
             else {**DEFAULT_SEARCH_CONFIG, **(search_config or {})}
         ),
     }
+    # The methods added later have their own entry, so that the hashes of the
+    # earlier methods stay as they were.
+    if block not in (None, "com"):
+        relevant_config[block] = trainer_configs[block]
     return hashlib.sha256(
         json.dumps(relevant_config, sort_keys=True).encode("utf-8")
     ).hexdigest()
 
 
 def read_success_keys(path: Path) -> set[tuple[Any, ...]]:
-    from experiments.result_recording import candidate_archive_exists
+    from experiments.result_recording import candidate_archive_exists, run_directory
     from src.metrics import evaluation_references_are_current
 
     path = Path(path)
@@ -782,7 +981,7 @@ def read_success_keys(path: Path) -> set[tuple[Any, ...]]:
                 continue
             if (
                 row["problem"] in DISCRETE_BENCHMARK_PROBLEMS
-                and not candidate_archive_exists(path.parent, row)
+                and not candidate_archive_exists(run_directory(path), row)
             ):
                 continue
             for name in (
@@ -848,7 +1047,7 @@ def run_group(
     n_gen: int,
     pop_size: int,
     neural_config: dict[str, Any],
-    com_config: dict[str, Any],
+    trainer_configs: dict[str, dict[str, Any]],
     mobo_config: dict[str, Any],
     device_name: str,
     completed: set[tuple[Any, ...]],
@@ -872,7 +1071,7 @@ def run_group(
     )
     search_config = {**DEFAULT_SEARCH_CONFIG, **(search_config or {})}
     configuration_hash = method_configuration_hash(
-        method, neural_config, com_config, mobo_config, search_config
+        method, neural_config, trainer_configs, mobo_config, search_config
     )
     pending = []
     for opt_seed in opt_seeds:
@@ -913,23 +1112,28 @@ def run_group(
                     logits = task.to_logits(integer_decisions(x))
                     return logits.reshape(len(x), -1)
 
+            from experiments.DL_MOBO_baseline.official_neural import upstream_task_config
             from src.discrete_benchmark import PERMUTATION_ASSETS
 
             predictor = fit_neural_predictor(
                 method,
                 data,
                 neural_config,
-                com_config,
+                trainer_configs,
                 offline_seed,
                 device,
                 encode_x=encode_x,
                 # normalize_xs is False in the upstream permutation task files.
                 normalize_x=problem not in PERMUTATION_ASSETS,
+                task_config=upstream_task_config(problem),
             )
             space = official_search_space(
                 problem, task, encode_x,
                 keep_upstream_to_integers=bool(
                     search_config["keep_upstream_to_integers"]
+                ),
+                keep_upstream_dataset_bounds=bool(
+                    search_config["keep_upstream_dataset_bounds"]
                 ),
             )
         training_time = time.perf_counter() - training_started
@@ -975,6 +1179,9 @@ def run_group(
             row["fit_size"] = int(predictor.fit_size)
         row["runtime_surrogate_training"] = training_time
         row["MSEpre"] = mse_pre
+        # Populations of the recorded generations of an NSGA-II search.
+        generation_designs = {}
+        evaluation = None
         optimization_started = time.perf_counter()
         try:
             if method == "MOBO-Vallina" and discrete:
@@ -997,6 +1204,7 @@ def run_group(
                     pop_size,
                     opt_seed,
                     space,
+                    generation_designs=generation_designs,
                 )
                 generation_count = n_gen
             evaluation = evaluate_candidates(
@@ -1046,6 +1254,14 @@ def run_group(
         except Exception as error:
             row["error_message"] = f"{type(error).__name__}: {error}"
         row["runtime_optimization"] = time.perf_counter() - optimization_started
+        if row["status"] == "success" and generation_designs:
+            # Scored after the run, outside the measured optimization time.
+            row["generation_metrics"] = _generation_metrics(
+                generation_designs,
+                lambda designs: evaluate_candidates(problem, task, predictor, data, designs),
+                generation_count,
+                evaluation,
+            )
         if on_result is not None:
             on_result(row)
         rows.append(row)

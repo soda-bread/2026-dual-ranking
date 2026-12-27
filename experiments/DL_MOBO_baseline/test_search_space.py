@@ -56,6 +56,30 @@ class LogitDecodingTests(unittest.TestCase):
         upstream = np.asarray(dataset.to_integers(logits))
         self.assertLess(np.mean(np.all(upstream == designs, axis=1)), 0.5)
 
+    def test_positions_whose_values_start_at_one_keep_their_largest_value(self):
+        # IN1K/MOP1 to 3, 7 and 8 have positions with the values 1 to k.
+        classes, lower, upper = [3, 3, 2], np.array([1, 0, 1]), np.array([3, 2, 2])
+        dataset = _discrete_dataset(classes)
+        designs = np.array([
+            [a, b, c] for a in (1, 2, 3) for b in (0, 1, 2) for c in (1, 2)
+        ])
+        logits = dataset.to_logits(designs)
+        np.testing.assert_array_equal(
+            aligned_to_integers(dataset, logits, lower, upper), designs
+        )
+        # Without the bounds the values are taken to start at 0, which turns
+        # the largest value of such a position into the one below it.
+        assumed = aligned_to_integers(dataset, logits)
+        np.testing.assert_array_equal(assumed[:, 1], designs[:, 1])
+        np.testing.assert_array_equal(assumed[:, 0], np.minimum(designs[:, 0], 2))
+        # No design holds the value 0 there; the nearest value is returned.
+        decoded = aligned_to_integers(dataset, np.full((1, sum(classes)), -1.0), lower, upper)
+        np.testing.assert_array_equal(decoded, [[1, 0, 1]])
+        random = aligned_to_integers(
+            dataset, np.random.default_rng(2).normal(size=(300, sum(classes))), lower, upper
+        )
+        self.assertTrue(np.all(random >= lower) and np.all(random <= upper))
+
     def test_aligned_decoding_rejects_a_wrong_number_of_columns(self):
         dataset = _discrete_dataset([2, 3])
         with self.assertRaises(ValueError):
@@ -71,44 +95,119 @@ class LogitDecodingTests(unittest.TestCase):
 
 
 class SearchSpaceTests(unittest.TestCase):
-    def test_box_is_the_envelope_of_the_training_and_the_test_pool(self):
+    def test_box_is_the_bounds_of_the_official_problem(self):
         task = SimpleNamespace(
+            problem=SimpleNamespace(
+                xl=np.array([0.0, -5.0, 2.0]), xu=np.array([4.0, 15.0, 2.0])
+            ),
             x=np.array([[1.0, 5.0, 2.0], [2.0, 6.0, 2.0]]),
             x_test=np.array([[0.5, 5.5, 2.0], [1.5, 9.0, 2.0]]),
         )
         space = official_search_space("zdt1", task)
-        np.testing.assert_allclose(space.lower, [0.5, 5.0, 2.0])
+        np.testing.assert_allclose(space.lower, [0.0, -5.0, 2.0])
         # A constant column keeps a span of one instead of dividing by zero.
-        np.testing.assert_allclose(space.span, [1.5, 4.0, 1.0])
+        np.testing.assert_allclose(space.span, [4.0, 20.0, 1.0])
         self.assertIsNone(space.decode)
+
+        # Upstream: the envelope of the training and the test pool.
+        upstream = official_search_space(
+            "zdt1", task, keep_upstream_dataset_bounds=True
+        )
+        np.testing.assert_allclose(upstream.lower, [0.5, 5.0, 2.0])
+        np.testing.assert_allclose(upstream.span, [1.5, 4.0, 1.0])
 
     def test_permutations_are_searched_as_they_are(self):
         space = official_search_space("bitsp20", SimpleNamespace())
         self.assertEqual((space.lower, space.span, space.decode), (None, None, None))
 
-    def test_logit_tasks_search_the_envelope_of_the_logits(self):
-        classes = [2, 3]
+    def test_logit_tasks_search_the_logits_of_the_designs_inside_the_bounds(self):
+        classes = [2, 4]
         dataset = _discrete_dataset(classes)
 
         def encode_x(x):
             return dataset.to_logits(np.asarray(x, dtype=np.int64)).reshape(len(x), -1)
 
+        # The pools never hold the last value of the second position.
         task = SimpleNamespace(
+            problem=SimpleNamespace(xl=np.array([0.0, 0.0]), xu=np.array([1.0, 3.0])),
             x=np.array([[0, 0], [1, 2]]),
             x_test=np.array([[1, 1], [0, 2]]),
             dataset=dataset,
             to_integers=dataset.to_integers,
         )
+        every_design = np.array([[a, b] for a in range(2) for b in range(4)])
         space = official_search_space("c10mop1", task, encode_x)
-        logits = encode_x(np.vstack((task.x, task.x_test)))
+        logits = encode_x(every_design)
         np.testing.assert_allclose(space.lower, logits.min(axis=0))
         np.testing.assert_allclose(space.lower + space.span, logits.max(axis=0))
         np.testing.assert_array_equal(space.decode(encode_x(task.x)), task.x)
 
         upstream = official_search_space(
-            "c10mop1", task, encode_x, keep_upstream_to_integers=True
+            "c10mop1", task, encode_x,
+            keep_upstream_to_integers=True, keep_upstream_dataset_bounds=True,
         )
+        pools = encode_x(np.vstack((task.x, task.x_test)))
+        low, high = pools.min(axis=0), pools.max(axis=0)
+        np.testing.assert_allclose(upstream.lower, low)
+        np.testing.assert_allclose(upstream.span, np.where(high > low, high - low, 1.0))
+        # The value that the pools never hold widens the box of the problem.
+        self.assertTrue(np.all(space.lower <= low))
+        self.assertTrue(np.all(space.lower + space.span >= high))
+        self.assertTrue(np.any(space.lower + space.span > high))
         self.assertEqual(upstream.decode, dataset.to_integers)
+
+    def test_logit_tasks_start_from_the_designs_of_every_other_method(self):
+        """Fewer offline rows than members: the same fill-up designs, as logits."""
+
+        from unittest.mock import patch
+
+        from experiments.DL_MOBO_baseline import core
+        from src.official_initialization import official_initial_population
+
+        classes, lower, upper = [3, 3, 2, 4], [1, 0, 0, 0], [3, 2, 1, 3]
+        dataset = _discrete_dataset(classes)
+
+        def encode_x(x):
+            return dataset.to_logits(np.asarray(x, dtype=np.int64)).reshape(len(x), -1)
+
+        problem = SimpleNamespace(
+            name="in1kmop1", n_var=4, n_obj=2,
+            xl=np.array(lower, dtype=float), xu=np.array(upper, dtype=float),
+        )
+        rng = np.random.default_rng(3)
+        x = np.column_stack([rng.integers(low, high + 1, size=6) for low, high in zip(lower, upper)])
+        y = rng.random((6, 2))
+        task = SimpleNamespace(
+            problem=problem, dataset=dataset, to_integers=dataset.to_integers,
+            x=x, x_test=x,
+        )
+        predictor = SimpleNamespace(search_rows=None, encode_x=encode_x)
+
+        def initial_designs(space, seed):
+            # The search is skipped: the returned designs are the decoded start.
+            with patch.object(core, "_run_nsga2", lambda problem, initial, *a, **k: (initial, 0)):
+                return optimize_neural(predictor, task, x, y, 3, 20, seed, space)[0]
+
+        space = official_search_space("in1kmop1", task, encode_x)
+        self.assertTrue(space.fill_with_designs)
+        shared = official_initial_population(problem, x, y, 20, 5)
+        self.assertEqual(shared.shape, (20, 4))
+        np.testing.assert_array_equal(initial_designs(space, 5), shared)
+        self.assertFalse(np.array_equal(initial_designs(space, 6), shared))
+
+        # Upstream's envelope keeps upstream's own fill-up, the lhs rows of
+        # the cube, which decode to other designs.
+        upstream = official_search_space(
+            "in1kmop1", task, encode_x, keep_upstream_dataset_bounds=True
+        )
+        self.assertFalse(upstream.fill_with_designs)
+        with_lhs = initial_designs(upstream, 5)
+        np.testing.assert_array_equal(with_lhs[:6], shared[:6])
+        self.assertFalse(np.array_equal(with_lhs[6:], shared[6:]))
+        # A continuous task has no decoding, and lhs rows of its cube are designs.
+        self.assertFalse(official_search_space("zdt1", SimpleNamespace(
+            problem=SimpleNamespace(xl=np.zeros(2), xu=np.ones(2)),
+        )).fill_with_designs)
 
     def test_search_stays_in_the_envelope_and_eliminates_duplicates(self):
         from pymoo.core.problem import Problem
@@ -140,6 +239,31 @@ class SearchSpaceTests(unittest.TestCase):
         self.assertLessEqual(evaluations, 6 * 12)
         repeated, _ = optimize_neural(Model, task, x, y, 6, 12, 3, space)
         np.testing.assert_array_equal(designs, repeated)
+
+        # Recording the populations of generations 1, 10, 20, ... only copies
+        # them: the search returns the same designs.
+        from src.generation_history import history_generations
+
+        plain, plain_evaluations = optimize_neural(Model, task, x, y, 25, 12, 3, space)
+        recorded = {}
+        designs, evaluations = optimize_neural(
+            Model, task, x, y, 25, 12, 3, space, generation_designs=recorded
+        )
+        np.testing.assert_array_equal(designs, plain)
+        self.assertEqual(evaluations, plain_evaluations)
+        self.assertEqual(tuple(recorded), history_generations(25))
+        self.assertEqual(tuple(recorded), (1, 10, 20, 25))
+        for population in recorded.values():
+            # Designs of the task, not rows of the unit cube that is searched.
+            self.assertEqual(population.shape[1], 2)
+            self.assertTrue(np.all(population >= space.lower - 1e-12))
+            self.assertTrue(np.all(population <= space.lower + space.span + 1e-12))
+        # Generation 1 holds the offline rows, and the last one the final population.
+        offline = {tuple(row) for row in np.round(x[Model.search_rows], 9)}
+        self.assertTrue(offline <= {tuple(row) for row in np.round(recorded[1], 9)})
+        self.assertEqual(
+            {tuple(row) for row in recorded[25]}, {tuple(row) for row in designs}
+        )
 
 
 class OfficialVallinaTests(unittest.TestCase):

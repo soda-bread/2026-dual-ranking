@@ -33,10 +33,10 @@ from experiments.method_registry import (  # noqa: E402
     DEFAULT_DISABLED_METHODS,
     DR_METHODS,
     EBU_DR_METHODS,
-    EBU_ONLY_METHODS,
     EBU_ONLY_SORT_METHODS,
     METHOD_REGISTRY,
     NORMAL_METHODS,
+    OPTIONAL_PRIMARY_METHODS,
 )
 
 
@@ -56,25 +56,29 @@ REFERENCE_ENTRIES = (D_BEST_METHOD,)
 ALL_METHODS = tuple(
     method for methods in METHOD_GROUPS.values() for method in methods
 )
-# Selectable by name but not part of the default baseline run.  The upstream
-# MOBO code returns one repeated point on tasks whose bounds are not [0, 1] and
-# is the most expensive baseline; see experiments/DL_MOBO_baseline/README.md.
-OPTIONAL_BASELINE_METHODS = ("MOBO-Vallina",)
+# Selectable by name but not part of the default baseline run, on the user's
+# decision.  Tri-Mentoring needs up to hours for one model.  The upstream MOBO
+# code returns one repeated point on tasks whose bounds are not [0, 1] and
+# needs minutes for one run; see experiments/DL_MOBO_baseline/README.md.
+OPTIONAL_BASELINE_METHODS = ("MultipleModels-TriMentoring", "MOBO-Vallina")
 DEFAULT_METHODS = tuple(
     method
     for method in ALL_METHODS
-    if method not in (*EBU_ONLY_SORT_METHODS, *OPTIONAL_BASELINE_METHODS)
+    if method not in (*OPTIONAL_PRIMARY_METHODS, *OPTIONAL_BASELINE_METHODS)
 )
 PRIMARY_METHOD_GROUPS = {
     "normal": NORMAL_METHODS,
     "dr": DR_METHODS,
     "ebu_dr": EBU_DR_METHODS,
-    "ebu_only": EBU_ONLY_METHODS,
 }
+# The default run of the primary entry.
 PRIMARY_EXPERIMENT_METHODS = tuple(
-    method for methods in PRIMARY_METHOD_GROUPS.values() for method in methods
+    method
+    for methods in PRIMARY_METHOD_GROUPS.values()
+    for method in methods
+    if method not in OPTIONAL_PRIMARY_METHODS
 )
-ALL_PRIMARY_METHODS = PRIMARY_EXPERIMENT_METHODS + EBU_ONLY_SORT_METHODS
+ALL_PRIMARY_METHODS = PRIMARY_EXPERIMENT_METHODS + OPTIONAL_PRIMARY_METHODS
 MAIN_BASELINE_METHODS = (
     "TGPR-MO",
     "DDMOEA-GAN",
@@ -195,7 +199,7 @@ def parse_args(argv=None):
         "--discrete", action="store_true",
         help=(
             "run baselines on the discrete tasks only and write them to "
-            "output/discrete_benchmark/baselines"
+            "output/discrete_benchmark"
         ),
     )
     parser.add_argument(
@@ -236,7 +240,7 @@ def parse_args(argv=None):
         default=HERE / "generative_baseline" / "config.yaml",
     )
     parser.add_argument(
-        "--output-dir", type=Path, help="defaults to output/primary_methods or output/baselines"
+        "--output-dir", type=Path, help="defaults to output/"
     )
     parser.add_argument(
         "--subset-cache-dir", type=Path, default=HERE / "data_subsets"
@@ -372,10 +376,10 @@ def parse_args(argv=None):
         )
 
     if args.output_dir is None:
-        group = "baselines" if uses_baselines else "primary_methods"
-        args.output_dir = REPO_ROOT / "output" / group
+        # Primary methods and baselines share one folder: results/, candidates/, logs/.
+        args.output_dir = REPO_ROOT / "output"
         if args.discrete:
-            args.output_dir = REPO_ROOT / "output" / "discrete_benchmark" / group
+            args.output_dir = REPO_ROOT / "output" / "discrete_benchmark"
     args.output_dir = args.output_dir.resolve()
     args.subset_cache_dir = args.subset_cache_dir.resolve()
     return args
@@ -530,7 +534,6 @@ def main(argv=None):
             ("normal", NORMAL_METHODS),
             ("dr", DR_METHODS),
             ("ebu_dr", EBU_DR_METHODS),
-            ("ebu_only", EBU_ONLY_METHODS),
             ("ebu_only_sort", EBU_ONLY_SORT_METHODS),
             ("baselines", BASELINE_EXPERIMENT_METHODS),
             ("optional_baselines", OPTIONAL_BASELINE_METHODS),
@@ -538,7 +541,8 @@ def main(argv=None):
         ):
             print(f"{group} ({len(methods)}):")
             for method in methods:
-                print(f"  {method}")
+                optional = method in (*OPTIONAL_PRIMARY_METHODS, *OPTIONAL_BASELINE_METHODS)
+                print(f"  {method}{'  (not in the default run)' if optional else ''}")
         return 0
 
     if args.check_environment:

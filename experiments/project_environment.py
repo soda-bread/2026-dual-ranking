@@ -127,6 +127,9 @@ METHOD_MODULES = {
     "MultiHead-Vallina": {"PyTorch": "torch"},
     "MultipleModels-Vallina": {"PyTorch": "torch"},
     "MultipleModels-COM": {"PyTorch": "torch"},
+    "MultipleModels-IOM": {"PyTorch": "torch"},
+    "MultipleModels-RoMA": {"PyTorch": "torch"},
+    "MultipleModels-TriMentoring": {"PyTorch": "torch", "higher": "higher"},
     "MOBO-Vallina": {
         "PyTorch": "torch",
         "BoTorch": "botorch",

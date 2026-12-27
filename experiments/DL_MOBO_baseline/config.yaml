@@ -4,8 +4,10 @@ methods:
   - MultiHead-Vallina
   - MultipleModels-Vallina
   - MultipleModels-COM
-  # MOBO-Vallina is left out of the default run (see README.md); select it
-  # with --methods MOBO-Vallina.
+  - MultipleModels-IOM
+  - MultipleModels-RoMA
+  # MultipleModels-TriMentoring and MOBO-Vallina are left out of the default
+  # run (see README.md); select them with --methods.
 
 problems:
   - zdt1
@@ -55,11 +57,16 @@ optimizer:
   n_gen: 100
   pop_size: 100
 
-# NSGA-II search of the four DNN baselines.  It follows upstream: continuous
-# designs and the logits of the MO-NAS and sequence tasks are searched in
-# [0, 1] of the min-max envelope of the official training and test pools;
+# NSGA-II search of the DNN baselines.  As upstream, continuous designs
+# and the logits of the MO-NAS and sequence tasks are searched in [0, 1];
 # permutations are searched as they are.
 search:
+  # false: [0, 1] is the box of the official problem (xl and xu; for logits,
+  # the logits of the designs inside xl and xu), as every other method searches.
+  # true: as upstream, [0, 1] is the min-max envelope of the official training
+  # and test pools, and a short initial population of a logits task is filled
+  # with upstream's lhs rows instead of the designs of the other methods.
+  keep_upstream_dataset_bounds: false
   # false: searched logits are decoded position by position.
   # true: as upstream.  Its to_integers reads k - 1 columns per position while
   # to_logits writes k, so it decodes columns of other positions (on C-10/MOP1
@@ -100,6 +107,91 @@ com:
   # Upstream calls the training fraction val_ratio. Hold out 10% for validation.
   val_ratio: 0.9
 
+# MultipleModels-IOM, -RoMA and -TriMentoring.  As for COM: the keys and
+# values of the upstream algorithm file, except that data pruning is off, so
+# the upstream loader splits all N offline rows into 90% training and 10%
+# validation.  num_solutions is the value of upstream configs/default.yaml: the
+# upstream experiment hands that many best rows of each objective to the
+# trainer (IOM particles, RoMA solutions, Tri-Mentoring candidates).  It does
+# not change the number of submitted solutions, which is optimizer.pop_size.
+iom:
+  data_pruning: false
+  data_preserved_ratio: 1.0
+  n_epochs: 200
+  batch_size: 128
+  forward_lr: 0.0003
+  forward_lr_decay: 0.98
+  alpha: 0.1
+  alpha_lr: 0.01
+  overestimation_limit: 0.5
+  particle_lr: 0.05
+  particle_gradient_steps: 50
+  entropy_coefficient: 0.0
+  mmd_param: 2
+  discriminator_lr: 0.001
+  # Upstream evaluates this text.
+  discriminator_betas: (0.5, 0.999)
+  rep_lr: 0.0003
+  noise_std: 0.0
+
+  hidden_size: [2048, 2048]
+  val_ratio: 0.9
+  num_solutions: 256
+  # The upstream training step stops on torch 1.5 and later, so its three
+  # updates are applied after its backward passes (see README).  false: each
+  # optimizer applies the gradient of its own loss.  true: the gradients add
+  # up over the backward passes, as .grad does in the upstream statements.
+  keep_upstream_gradient_accumulation: false
+  # Upstream computes the representation of the particles without gradient
+  # tracking, so with entropy_coefficient 0 their gradient is zero and they
+  # stay at the best offline rows.  false: the particles descend the predicted
+  # score, as the particle step intends.  true: the upstream behaviour.
+  keep_upstream_fixed_particles: false
+
+roma:
+  data_pruning: false
+  data_preserved_ratio: 1.0
+  # The upstream trainer trains for warmup_epochs; it reads n_epochs only to
+  # build a scheduler that it does not step.
+  n_epochs: 200
+  batch_size: 128
+  forward_lr: 0.0003
+  forward_lr_decay: 0.98
+  alpha: 1.0
+  sol_x_opt_lr: 0.003
+  coef_stddev: 0.0
+  inner_lr: 0.005
+  steps_per_update: 20
+  region: 4.0
+  updates: 300
+  warmup_epochs: 50
+
+  # The upstream RoMA model has two hidden layers of 64 units whatever is
+  # given here.
+  hidden_size: [2048, 2048]
+  val_ratio: 0.9
+  num_solutions: 256
+
+trimentoring:
+  data_pruning: false
+  data_preserved_ratio: 1.0
+  n_epochs: 200
+  batch_size: 128
+  forward_lr: 0.001
+  forward_lr_decay: 0.98
+  soft_label: true
+  majority_voting: true
+  Tmax: 200
+  ft_lr: 0.001
+  topk: 128
+  interval: 200
+  K: 10
+  method: triteach
+
+  hidden_size: [2048, 2048]
+  val_ratio: 0.9
+  num_solutions: 256
+
 # MOBO-Vallina.  The first three keys are upstream
 # configs/algorithm/MOBO-Vallina.yaml.  The qNEHVI settings of continuous tasks
 # (128 MC samples, 256 raw samples, 10 restarts, 200 L-BFGS-B iterations,
@@ -118,5 +210,5 @@ mobo:
   # normalized objective units.
   keep_upstream_normalization: true
 
-output_dir: ../../output/standalone/dl_mobo
+output_dir: ../../output
 subset_cache_dir: ../data_subsets

@@ -15,6 +15,7 @@ import json
 import multiprocessing as mp
 import os
 import random
+import re
 import shutil
 import sys
 import time
@@ -44,7 +45,6 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.problem_specs import (
-    DISCRETE_BENCHMARK_PROBLEMS,
     EXPERIMENT_PROBLEMS,
     problem_search_protocol,
 )
@@ -61,7 +61,7 @@ LHS_SEEDS = tuple(range(1, 11))
 OPT_SEEDS = tuple(range(1, 11))
 TEST_SIZE = 100
 LHS_PROTOCOL_VERSION = "lhs_full_offline_native_quantile_v6"
-OFFICIAL_PROTOCOL_VERSION = "official_pool_full_offline_native_quantile_v10"
+OFFICIAL_PROTOCOL_VERSION = "official_pool_full_offline_native_quantile_v11"
 PYMOO_MUTATION_PROTOCOL_VERSION = "pm_individual1_variable1overd_v1"
 RANK_AND_CROWD_PROTOCOL_VERSION = "shared_rank_crowd_break_v2"
 SMS_EMOA_SURVIVAL_PROTOCOL_VERSION = "sms_emoa_merged_pool_hv_v1"
@@ -69,7 +69,7 @@ EBU_DR_PROTOCOL_VERSION = "ebu_dr_three_regime_v2"
 BNN_TRAINING_PROTOCOL_VERSION = "bnn_kfold_steps_v1"
 BNN_OOF_PROTOCOL_VERSION = "bnn_oof_inner_validation_v1"
 PRIMARY_RUN_PROTOCOL_VERSION = "primary_candidate_metrics_v1"
-EBU_CATEGORIES = {"ebu_dr", "ebu_only", "ebu_only_sort"}
+EBU_CATEGORIES = {"ebu_dr", "ebu_only_sort"}
 PRIMARY_CATEGORIES = {"normal", "dr"} | EBU_CATEGORIES
 QR_MAX_OPTIMIZATION_WORKERS = 40
 
@@ -155,9 +155,7 @@ def current_protocol_version(dataset_source, method=None, problem=None, *, metho
                 f"{version}+{EBU_DR_PROTOCOL_VERSION}"
                 f"+cfg-{configuration_hash[:12]}"
             )
-            if spec.category == "ebu_only":
-                version = f"{version}+ebu_only_single_view_v1"
-            elif spec.category == "ebu_only_sort":
+            if spec.category == "ebu_only_sort":
                 version = f"{version}+ebu_only_sort_v1"
         if spec is not None and spec.family == "bnn":
             bnn_configuration = dict(settings.get("bnn") or {})
@@ -332,10 +330,9 @@ RESULT_FIELDS = (
     "runtime_surrogate_training", "runtime_optimization", "status",
     "bnn_selected_steps", "bnn_cv_fold_best_steps",
     "bnn_cv_fold_best_losses", "error_message", "surrogate_fit_id", "candidate_file",
-    # JSON with the metrics of generations 1, 10, 20, ... of a primary run.
+    # JSON with the metrics of generations 1, 10, 20, ... of a run.
     "generation_metrics",
 )
-PRIMARY_RESULT_FIELDS = tuple(field for field in RESULT_FIELDS if field != "MSEpre")
 
 
 def set_global_seed(seed: int) -> None:
@@ -741,68 +738,6 @@ def _json_ebu_params(params):
     }
 
 
-def _write_ebu_params_table(output_dir, metadata, params):
-    path = Path(output_dir) / "ebu_dr_params.csv"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fields = (
-        "protocol", "configuration_hash", "dataset_source",
-        "subset_indices_hash", "problem", "family", "training_size",
-        "offline_seed", "n_folds", "objective", "m", "tau2", "c",
-        "slope", "s2max", "signal",
-    )
-    with path.open("a+", newline="", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            handle.seek(0)
-            reader = csv.DictReader(handle)
-            rows = list(reader)
-            existing = {
-                (
-                    row.get("configuration_hash"),
-                    row.get("dataset_source"),
-                    row.get("subset_indices_hash"),
-                    row.get("problem"),
-                    row.get("family"),
-                    int(row.get("training_size") or -1),
-                    int(row.get("offline_seed") or -1),
-                    int(row.get("objective") or -1),
-                )
-                for row in rows
-            }
-            handle.seek(0, os.SEEK_END)
-            writer = csv.DictWriter(handle, fieldnames=fields)
-            if handle.tell() == 0:
-                writer.writeheader()
-            for objective in range(len(params["m"])):
-                key = (
-                    metadata["configuration_hash"],
-                    metadata["dataset_source"],
-                    metadata["subset_indices_hash"],
-                    metadata["problem"],
-                    metadata["family"],
-                    metadata["training_size"],
-                    metadata["offline_seed"],
-                    objective,
-                )
-                if key in existing:
-                    continue
-                row = {name: metadata.get(name, "") for name in fields}
-                row.update({
-                    "objective": objective,
-                    "m": float(params["m"][objective]),
-                    "tau2": float(params["tau2"][objective]),
-                    "c": float(params["c"][objective]),
-                    "slope": float(params["slope"][objective]),
-                    "s2max": float(params["s2max"][objective]),
-                    "signal": bool(params["signal"][objective]),
-                })
-                writer.writerow(row)
-            handle.flush()
-            os.fsync(handle.fileno())
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-
 def _cached_ebu_survival(
     output_dir,
     spec,
@@ -905,7 +840,6 @@ def _cached_ebu_survival(
                 )
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
-    _write_ebu_params_table(output_dir, metadata, survival.eb_params)
     if record_oof:
         survival.oof_archive = oof_path
         survival.calibration_seconds = calibration_seconds
@@ -954,20 +888,18 @@ def _survival(
     return Survival_dr(alpha=quantile), 0.0
 
 
-def optimization_initial_population(x_train, population_size, optimization_seed):
-    """Select a deterministic initial population controlled only by opt seed."""
+def offline_initial_population(problem, data, population_size, optimization_seed):
+    """Off-MOO-Bench initial population on the offline rows of ``data``."""
 
-    x_train = np.asarray(x_train, dtype=float)
-    population_size = int(population_size)
-    if x_train.ndim != 2 or len(x_train) == 0:
-        raise ValueError("x_train must be a non-empty 2D array.")
-    rng = np.random.default_rng(int(optimization_seed))
-    if len(x_train) >= population_size:
-        indices = rng.permutation(len(x_train))[:population_size]
-    else:
-        prefix = rng.permutation(len(x_train))
-        indices = np.resize(prefix, population_size)
-    return x_train[indices].copy()
+    from src.official_initialization import official_initial_population
+
+    return official_initial_population(
+        problem,
+        data.get("X_offline", data["X_train"]),
+        data.get("y_offline", data["y_train"]),
+        population_size,
+        optimization_seed,
+    )
 
 
 def _dataset_scalar(data, name, default):
@@ -1095,13 +1027,13 @@ def _prepare_predictor_group(
         bnn_steps=(bnn_cv["selected_steps"] if bnn_cv is not None else None),
     )
     training_time += bnn_selection_time
-    mse_pre = None
-    if spec.category == "hidden":
-        from src.experiment import compute_surrogate_test_mse
+    from src.experiment import compute_surrogate_test_mse
 
-        mse_pre = float(compute_surrogate_test_mse(
-            problem, problem_name, pair[0], pair[1], use_surrogate,
-            data["X_test"], data["y_test"], models=pair))
+    # MSEpre: the error of the trained surrogate on the test pool.  The
+    # variants of one surrogate family share the model and this value.
+    mse_pre = float(compute_surrogate_test_mse(
+        problem, problem_name, pair[0], pair[1], use_surrogate,
+        data["X_test"], data["y_test"], models=pair))
     objective_values = data.get("metric_reference_values", data["y_train"])
     hv, obj_min, obj_max = candidate_metric_context(
         problem_name, problem, objective_values,
@@ -1228,9 +1160,7 @@ def _run_prepared_predictor_method(
                 else int(lhs_seed) * 1000 + int(opt_seed)
             )
             initial_population = (
-                optimization_initial_population(
-                    data.get("X_offline", data["X_train"]), pop_size, opt_seed
-                )
+                offline_initial_population(problem, data, pop_size, opt_seed)
                 if dataset_source == "official_pool"
                 else None
             )
@@ -1701,6 +1631,12 @@ def _run_baseline_group(
         "n_gen": int(n_gen),
         "pop_size": int(pop_size),
     }
+    from src.generation_history import history_generations, history_to_json
+
+    if dataset_source == "official_pool":
+        # Generations whose population is scored after the run, as for the
+        # primary methods.  The baselines only count generations in this mode.
+        config["history_generations"] = history_generations(n_gen)
     if spec.family == "ddmoea_gan":
         config["ddmoea_gan"] = dict(_root_config.get("ddmoea_gan") or {})
     runner = {
@@ -1721,9 +1657,7 @@ def _run_baseline_group(
                 raise ValueError(
                     "official_pool initial populations require optimization seed."
                 )
-            return optimization_initial_population(
-                data.get("X_offline", x_data), population_size, seed
-            )
+            return offline_initial_population(problem, data, population_size, seed)
         x_data = np.asarray(x_data, dtype=float)
         population_size = int(population_size)
         if len(x_data) >= population_size:
@@ -1741,7 +1675,14 @@ def _run_baseline_group(
         batch.generate_offline_dataset, batch.generate_offline_test_dataset = original_train, original_test
         batch.initial_population_from_offline_dataset = original_initial
     total = time.perf_counter() - started
-    training_time = max(0.0, total - sum(float(item.get("time", 0.0)) for item in details))
+    # What is neither a search nor the scoring of recorded generations.
+    training_time = max(
+        0.0,
+        total - sum(
+            float(item.get("time", 0.0)) + float(item.get("history_time", 0.0))
+            for item in details
+        ),
+    )
     rows = []
     for detail in details:
         opt_seed = int(detail["seed"])
@@ -1805,6 +1746,7 @@ def _run_baseline_group(
                 **hv_percentiles,
                 "number_of_feasible_solutions": int(detail["solution_count"]),
                 "runtime_optimization": float(detail["time"]),
+                "generation_metrics": history_to_json(detail.get("generation_metrics")),
                 "status": "success" if metrics_finite else "failed",
                 "error_message": (
                     "" if metrics_finite else "non-finite required evaluation metric"
@@ -1985,22 +1927,18 @@ def valid_success(row: dict) -> bool:
     if row.get("status") != "success":
         return False
     try:
-        names = ("MSEsur_real", "HVreal", "HVreal_75th", "HVreal_50th")
-        spec = METHOD_REGISTRY.get(str(row.get("method", "")))
-        if spec is None or spec.category not in PRIMARY_CATEGORIES:
-            names = ("MSEpre", *names)
+        names = ("MSEpre", "MSEsur_real", "HVreal", "HVreal_75th", "HVreal_50th")
         return all(np.isfinite(float(row[name])) for name in names)
     except (KeyError, TypeError, ValueError):
         return False
 
 
 def has_required_candidate_archive(output_dir, row):
+    """Every successful run of a registered method saves its final solutions."""
+
     from experiments.result_recording import candidate_archive_exists
 
-    spec = METHOD_REGISTRY.get(row.get("method"))
-    if spec is None:
-        return True
-    if spec.family in BASELINE_FAMILIES and row.get("problem") not in DISCRETE_BENCHMARK_PROBLEMS:
+    if METHOD_REGISTRY.get(row.get("method")) is None:
         return True
     return candidate_archive_exists(output_dir, row)
 
@@ -2009,7 +1947,7 @@ def read_result_rows(output_dir: Path) -> list[dict]:
     rows = []
     output_dir = Path(output_dir)
     paths = sorted(output_dir.glob("exp*_results.csv"))
-    paths += raw_result_paths(output_dir / "csv")
+    paths += raw_result_paths(result_directory(output_dir))
     for path in paths:
         with path.open(newline="", encoding="utf-8") as handle:
             rows.extend(csv.DictReader(handle))
@@ -2070,37 +2008,59 @@ def _drop_superseded_protocol_rows(rows: Iterable[dict]) -> list[dict]:
     ]
 
 
-def _result_csv_path(raw_dir: Path, row: dict) -> Path:
-    """Route primary methods and discrete baselines to cross-problem CSVs."""
+def result_directory(output_dir) -> Path:
+    """The folder that holds one results_<method>.csv per method."""
 
-    problem_index = {name: i + 1 for i, name in enumerate(PROBLEMS)}
+    from experiments.result_recording import result_directory as directory
+
+    return directory(output_dir)
+
+
+def _result_csv_path(raw_dir: Path, row: dict) -> Path:
+    """results_<method>.csv: one file per method, for every problem."""
+
     method = str(row.get("method") or "")
     spec = METHOD_REGISTRY.get(method)
-    if spec is not None and spec.category in PRIMARY_CATEGORIES:
+    if spec is None:
+        name = re.sub(r"[^a-z0-9]+", "_", method.lower()).strip("_") or "unknown"
+    elif spec.family in BASELINE_FAMILIES:
+        from experiments.result_recording import BASELINE_RESULT_NAMES
+
+        name = BASELINE_RESULT_NAMES[method]
+    else:
         optimizer_tag = (
             "" if spec.optimizer_name == "NSGA-II"
             else f"_{spec.optimizer_name.lower().replace('-', '_')}"
         )
-        return Path(raw_dir) / f"results_{spec.family}{optimizer_tag}_{spec.category}.csv"
-    if spec is not None and spec.family in BASELINE_FAMILIES:
-        from experiments.result_recording import baseline_result_path
-
-        return baseline_result_path(Path(raw_dir).parent, method)
-    return Path(raw_dir) / f"exp{problem_index[row['problem']]}_results.csv"
+        category = f"_{spec.category}" if spec.category in PRIMARY_CATEGORIES else ""
+        name = f"{spec.family}{optimizer_tag}{category}"
+    return Path(raw_dir) / f"results_{name}.csv"
 
 
-def raw_result_paths(raw_dir: Path) -> list[Path]:
-    """Find runner CSVs with the current layout last for resume precedence."""
+def _other_runner_result_names() -> set[str]:
+    """Files in results/ that the neural and generative runners and D(best) own."""
+
+    from experiments.result_recording import BASELINE_RESULT_NAMES, D_BEST_RESULT_NAME
+
+    names = {
+        name for method, name in BASELINE_RESULT_NAMES.items()
+        if method not in METHOD_REGISTRY
+    }
+    return {f"results_{name}.csv" for name in (*names, D_BEST_RESULT_NAME)}
+
+
+def raw_result_paths(raw_dir: Path, *, every_runner: bool = False) -> list[Path]:
+    """Result CSVs of this runner, the current layout last for resume precedence.
+
+    All runners share one results folder.  The files of the other runners have
+    their own columns and are left out unless ``every_runner`` asks for them.
+    """
     raw_dir = Path(raw_dir)
     patterns = ("exp*_results.csv", "surrogate_*_results.csv", "*_NSGA-II_results.csv", "results_*.csv")
     paths = [path for pattern in patterns for path in sorted(raw_dir.glob(pattern))]
-    from experiments.result_recording import baseline_result_path
-
-    for method, spec in METHOD_REGISTRY.items():
-        if spec.family in BASELINE_FAMILIES:
-            path = baseline_result_path(raw_dir.parent, method)
-            if path.is_file():
-                paths.append(path)
+    if not every_runner:
+        other = _other_runner_result_names()
+        paths = [path for path in paths if path.name not in other]
     return list(dict.fromkeys(paths))
 
 
@@ -2160,7 +2120,7 @@ def append_rows(output_dir: Path, rows: Iterable[dict], *, replace_paired=False)
     from src.metrics import evaluation_references_are_current
 
     output_dir = Path(output_dir)
-    raw_dir = output_dir / "csv"
+    raw_dir = result_directory(output_dir)
     raw_dir.mkdir(parents=True, exist_ok=True)
     rows_by_path = {}
     for row in rows:
@@ -2174,15 +2134,7 @@ def append_rows(output_dir: Path, rows: Iterable[dict], *, replace_paired=False)
                 reader = csv.DictReader(handle)
                 existing_rows = list(reader)
                 existing_fields = tuple(reader.fieldnames or ())
-            spec = METHOD_REGISTRY.get(pending_rows[0]["method"])
             result_fields = RESULT_FIELDS
-            # Preserve the test-metric column in historical primary files.
-            if (
-                spec is not None and spec.category in PRIMARY_CATEGORIES
-                and "MSEpre" not in existing_fields
-                and all(row.get("MSEpre") in (None, "") for row in pending_rows)
-            ):
-                result_fields = PRIMARY_RESULT_FIELDS
             pending_current_keys = {
                 _logical_result_key(row)
                 for row in pending_rows
@@ -2260,7 +2212,7 @@ def append_rows(output_dir: Path, rows: Iterable[dict], *, replace_paired=False)
 def reconcile_result_csvs(output_dir: Path) -> int:
     """Import legacy results and remove superseded or duplicate successes."""
     output_dir = Path(output_dir)
-    raw_dir = output_dir / "csv"
+    raw_dir = result_directory(output_dir)
     raw_dir.mkdir(parents=True, exist_ok=True)
     legacy_rows = []
     for path in sorted(output_dir.glob("exp*_results.csv")):
@@ -2301,8 +2253,8 @@ def organize_cache_files(output_dir: Path) -> None:
     """Move NPZ data into place and remove obsolete persistent model caches."""
     output_dir = Path(output_dir)
     npz_directory = output_dir / "npz"
-    npz_directory.mkdir(parents=True, exist_ok=True)
     for source in output_dir.glob("*_train_N*_lhs*.npz"):
+        npz_directory.mkdir(parents=True, exist_ok=True)
         target = npz_directory / source.name
         if not target.exists():
             try:
@@ -2323,16 +2275,32 @@ def organize_cache_files(output_dir: Path) -> None:
     shutil.rmtree(EXPERIMENTS_DIR / "AutogluonModels", ignore_errors=True)
 
 
+MANIFEST_NAME = "experiment_manifest.json"
+BASELINE_MANIFEST_NAME = "experiment_manifest_baselines.json"
+
+
+def _manifest_path(output_dir, methods) -> Path:
+    """Primary methods and baselines share one folder; each keeps its own run settings."""
+
+    specs = [METHOD_REGISTRY.get(str(method)) for method in methods]
+    baselines = bool(specs) and all(
+        spec is not None and spec.family in BASELINE_FAMILIES for spec in specs
+    )
+    return Path(output_dir) / (BASELINE_MANIFEST_NAME if baselines else MANIFEST_NAME)
+
+
 def write_manifest(output_dir: Path, payload: dict) -> None:
-    path = Path(output_dir) / "experiment_manifest.json"
+    path = _manifest_path(output_dir, payload.get("methods") or ())
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
 
 
-def load_run_method_settings(result_dir):
+def load_run_method_settings(result_dir, methods=()):
     """Read portable method settings, or the config path in an older manifest."""
     result_dir = Path(result_dir)
-    manifest_path = result_dir / "experiment_manifest.json"
+    manifest_path = _manifest_path(result_dir, methods)
+    if not manifest_path.is_file():
+        manifest_path = result_dir / MANIFEST_NAME
     if not manifest_path.is_file():
         return None
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

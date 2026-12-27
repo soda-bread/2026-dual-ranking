@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Run the ten active baseline methods and the D(best) reference entry.
+"""Run the twelve active baseline methods and the D(best) reference entry.
 
-MOBO-Vallina is not part of the default run; ``--methods MOBO-Vallina`` selects it.
+MultipleModels-TriMentoring and MOBO-Vallina are not part of the default run;
+``--methods`` selects them by name.
 """
 
 from __future__ import annotations

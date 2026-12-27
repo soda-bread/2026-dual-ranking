@@ -10,13 +10,15 @@ archives, documentation builds, and caches remain excluded from Git.
 Run the two configured experiment groups separately from the repository root:
 
 ```bash
-# Sixteen GPR/QR/BNN methods: four normal, dr, ebu_dr, and ebu_only variants each.
+# Six methods: normal and dr with GPR-RBF, GPR-Matern and QR.
+# The EBU variants and the BNN methods run only when selected with --methods.
 .venv/bin/python experiments/run_primary_methods.py --dry-run
 .venv/bin/python experiments/run_primary_methods.py --resume
 
-# Ten baselines: four classical main-registry baselines, four Off-MOO DL
-# baselines, PCD, and ParetoFlow. MOBO-Vallina is left out of the default run
-# and can be added with --methods (see DL_MOBO_baseline/README.md).
+# Twelve baselines: four classical main-registry baselines, six Off-MOO DL
+# baselines, PCD, and ParetoFlow. MultipleModels-TriMentoring and MOBO-Vallina
+# are left out of the default run and can be added with --methods (see
+# DL_MOBO_baseline/README.md).
 .venv/bin/python experiments/run_baselines.py --dry-run
 .venv/bin/python experiments/run_baselines.py --resume
 ```
@@ -24,15 +26,27 @@ Run the two configured experiment groups separately from the repository root:
 Each entry covers the whole problem suite in one run: the 29 problems listed
 in `config_official_pool.yaml` and the 27 discrete Off-MOO-Bench tasks, 56 in
 all. Molecule and RFP are registered but left out; select Molecule with
-`--problems`. The four ranking variants run on every problem. `--problems`
+`--problems`. Every ranking variant runs on every problem. `--problems`
 restricts a run to any mix of continuous and discrete problems.
 
 Both entries accept the same problem, sample-size, seed, output, resume, and
 dry-run options. An explicit `--methods` selection must remain inside that
-entry's method group. The default output directories are `output/primary_methods/`
-and `output/baselines/` at the repository root. The subset cache stays shared.
-`--resume` reads checkpoints from the selected output directory. Use
-`--output-dir` explicitly to continue a run in an older directory.
+entry's method group. Both entries write to `output/` at the repository root by
+default, each method to its own files, so one directory holds the whole
+benchmark. The subset cache stays shared. `--resume` reads checkpoints from the
+selected output directory. Use `--output-dir` explicitly to continue a run in
+another directory.
+
+```text
+output/
+  results/results_<method>.csv        one row per run, one file per method
+  candidates/<method>/*.npz           final solutions of every successful run
+  logs/*.log                          worker logs
+  summary/                            tables and figures of the summary script
+  ebu_dr_cache/                       EBU calibration cache (when an EBU method runs)
+  experiment_manifest.json            settings of the primary entry
+  experiment_manifest_baselines.json  settings of the classical baselines
+```
 
 All three underlying runners use the same TGPR-MO-style server progress line:
 `[progress] completed/total (...) | success=... | failed=... | total_success=... | total_failed=... | skipped=... | problem | N=... | offline_seed=... | method`.
@@ -44,8 +58,8 @@ uses only that repository-local interpreter for real runs; it never inherits a
 virtual environment belonging to a sibling project.
 
 `run_all_methods.py` is an internal dispatcher for these two fixed entries. It
-dispatches 26 default optimization methods plus optional methods and rejects mixed
-primary/baseline runs.
+dispatches 18 default optimization methods (6 primary methods and 12
+baselines) plus optional methods and rejects mixed primary/baseline runs.
 XGBoost, Weighted Ensemble L2, and TabPFN remain in the low-level model
 registry but are intentionally absent from the unified entries and cannot be
 selected through them.
@@ -88,12 +102,36 @@ The default design is:
 .venv/bin/python experiments/sample_size_summary.py
 ```
 
-The summary command reads `output/primary_methods/` and `output/baselines/` by
-default. It merges `exp*_results.csv`, `dl_baselines.csv`, and
-`generative_baselines.csv`, maps `offline_seed` to `lhs_seed` and generative
-`configured_output_size` to the common population-size column, then produces
-one cross-group set of summaries and ranks under `output/summary/`. Use
+The summary command reads `output/` by default. It merges every
+`results/results_*.csv`, maps `offline_seed` to `lhs_seed` and generative
+`configured_output_size` to the common population-size column, then writes
+one cross-group set of statistics under `output/summary/`. Use
 `--input-dir` to select other result directories.
+
+The statistics are the Mean, Std and Rank of Off-MOO-Bench. They are computed
+by the functions of the benchmark's `process_results.py`, which
+`src/off_moo_statistics.py` runs from `external/offline-moo`. A seed of the
+benchmark's tables is one run here: one offline seed with one optimization
+seed.
+
+- **Mean and Std** (`csv/mean_std.csv`): the mean and the population standard
+  deviation (`numpy.std`) of a metric over the runs of a method on a problem
+  at one training size. `runs` is the number of runs counted.
+- **Rank** (`csv/average_rank.csv`): within one run the methods are ranked on
+  each problem, the larger hypervolume first and ties sharing the average
+  rank. A method's ranks are averaged over the problems of a task type
+  (`Synthetic`, `MONAS`, `MOCO`, `Sci-Design`, `RE Suite`, as the benchmark
+  groups its tasks; MO-Portfolio belongs to `MOCO`) and over all problems
+  (`Avg. Rank`). `mean_rank` and `std_rank` are the mean and the population
+  standard deviation of these averages over the runs. `seeds` is the number
+  of runs that gave the method a rank. `MSEpre` and `MSEsur_real` are ranked
+  the same way with the smaller value first.
+
+As in the benchmark, a method without a result on a problem in a run has no
+rank there, and the other methods are ranked among themselves. A failed or
+unfinished run therefore does not lower a method's rank: compare `runs` and
+`seeds` between the methods before reading a table from incomplete results.
+The plots `average_rank_*.png` show `Avg. Rank` against the training size.
 Known methods are filtered to their current `protocol_version` before the
 latest row is selected. `protocol_inventory.csv` lists every protocol/config
 identity found, and `stale_protocol_rows.csv` records excluded legacy rows; a
@@ -101,14 +139,16 @@ mixed identity set also emits a runtime warning.
 
 Primary methods run as surrogate-family stages. For each
 `(problem, N, offline_seed, surrogate family)` cell, one worker trains the final
-surrogate once and then runs normal, DR, EBU-DR, and EBU-only in that order, each over
-the pending optimization seeds. EBU-DR and EBU-only fit or load shared OOF
+surrogate once and then runs the selected categories in the order normal, DR,
+EBU-DR, each over the pending optimization seeds. EBU-DR fits or loads its OOF
 parameters once. Resume may omit already-successful categories or seeds from
 the same shared group. Baselines retain independent method stages.
 
-Successful primary runs save the exact evaluated decisions and objective
-arrays (`X`, `F_real`, and `F_surrogate`) in `candidates/<method>/` under
-the run output directory. The CSV stores the relative `candidate_file` path.
+Successful runs of the primary methods and of every baseline save the exact
+evaluated decisions and objective arrays (`X`, `F_real`, and `F_surrogate`)
+in `candidates/<method>/` under the run output directory. The CSV stores the
+relative `candidate_file` path. Resume runs a successful row again when its
+candidate file is missing.
 For all primary methods, the runner writes one CSV batch after all pending
 optimization seeds for a problem, sample size, offline seed, and method have
 finished. The default plan has up to ten rows per batch.
@@ -127,7 +167,7 @@ spawned worker processes. QR is the deliberate exception: `--max-workers` is
 treated as its total CPU budget. In the default mode, the runner reads the SLURM
 or cgroup memory limit, reserves 32 GiB, budgets 160 GiB per resident AutoGluon
 group, and automatically selects up to two groups. Each group forks as many one-CPU pending
-`(normal/dr/ebu_dr/ebu_only, optimization_seed)` jobs as fit in the CPU budget, capped at
+`(normal/dr/ebu_dr, optimization_seed)` jobs as fit in the CPU budget, capped at
 40. If memory cannot be detected, it safely falls back to one resident group.
 Each AutoGluon fit may use up to eight CPUs (bounded by the total CPU budget),
 while every forked optimization task is forced back to one native thread.
@@ -151,35 +191,30 @@ AutoGluon memory cannot accumulate across cells. Other primary families retain
 sequential categories and optimization seeds inside a fitted-model group.
 The effective process count is capped by the number of pending groups.
 
-Raw and summary CSV files are written under `results/csv/`. Primary rows are
-grouped by surrogate family and optimization category. Each file contains that
-combination's rows across every optimization problem:
+Result rows are written to `results/` in the output directory and the summary
+tables to `summary/csv/`. Primary rows are grouped by surrogate family and
+optimization category. Each file contains that combination's rows across every
+optimization problem:
 
 ```text
 results_gpr_rbf_normal.csv
 results_gpr_rbf_dr.csv
-results_gpr_rbf_ebu_dr.csv
-results_gpr_rbf_ebu_only.csv
 results_gpr_matern_normal.csv
 results_gpr_matern_dr.csv
-results_gpr_matern_ebu_dr.csv
-results_gpr_matern_ebu_only.csv
 results_qr_normal.csv
 results_qr_dr.csv
-results_qr_ebu_dr.csv
-results_qr_ebu_only.csv
-results_bnn_normal.csv
-results_bnn_dr.csv
-results_bnn_ebu_dr.csv
-results_bnn_ebu_only.csv
 ```
 
-Classical baseline rows keep the existing per-problem `exp1_results.csv` form.
-At startup, primary rows found in an old mixed, per-problem, or per-category
-CSV are migrated to the appropriate surrogate/category file.
-Paired dataset archives are stored under `results/npz/`. Surrogate models are
+The methods outside the default run write the same way when they are selected,
+for example `results_gpr_rbf_ebu_dr.csv` or `results_bnn_normal.csv`.
+
+Every baseline has one file as well, for example `results_tgpr_mo.csv`,
+`results_multiplemodels_iom.csv`, `results_pcd.csv` and `results_d_best.csv`
+(`result_recording.BASELINE_RESULT_NAMES` lists the names).
+At startup, rows found in a file of another method are moved to the file of
+their own method. Surrogate models are
 not persisted as PKL files: each primary surrogate family trains one model per
-objective, uses it for normal/DR/EBU-DR/EBU-only and all requested optimizer seeds in
+objective, uses it for normal/DR/EBU-DR and all requested optimizer seeds in
 that offline-data cell, and releases it after the shared group has been
 appended and flushed to CSV. AutoGluon uses
 temporary model directories that are explicitly removed immediately after the
@@ -188,10 +223,11 @@ CSV write. At startup, obsolete
 After each shared primary group or baseline method group, every worker runs
 Python garbage collection and clears the PyTorch CUDA cache when CUDA is
 already in use.
-After every complete, error-free main run, the runner automatically regenerates
-all five summary CSV files from the accumulated raw result CSV files.
-At startup, legacy `results/exp*_results.csv` rows missing from the new CSV
-directory are copied into `results/csv/` without duplicating successful runs.
+After every complete, error-free main run, the runner rewrites the protocol
+inventory and the lists of stale and failed rows from the accumulated raw
+result CSV files. `sample_size_summary.py` writes the statistics.
+At startup, `exp*_results.csv` files of an older run that lie directly in the
+output directory are copied into `results/` without duplicating successful runs.
 The resume plan skips only experiment keys that already have a successful CSV
 row. Failed rows are automatically retried by `--resume`, matching the DL/MOBO
 and generative runners. Dataset NPZ files are reused; models needed by
@@ -208,22 +244,65 @@ the official training and test objectives, and the reference point is the
 upstream nadir point, normalized in the same way and multiplied by 2.2.
 `HVreal` scores all returned solutions; `HVreal_75th` and `HVreal_50th` score
 what is left after the best 25% and 50% are removed with the NSGA-II selection.
+Before the true evaluation, the returned designs of a continuous task are
+clipped to the problem bounds, as `Task.predict` of Off-MOO-Bench does since
+upstream commit `64773b5`; discrete designs are evaluated as they are.
 `run_baselines.py` also scores `D(best)`, the best `pop_size` solutions of the N
 offline samples, as the reference entry of Off-MOO-Bench
-(`results_d_best.csv`). The root README describes the protocol in full.
+(`results/results_d_best.csv`). As upstream, D(best) has one hypervolume, which
+is entered at all three percentiles. The root README describes the protocol in
+full.
+
+Three things are the same for every method and come from the Off-MOO-Bench
+code:
+
+- **True objective function.** The upstream problem class of
+  `external/offline-moo`, for all 56 problems.
+- **Search bounds.** The bounds `xl` and `xu` of that problem class. A method
+  that searches logits (the neural baselines on the MO-NAS and sequence
+  tasks) searches the logits of the designs inside those bounds. PCD and
+  ParetoFlow generate designs without a search box and clip them to the bounds.
+- **Initial population.** The primary methods, TGPR-MO, DDMOEA-GAN, Prob-RVEA,
+  Prob-MOEA/D and the neural baselines start from the initial population
+  of the upstream solver (`src/official_initialization.py`): the N offline rows
+  in non-dominated-sorting order, cut to `pop_size`, and filled up with
+  upstream's Latin hypercube rows when N is smaller (uniformly drawn valid
+  designs on a discrete problem). These methods start from the same designs
+  for the same offline and optimization seed, on every problem: a neural
+  baseline that searches logits starts from the logits of those designs.
+  MOBO-Vallina, PCD and ParetoFlow have no such population and keep the start
+  of their own official code.
 
 All methods use the shared final-candidate evaluator after optimization or
 generation. The evaluator scores aligned, finite and feasible candidate rows.
-The primary methods report `HVreal`, `HVreal_75th`, `HVreal_50th`, and
-`MSEsur_real` on the final candidates. They also record the same metrics for
-the populations of generations 1, 10, 20, ..., `n_gen` in the JSON column
-`generation_metrics`; the summary writes their means to
-`csv/generation_curves.csv`. They skip the independent test-set prediction pass. PCD reports
-only true-objective indicators. All official runners use the
+Every method reports `HVreal`, `HVreal_75th` and `HVreal_50th` on the final
+candidates. Every method with a surrogate also reports `MSEsur_real` on the
+final candidates and `MSEpre`, the error of the surrogate on the test pool of
+the task. PCD and D(best) have no surrogate and report only true-objective
+indicators.
+
+The methods that search in generations record the same metrics for the
+populations of generations 1, 10, 20, ..., `n_gen` in the JSON column
+`generation_metrics`: the primary methods, TGPR-MO, DDMOEA-GAN, Prob-RVEA,
+Prob-MOEA/D and the neural baselines. The summary writes their means to
+`summary/csv/generation_curves.csv`. The search only copies the decisions of those
+populations; they are scored after the run, and the time this takes is kept
+out of `runtime_surrogate_training` and `runtime_optimization`. Each recorded
+population is scored like the final one of its method. The neural baselines
+score a recorded population that duplicate elimination left below `pop_size`
+as it is, while their final population is filled up by repeating rows, as
+upstream does. MOBO-Vallina, PCD, ParetoFlow and D(best) have no such
+generations.
+
+All official runners use the
 positive RE22 search bound. DL/MOBO and generative RE22 rows use the revised
 protocol identifier so older runs with a zero lower bound are rescheduled.
 
-The primary entry exposes four categories: `normal`, `dr`, `ebu_dr`, and `ebu_only`. All
+The primary entry exposes three categories: `normal`, `dr`, and `ebu_dr`.
+Its default run is `normal` and `dr` with GPR-RBF, GPR-Matern and QR. The
+`ebu_dr` and `ebu_only_sort` methods and every BNN method run when
+they are named with `--methods` (`run_primary_methods.py --list-methods` marks
+them). All
 DR uncertainty bounds use the configured one-sided quantile (0.90 by default).
 GPR exposes latent/epistemic standard deviation; q80, q90, and q95
 use the matching Gaussian weights 0.8416, 1.2816, and 1.6449 instead of one
@@ -239,27 +318,11 @@ on the mean objectives. One cache is maintained per problem, surrogate family,
 dataset source, N, offline seed, selected-row hash, protocol, and EBU-DR
 configuration. Consequently, runs at N=50/100/200/400/1000 remain independent;
 changing N, the subset, or the configuration forces parameter refitting.
-`ebu_dr_params.csv` records `m`, `tau2`, `c`, `slope`, `s2max`, and `signal`
-for every objective.
+The cache files are in `ebu_dr_cache/` of the output directory; each JSON file
+holds `m`, `tau2`, `c`, `slope`, `s2max`, and `signal` for every objective.
 
-EBU-only uses exactly the same adjustment and cached OOF parameters, but its
-optimization objective vector contains only the adjusted values. Sorting,
-crowding, and mating dominance all operate on this single view; no raw/adjusted
-concatenation is used. The raw surrogate values are retained separately for
-`MSEsur_real`. HV uses the true objectives at the returned decisions.
-Sample sizes, offline/optimization
-seeds, initial population, and evaluation budget match the other categories.
-EBU-only has its own protocol suffix and CSVs, leaving existing resume keys
-unchanged. To run only the four added methods against the existing results:
-
-```bash
-.venv/bin/python experiments/run_primary_methods.py \
-  --methods "GPR-RBF + NSGA-II + EBU-only,GPR-Matern + NSGA-II + EBU-only,QR + NSGA-II + EBU-only,BNN + NSGA-II + EBU-only" \
-  --max-workers 72 --resume
-```
-
-Use `analysis_dr.py --controls normal,dr,ebu_only` to compare EBU-DR against
-all three ablations after collecting the new results.
+The single-view method `EBU-only`, which searched the adjusted objectives
+alone, has been removed.
 
 `EBU-only-ori-sorting` uses the adjusted objectives for non-dominated
 sorting and the raw predictions for crowding and mating, as in EBU-DR.
@@ -272,7 +335,7 @@ surrogate fit per offline dataset, run them together with `--paired-resume`:
   --output-dir output/ebu_sorting_ablation --paired-resume
 ```
 
-The new CSV is `csv/results_gpr_matern_ebu_only_sort.csv` under the selected
+The new CSV is `results/results_gpr_matern_ebu_only_sort.csv` under the selected
 output directory. Use `analysis_dr.py --controls ebu_only_sort` on that directory
 for the paired comparison.
 
@@ -284,12 +347,14 @@ the same experiment identity, the superseded raw CSV row is removed. Thus the
 normal, DR, and EBU-DR categories must all be regenerated under the current
 protocol before making a combined comparison.
 
-After the three primary categories finish, create the paired per-cell Cliff's
-delta table and aggregate one-sided Wilcoxon table with:
+The analysis below compares EBU-DR with its controls, so it needs EBU-DR
+results, which the default run does not produce. After the normal, DR and
+EBU-DR categories finish, create the paired per-cell Cliff's delta table and
+aggregate one-sided Wilcoxon table with:
 
 ```bash
 .venv/bin/python experiments/analysis_dr.py \
-  --results-dir output/primary_methods \
+  --results-dir output \
   --metric HVreal
 ```
 
@@ -314,8 +379,9 @@ available as expert overrides of the automatic memory-safe plan.
 
 `config_official_pool.yaml` enables the independent small-data mode. The
 default `config.yaml` uses the existing LHS protocol. When calling `run_all.py`
-directly, these configs write to `output/standalone/official_pool/` and
-`output/standalone/lhs/`, respectively.
+directly, the official-pool config writes to `output/`, the directory of the
+two entries, and the LHS config to `output/lhs/`, so that results of the two
+protocols stay apart.
 
 ```bash
 python experiments/run_all.py \
@@ -348,12 +414,13 @@ data_subsets/{problem}/offline_seed_{seed}/
 Every `indices_N*.npy` is a prefix of the same permutation, so the configured
 offline datasets are nested. Here, `N` always means the number of selected
 official training-pool rows; it is distinct from the optimizer population size,
-which is configured separately as `pop_size=100`. End2End-Vallina,
-MultiHead-Vallina, MultipleModels-Vallina and MultipleModels-COM use the
+which is configured separately as `pop_size=100`. The Off-MOO neural
+baselines (the three Vallina models and MultipleModels-COM, -IOM, -RoMA and
+-TriMentoring) use the
 upstream 90/10 training and validation split on the unpruned subset. They
-initialize NSGA-II using all N rows in Pareto-front order, filling any shortage.
-For continuous designs and logits the search bounds use the official train
-and test designs. Test objectives contribute to evaluation only. The offline
+initialize NSGA-II using all N rows in Pareto-front order, filling any shortage,
+and search inside the bounds of the official problem, as every other method
+does. Test objectives contribute to evaluation only. The offline
 and optimization seeds are recorded separately.
 
 In official-pool mode, NSGA-II, Prob-RVEA, Prob-MOEA/D, TGPR-MO, and
@@ -399,8 +466,9 @@ one-hidden-layer architecture and uses a `D`-dimensional noise vector. The
 - `score_norm: sigmoid` restores the previous mapping, while `data_minmax`
   scales scores by the real offline data's 5th and 95th percentiles.
 
-The paper's RBFN intercept is fitted explicitly. When an offline subset is
-smaller than the NSGA-II population, repeated initializer rows are retained by
+The paper's RBFN intercept is fitted explicitly. When the initial population
+repeats a design, which the offline rows of a discrete task can do, the
+repeated rows are retained by
 disabling pymoo duplicate elimination for that run; this preserves the exact
 `population_size * n_gen` surrogate-evaluation budget. For Eq. (10), the
 affine origin is placed one observed objective span below the observed minimum.

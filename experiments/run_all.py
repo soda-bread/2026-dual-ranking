@@ -29,10 +29,10 @@ from experiments.progress import ProgressReporter  # noqa: E402
 from experiments.method_registry import (  # noqa: E402
     DR_METHODS,
     EBU_DR_METHODS,
-    EBU_ONLY_METHODS,
-    EBU_ONLY_SORT_METHODS,
     METHOD_REGISTRY as STANDARD_METHODS,
     NORMAL_METHODS,
+    OPTIONAL_PRIMARY_FAMILIES,
+    OPTIONAL_PRIMARY_METHODS,
     OTHER_MOEA_METHODS,
 )
 
@@ -48,7 +48,7 @@ from experiments.sample_size_common import (
     PRIMARY_CATEGORIES, QR_MAX_OPTIMIZATION_WORKERS,
     append_rows, cleanup_model_storage, configure_method_settings, configure_qr_cpu_budget,
     has_required_candidate_archive, load_config_file, organize_cache_files,
-    current_protocol_version, read_result_rows, reconcile_result_csvs,
+    current_protocol_version, read_result_rows, reconcile_result_csvs, result_directory,
     result_optimizer_settings, result_protocol_version, run_group,
     run_predictor_family_group,
     valid_success, write_manifest,
@@ -156,9 +156,9 @@ def comma_values(value, cast=str):
     return [cast(item.strip()) for item in value.split(",") if item.strip()]
 
 
-# The four ranking variants of every surrogate run on continuous and discrete
+# The ranking variants of every surrogate run on continuous and discrete
 # problems alike.
-DISCRETE_PRIMARY_METHODS = (*NORMAL_METHODS, *DR_METHODS, *EBU_DR_METHODS, *EBU_ONLY_METHODS)
+DISCRETE_PRIMARY_METHODS = (*NORMAL_METHODS, *DR_METHODS, *EBU_DR_METHODS)
 
 
 def method_supports_problem(method, problem):
@@ -275,7 +275,15 @@ def parse_args(argv=None, *, other_moea=False, discrete_benchmark=False):
     disabled_methods = {
         str(method) for method in config.get("disabled_methods", ())
     }
-    disabled_methods.update(EBU_ONLY_SORT_METHODS)
+    # Not part of a default plan.  other_MOEA.py is the comparison of Normal
+    # with EBU-DR, so it keeps EBU-DR and leaves out the optional families.
+    if other_moea:
+        disabled_methods.update(
+            name for name, spec in OTHER_MOEA_METHODS.items()
+            if spec.family in OPTIONAL_PRIMARY_FAMILIES
+        )
+    else:
+        disabled_methods.update(OPTIONAL_PRIMARY_METHODS)
     if discrete_benchmark:
         available_methods = DISCRETE_PRIMARY_METHODS
     else:
@@ -459,7 +467,7 @@ def build_execution_stages(args, payloads):
     }
     stages = []
     seen = set()
-    category_order = {"normal": 0, "dr": 1, "ebu_dr": 2, "ebu_only": 3, "ebu_only_sort": 4}
+    category_order = {"normal": 0, "dr": 1, "ebu_dr": 2, "ebu_only_sort": 3}
     for method in args.methods:
         spec = METHOD_REGISTRY[method]
         is_primary = spec.category in category_order
@@ -624,7 +632,7 @@ def _execute_primary_family(payload, paired_resume=False):
     configure_method_settings(root_config)
     method_label = " -> ".join(method for method, _ in method_opt_seeds)
     categories = {METHOD_REGISTRY[method].category for method, _ in method_opt_seeds}
-    ebu_suffix = "".join(f"_{category}" for category in ("ebu_only", "ebu_only_sort") if category in categories)
+    ebu_suffix = "_ebu_only_sort" if "ebu_only_sort" in categories else ""
     log_path = group_log_path(
         output_dir,
         problem,
@@ -730,7 +738,7 @@ def main(argv=None, *, other_moea=False, discrete_benchmark=False):
                 raise SystemExit(str(error)) from error
         args.output_dir.mkdir(parents=True, exist_ok=True)
         (args.output_dir / "logs").mkdir(exist_ok=True)
-        (args.output_dir / "csv").mkdir(exist_ok=True)
+        result_directory(args.output_dir).mkdir(exist_ok=True)
         organize_cache_files(args.output_dir)
         reconcile_result_csvs(args.output_dir)
     groups, skipped = build_plan(args)
@@ -965,7 +973,7 @@ def main(argv=None, *, other_moea=False, discrete_benchmark=False):
             )
             return 2
     summarize(
-        args.output_dir, args.output_dir,
+        args.output_dir, args.output_dir / "summary",
         method_settings=args.root_config, diagnostics_only=True,
     )
     progress.complete(args.output_dir)

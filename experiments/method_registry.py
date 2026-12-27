@@ -31,10 +31,6 @@ METHOD_REGISTRY = {
         MethodSpec("GPR-Matern + NSGA-II + EBU-DR", "gpr_matern", "ebu_dr"),
         MethodSpec("QR + NSGA-II + EBU-DR", "qr", "ebu_dr"),
         MethodSpec("BNN + NSGA-II + EBU-DR", "bnn", "ebu_dr"),
-        MethodSpec("GPR-RBF + NSGA-II + EBU-only", "gpr_rbf", "ebu_only"),
-        MethodSpec("GPR-Matern + NSGA-II + EBU-only", "gpr_matern", "ebu_only"),
-        MethodSpec("QR + NSGA-II + EBU-only", "qr", "ebu_only"),
-        MethodSpec("BNN + NSGA-II + EBU-only", "bnn", "ebu_only"),
         MethodSpec("GPR-RBF + NSGA-II + EBU-only-ori-sorting", "gpr_rbf", "ebu_only_sort"),
         MethodSpec("GPR-Matern + NSGA-II + EBU-only-ori-sorting", "gpr_matern", "ebu_only_sort"),
         MethodSpec("QR + NSGA-II + EBU-only-ori-sorting", "qr", "ebu_only_sort"),
@@ -60,11 +56,21 @@ DR_METHODS = tuple(
 EBU_DR_METHODS = tuple(
     spec.name for spec in METHOD_REGISTRY.values() if spec.category == "ebu_dr"
 )
-EBU_ONLY_METHODS = tuple(
-    spec.name for spec in METHOD_REGISTRY.values() if spec.category == "ebu_only"
-)
 EBU_ONLY_SORT_METHODS = tuple(
     spec.name for spec in METHOD_REGISTRY.values() if spec.category == "ebu_only_sort"
+)
+
+# Registered and selectable with --methods, but part of no default plan, on
+# the user's decision: EBU-DR, its sorting ablation EBU-only-ori-sorting, and
+# every method of the BNN family.  The default primary run is Normal and DR
+# with GPR-RBF, GPR-Matern and QR.
+OPTIONAL_PRIMARY_CATEGORIES = ("ebu_dr", "ebu_only_sort")
+OPTIONAL_PRIMARY_FAMILIES = ("bnn",)
+OPTIONAL_PRIMARY_METHODS = tuple(
+    spec.name
+    for spec in METHOD_REGISTRY.values()
+    if spec.category in OPTIONAL_PRIMARY_CATEGORIES
+    or spec.family in OPTIONAL_PRIMARY_FAMILIES
 )
 
 OTHER_MOEA_METHODS = {
@@ -91,10 +97,12 @@ __all__ = [
     "DEFAULT_DISABLED_METHODS",
     "DR_METHODS",
     "EBU_DR_METHODS",
-    "EBU_ONLY_METHODS",
     "EBU_ONLY_SORT_METHODS",
     "METHOD_REGISTRY",
     "MethodSpec",
     "NORMAL_METHODS",
+    "OPTIONAL_PRIMARY_CATEGORIES",
+    "OPTIONAL_PRIMARY_FAMILIES",
+    "OPTIONAL_PRIMARY_METHODS",
     "OTHER_MOEA_METHODS",
 ]

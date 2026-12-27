@@ -14,9 +14,9 @@ if str(REPO_ROOT) not in sys.path:
 from experiments.run_all_methods import (  # noqa: E402
     DR_METHODS,
     EBU_DR_METHODS,
-    EBU_ONLY_METHODS,
     EBU_ONLY_SORT_METHODS,
     NORMAL_METHODS,
+    OPTIONAL_PRIMARY_METHODS,
     PRIMARY_EXPERIMENT_METHODS,
     fixed_group_main,
 )
@@ -29,18 +29,18 @@ def main(argv=None):
             ("normal", NORMAL_METHODS),
             ("dr", DR_METHODS),
             ("ebu_dr", EBU_DR_METHODS),
-            ("ebu_only", EBU_ONLY_METHODS),
             ("ebu_only_sort", EBU_ONLY_SORT_METHODS),
         ):
             print(f"{category} ({len(methods)}):")
             for method in methods:
-                print(f"  {method}")
+                note = "  (not in the default run)" if method in OPTIONAL_PRIMARY_METHODS else ""
+                print(f"  {method}{note}")
         return 0
     return fixed_group_main(
         "primary methods",
         PRIMARY_EXPERIMENT_METHODS,
         argv,
-        optional_methods=EBU_ONLY_SORT_METHODS,
+        optional_methods=OPTIONAL_PRIMARY_METHODS,
     )
 
 
