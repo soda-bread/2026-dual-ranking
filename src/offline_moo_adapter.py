@@ -265,10 +265,15 @@ def get_offline_moo_repair(problem):
     return PortfolioRepair()
 
 
-def repair_offline_moo_decisions(problem, X):
+def repair_offline_moo_decisions(problem, X, portfolio=True):
+    """Clip RE22 to its bounds and repair the designs of MO-Portfolio.
+
+    ``portfolio=False`` leaves the designs of MO-Portfolio as they are.
+    """
+
     if str(getattr(problem, "name", "")).lower() == "re22":
         return np.clip(X, problem.xl, problem.xu)
-    repair = get_offline_moo_repair(problem)
+    repair = get_offline_moo_repair(problem) if portfolio else None
     if repair is None:
         return X
     X = np.asarray(X, dtype=float).copy()

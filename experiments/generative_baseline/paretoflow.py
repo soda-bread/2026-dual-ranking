@@ -90,6 +90,7 @@ def check_config(config, proxy_config):
             "validation_fraction",
             "keep_upstream_selection",
             "clip_every_continuous_task",
+            "keep_upstream_final_designs",
         )
         if key not in config
     ]
@@ -581,5 +582,8 @@ def generate_paretoflow(model, data, config, opt_seed, output_size, task):
         upstream, archive, model.proxy, output_size,
         bool(config["keep_upstream_selection"]),
     )
-    designs = decode_candidates(task.problem, designs)
+    # Upstream evaluates the selected designs without the MO-Portfolio repair.
+    designs = decode_candidates(
+        task.problem, designs, portfolio=not bool(config["keep_upstream_final_designs"])
+    )
     return designs, model.proxy.predict(designs)

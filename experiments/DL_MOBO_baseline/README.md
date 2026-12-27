@@ -78,25 +78,6 @@ rows. The departures:
   selects the upstream envelope.
 - **Budget.** 100 generations with a population of 100; upstream runs 50
   generations with a population of 256.
-- **Decoding of searched logits.** On the MO-NAS and sequence tasks upstream
-  converts the searched logits with `to_integers`. `to_logits` writes `k`
-  columns for a position with `k` classes, but `to_integers` reads `k - 1`
-  columns per position, so from the second position on it reads columns of
-  other positions. None of the 12,084 official C-10/MOP1 training designs is
-  recovered by `to_logits` followed by `to_integers` (58% of the positions
-  match). `aligned_to_integers` reads the columns that belong to each
-  position. `to_logits` also writes one class more than a position has; the
-  largest logit is therefore limited to the bounds of the position. This
-  matters where the values of a position start at 1 (14 of the 25 positions of
-  IN-1K/MOP1 to 3, 10 of the 21 of IN-1K/MOP7 and 8): every official design of
-  the logits tasks is recovered by `to_logits` followed by
-  `aligned_to_integers`. `search.keep_upstream_to_integers: true` calls
-  upstream's function instead.
-- **Model inputs on permutation tasks.** Upstream trains on the raw
-  permutations (`normalize_xs: False`), but its surrogate problem passes every
-  searched permutation through `denormalize_x` (min-max) and `normalize_x`
-  (z-score) before the model. Here the model receives the permutation as it
-  was trained.
 - **Small data.** Upstream fills a population shortage with its `lhs`
   function, which returns real numbers of the searched cube. Continuous tasks
   keep that fill; in task coordinates these are the rows that every other
@@ -111,9 +92,73 @@ rows. The departures:
   before scoring, as upstream does. In a trial at `N = 50` with 5 training
   epochs, between 0 and 82 of the 100 returned architectures were feasible; a
   run without a feasible architecture is recorded as failed.
-- **Portfolio repair.** As upstream, the repair acts on the normalized
-  designs during the search. The returned designs are repaired once more in
-  task coordinates, so that every submitted portfolio is valid.
+
+### Upstream properties that the search keeps
+
+Three properties of the upstream search are kept by default. Each has a switch
+that selects the corrected variant.
+
+- **Decoding of searched logits.** On the MO-NAS and sequence tasks upstream
+  converts the searched logits with `to_integers`, and the default,
+  `search.keep_upstream_to_integers: true`, calls that function. `to_logits`
+  writes `k` columns for a position with `k` classes, but `to_integers` reads
+  `k - 1` columns per position, so from the second position on it reads
+  columns of other positions. None of the 12,084 official C-10/MOP1 training
+  designs is recovered by `to_logits` followed by `to_integers` (58% of the
+  positions match). The designs that are evaluated are therefore not the
+  designs whose logits the search scored, and the offline designs of the
+  initial population are decoded to other designs as well. `to_integers`
+  returns the values 0 to `k - 1` for every position (see the final designs
+  below). With `false`, `aligned_to_integers` reads the columns that
+  belong to each position and limits the largest logit to the bounds of the
+  position, which matters where the values of a position start at 1 (14 of
+  the 25 positions of IN-1K/MOP1 to 3, 10 of the 21 of IN-1K/MOP7 and 8).
+  Every official design of the logits tasks is recovered by `to_logits`
+  followed by `aligned_to_integers`.
+- **Model inputs on permutation tasks.** Upstream trains on the raw
+  permutations (`normalize_xs: False`), but its surrogate problem passes every
+  searched permutation through `denormalize_x` (min-max) and `normalize_x`
+  (z-score) before the model. The default,
+  `search.keep_upstream_permutation_inputs: true`, does the same: for a
+  searched permutation `x` the model receives
+  `((x * (x_max - x_min) + x_min) - mean) / std`. `x_min` and `x_max` are the
+  minima and maxima of the official training and test pools, as in upstream
+  `get_xy_min_max`; mean and standard deviation are the z-score statistics of
+  the `N` offline rows, the dataset that the method receives here. On a tour
+  of 20 cities the pools hold the values 1 to 19 at every position after the
+  first, so a value `v` becomes `18 v + 1` before the z-score. The search
+  thus ranks permutations by predictions at inputs far from those the model
+  was trained on. `MSEpre` and `MSEsur_real` are computed from the model as it
+  was trained, on the permutations themselves. With `false` the search gives
+  the model the permutation as well.
+- **Final designs.** Upstream evaluates the searched designs as they are
+  after `denormalize_x` and `to_integers`, and the default,
+  `search.keep_upstream_final_designs: true`, does the same.
+  - `to_integers` returns the values 0 to `k - 1` also where the designs of a
+    position hold the values 1 to `k`, so a decoded architecture can hold a 0
+    that the bounds exclude. Of 4,000 uniformly drawn rows of logits, 24%
+    decoded to such an architecture on IN-1K/MOP1 to 3 and 2.3% on IN-1K/MOP7
+    and 8. The upstream oracle answers it with infinite objectives on
+    IN-1K/MOP1 to 3 (150 of 150 such architectures on each task), and the
+    shared evaluator drops a row with a non-finite objective, as the upstream
+    scripts do. On IN-1K/MOP7 and 8 the oracle returns finite objectives (92
+    of 92), and the architecture is scored. The other logits tasks have no
+    such position. In a trial of End2End-Vallina on IN-1K/MOP1 (`N=50`, 3
+    training epochs, 5 generations) 20 of the 100 returned architectures
+    were kept.
+  - On MO-Portfolio upstream's repair acts on the normalized designs during
+    the search, and the returned designs are evaluated without another
+    repair. With the default box, the bounds 0 and 1 of the problem, the
+    normalized designs are the designs, so the returned weights sum to one
+    either way. With `search.keep_upstream_dataset_bounds: true` they do not.
+
+  With `false`, a decoded value outside the bounds is moved to the nearest
+  allowed value, and the returned designs of MO-Portfolio are repaired once
+  more in task coordinates.
+
+The four `search` switches are part of the configuration of every DNN
+baseline, so a change of one of them makes `--resume` run these baselines
+again on every problem.
 
 To select MultiHead alone, use
 `.venv/bin/python experiments/run_baselines.py --methods MultiHead-Vallina`.
@@ -214,20 +259,55 @@ mention them.
   the graph of the same forward pass. torch 1.5 and later stop there
   (`modified by an inplace operation`); upstream installs torch 2.0.1.
 
-`apply_updates_after_backward` runs the upstream statements unchanged and
-applies the three updates when the step returns. Each optimizer applies the
-gradient of the loss whose `backward` call precedes its `step`:
-`mse - mmd_param * d_loss` for the forward and the representation model and
-`d_loss` for the discriminator. This is the training of the IOM paper: the
-discriminator learns to tell the two sets of representations apart, and the
-representation learns to make them alike.
+The step clears the gradients once and then runs
 
-`iom.keep_upstream_gradient_accumulation: true` selects the other reading of
-the upstream statements, in which the gradients add up over the three
-`backward` calls, as `.grad` does. The discriminator then receives
-`1 - 2 * mmd_param = -3` times the gradient of its loss, so it moves to
-increase that loss. The upstream code does not show which of the two produced
-the published IOM results.
+```python
+total_loss1.backward(retain_graph=True); forward_opt.step()
+total_loss2.backward(retain_graph=True); rep_opt.step()
+d_loss.backward(retain_graph=True);      discriminator_opt.step()
+```
+
+with `total_loss1 = total_loss2 = mse - mmd_param * d_loss`.
+
+The default, `iom.keep_upstream_update_order: true` together with
+`iom.keep_upstream_gradient_accumulation: true`, executes these statements in
+this order. An optimizer step raises the version counter of the weights it
+writes, and the next `backward` refuses a graph that holds an older version.
+`run_updates_in_upstream_order` restores the version counters after each of
+the three optimizer steps, so the statements run as they did before torch
+1.5, when optimizers wrote the weights through `.data`. A unit test compares
+the trained weights bit for bit with an Adam that writes through `.data`.
+What the statements compute:
+
+- The forward model is updated with the gradient of
+  `mse - mmd_param * d_loss`.
+- The second `backward` multiplies by the forward weights that the first step
+  has already changed, while the graph holds the activations from before that
+  step. Its gradient is added to that of the first call, and the
+  representation model is updated with the sum.
+- The discriminator is updated with the sum of all three calls,
+  `1 - 2 * mmd_param = -3` times the gradient of its loss, so it moves to
+  increase that loss.
+
+The upstream code cannot run on the torch version that upstream installs, so
+it does not show how the published IOM results were produced. The other
+settings:
+
+- `keep_upstream_update_order: false` applies the three updates when the step
+  returns (`apply_updates_after_backward`) and leaves torch's check on. All
+  gradients are then taken at the weights from before the step.
+  `keep_upstream_gradient_accumulation: true` adds the gradients up over the
+  three `backward` calls, as `.grad` does.
+- With `keep_upstream_gradient_accumulation: false` as well, each optimizer
+  applies the gradient of the loss whose `backward` call precedes its `step`:
+  `mse - mmd_param * d_loss` for the forward and the representation model and
+  `d_loss` for the discriminator. This is the training of the IOM paper: the
+  discriminator learns to tell the two sets of representations apart, and the
+  representation learns to make them alike.
+
+`keep_upstream_update_order: true` needs
+`keep_upstream_gradient_accumulation: true`; the other combination is
+rejected.
 
 ### The upstream IOM particles do not move
 
@@ -331,18 +411,33 @@ MOBO-Vallina is part of the default baseline run. For continuous tasks the
 default, `mobo.keep_upstream_normalization: true`, keeps both upstream
 normalization choices that the first two items below describe.
 
-With `false`, designs are normalized once and the solver uses `[0, 1]`
+With `false`, designs are normalized once, by the bounds of the problem, and
+the solver uses `[0, 1]`
 bounds. The qNEHVI reference point is then `1.1 * normalize_y(nadir)`, using
 the same per-objective minima and maxima as the training targets. The flag
 does not change the discrete search or the final HV evaluation.
 
 - **Upstream normalizes the designs twice.** `mobo/experiment.py` min-max
-  normalizes them, and `MOBOContinuous` normalizes the result again with the
-  raw problem bounds. With bounds other than `[0, 1]`, mapping candidates
-  back twice can send them outside the box, where `Task.predict` clamps them.
-  On RE21 at
-  `N=50`, all 100 submitted solutions were the upper corner `(3, 3, 3, 3)` of
-  the box. On ZDT1 and DTLZ2 the second design transform is the identity.
+  normalizes them with the range of its dataset, the minima `x_min` and
+  maxima `x_max` of the official training and test designs, and
+  `MOBOContinuous` normalizes the result again with the raw problem bounds
+  `L` and `U`. The candidates go back the same two steps, and `Task.predict`
+  clamps them: a solver candidate `z` in `[L, U]` is evaluated as
+  `clip(x_min + (x_max - x_min) * z, L, U)`. The range of the dataset is
+  upstream's own and does not depend on `N` or on the seed; the objectives
+  are normalized with the `N` offline rows.
+  - Where `L >= 1`, the result lies between `x_max` and `U`. On the RE
+    problems that gap is at most 0.1% of the width of the box, so
+    MOBO-Vallina returns one design, the upper corner up to that gap, on
+    RE21, RE23, RE33, RE34 and RE36, whose dimensions all have `L >= 1`. One
+    dimension of RE25 and of RE31 and six of the seven of RE35 are fixed in
+    the same way. On RE21 at `N=50`, all 100 submitted solutions were the
+    upper corner `(3, 3, 3, 3)` (measured with `L` and `U` in the place of
+    `x_min` and `x_max`).
+  - On MO-Portfolio the largest weight of an asset in the dataset is between
+    0.12 and 0.53, while the upper bound is 1, so the candidates stay inside
+    that range: on average 24% of the width of a dimension.
+  - On ZDT1 and DTLZ2 the second design transform is the identity.
 - **Upstream compares a raw reference point with normalized objectives.** The
   qNEHVI reference point is `1.1 * nadir` in raw objective units, while the
   objectives are min-max normalized.
@@ -359,6 +454,34 @@ does not change the discrete search or the final HV evaluation.
   sequence tasks `mobo/experiment.py` unpacks three array dimensions from
   logits that the official tasks return as two-dimensional arrays (checked on
   C-10/MOP1 and Regex).
+- **NASBench201Test goes to the continuous solver.** `MOBOVallina` picks its
+  solver from the task table of `off_moo_bench/task_set.py`. The table lists
+  NASBench201Test, its only `MONASLogits` task, with the continuous tasks;
+  every other MO-NAS task is a sequence task. The default,
+  `mobo.keep_upstream_logits_route: true`, follows the table: qNEHVI on the
+  30 logits of the 6 positions. Upstream's own run stops on this task before
+  the solver starts, in three places: the dataset class rejects a keyword,
+  `experiment.py` unpacks three array dimensions from the two-dimensional
+  logits, and `MOBOContinuous` cannot write the 6 bounds of the task into the
+  30 bounds of the logits. The repairs are choices of this repository: the
+  logits stay one row per design and are normalized by their range in the
+  dataset, and every logit column gets the bounds that upstream's problem has
+  in each of its 6 entries, 0 and 1, so the solver's second normalization is
+  the identity. The candidates are mapped back by the range of the dataset
+  and decoded with upstream's `to_integers`. A check at `N=50` that selected
+  4 solutions took 2.8 minutes on one Apple M1 thread; a run that selects 100
+  was not timed. With `false` the task runs the NSGA-II on the lower
+  confidence bound that the other MO-NAS tasks use.
+- **Final designs.** As upstream, the candidates are evaluated as they are
+  after the clamp (`mobo.keep_upstream_final_designs: true`). The designs of
+  MO-Portfolio are not repaired, so their weights do not sum to one. In a
+  check at `N=50` that selected 4 solutions (offline and optimization seed
+  1), the weights of the four designs summed to 2.3 to 2.8, their risk was
+  0.48 to 0.62 against a nadir of 0.29, and the hypervolume was 0; repaired,
+  the same four candidates scored 3.15. With `false` the designs are
+  repaired, and a decoded NASBench201Test value outside the bounds would be
+  moved into them (none of 2,000 uniformly drawn rows of logits decoded to
+  one).
 
 What the implementation does:
 
@@ -485,7 +608,9 @@ results from earlier runs with pruning or no validation holdout, and the
 earlier runs that searched the dataset envelope. IOM, RoMA and Tri-Mentoring
 carry `+iom_unpruned_90_10_v2`, `+roma_unpruned_90_10_v1` and
 `+trimentoring_unpruned_90_10_v1`; `_v2` separates IOM results from runs whose
-particles did not move. Resume
+particles did not move. MOBO-Vallina carries `+upstream_mobo_v2`, which
+separates its results from runs that mapped the candidates back with the
+problem bounds. Resume
 and summary selection use the current method revision.
 
 Protocol v4 (`off_moo_dl_baselines_official_pool_v4`) changes three things:

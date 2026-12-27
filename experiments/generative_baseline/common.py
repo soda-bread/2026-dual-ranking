@@ -265,7 +265,12 @@ def condition_points(
     return targets
 
 
-def decode_candidates(problem, candidates):
+def decode_candidates(problem, candidates, portfolio=True):
+    """Designs of the generator as the problem takes them.
+
+    ``portfolio=False`` leaves out the repair of MO-Portfolio.
+    """
+
     from src.offline_moo_adapter import repair_offline_moo_decisions
     from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS
 
@@ -273,7 +278,9 @@ def decode_candidates(problem, candidates):
         from src.discrete_benchmark import project_discrete_decisions
 
         return project_discrete_decisions(problem, candidates)
-    return repair_offline_moo_decisions(problem, np.clip(candidates, problem.xl, problem.xu))
+    return repair_offline_moo_decisions(
+        problem, np.clip(candidates, problem.xl, problem.xu), portfolio=portfolio
+    )
 
 
 def evaluate_candidates(problem_name, task, data, candidates, surrogate_y=None):

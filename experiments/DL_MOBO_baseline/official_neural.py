@@ -59,8 +59,9 @@ ICT = "MultipleModels-ICT"
 # Three proxies per objective, which upstream seeds through its own ``utils``
 # module; both trainers need the ``higher`` package.
 PROXY_ENSEMBLE_METHODS = (TRI_MENTORING, ICT)
-# Project switches of the IOM block, see ``apply_updates_after_backward`` and
-# ``track_particle_gradient``.
+# Project switches of the IOM block, see ``run_updates_in_upstream_order``,
+# ``apply_updates_after_backward`` and ``track_particle_gradient``.
+IOM_UPDATE_ORDER_KEY = "keep_upstream_update_order"
 IOM_ACCUMULATION_KEY = "keep_upstream_gradient_accumulation"
 IOM_FIXED_PARTICLES_KEY = "keep_upstream_fixed_particles"
 
@@ -159,14 +160,68 @@ def vector_rank_correlation(trainer_module):
         trainer_module.spearman_correlation = original
 
 
-def apply_updates_after_backward(trainer, accumulate: bool = False) -> None:
-    """Let the IOM trainer finish a training step on torch 1.5 and later.
+def run_updates_in_upstream_order(trainer) -> None:
+    """Let the upstream IOM ``train_step`` run as it is written.
 
-    Upstream's ``train_step`` (main ``64773b5`` included) updates the forward
-    model and then backpropagates the next loss through the graph of the same
-    forward pass.  torch stops there, because the weights that the graph
-    holds have changed.  Here the upstream statements run unchanged and the
-    three updates are applied when the step returns.
+    The step (main ``64773b5`` included) updates the forward model and then
+    backpropagates the next loss through the graph of the same forward pass.
+    Since torch 1.5 an optimizer marks the weights that it changes, and a
+    backward pass stops when its graph holds a marked weight.  Here the three
+    optimizers leave no mark, so the upstream statements run unchanged and in
+    their order, as they did before torch 1.5, when an optimizer wrote its
+    update through ``.data``:
+
+    - the forward model is updated with the gradient of
+      ``mse - mmd_param * d_loss``;
+    - the second backward pass adds to the gradients of the first and runs
+      through the updated weights of the forward model; the representation
+      model is updated with that sum;
+    - the third adds the gradient of ``d_loss``, so the discriminator is
+      updated with ``(1 - 2 * mmd_param)`` times the gradient of its loss.
+    """
+
+    import torch
+
+    def leave_no_mark(optimizer):
+        step = optimizer.step
+        own = [parameter for group in optimizer.param_groups for parameter in group["params"]]
+
+        def run(*args, **kwargs):
+            with contextlib.ExitStack() as stack:
+                for parameter in own:
+                    stack.enter_context(
+                        torch.autograd._unsafe_preserve_version_counter(parameter)
+                    )
+                return step(*args, **kwargs)
+
+        optimizer.step = run
+
+    for optimizer in (trainer.forward_opt, trainer.rep_opt, trainer.discriminator_opt):
+        leave_no_mark(optimizer)
+
+
+def install_iom_updates(trainer, method_config) -> None:
+    """Select how the IOM training step applies its three updates."""
+
+    in_order = bool(method_config.get(IOM_UPDATE_ORDER_KEY, True))
+    accumulate = bool(method_config.get(IOM_ACCUMULATION_KEY, True))
+    if in_order and not accumulate:
+        raise ValueError(
+            f"{IOM_UPDATE_ORDER_KEY}: true runs the upstream statements, in which the "
+            f"gradients add up; set {IOM_ACCUMULATION_KEY}: true with it."
+        )
+    if in_order:
+        run_updates_in_upstream_order(trainer)
+    else:
+        apply_updates_after_backward(trainer, accumulate=accumulate)
+
+
+def apply_updates_after_backward(trainer, accumulate: bool = False) -> None:
+    """Apply the three updates of an IOM training step when the step returns.
+
+    This is the variant of ``run_updates_in_upstream_order`` that keeps
+    torch's check: the upstream statements run unchanged, every backward pass
+    sees the weights of the forward pass, and the updates follow afterwards.
 
     Each optimizer applies the gradient of the loss whose ``backward`` call
     precedes its ``step``: ``mse - mmd_param * d_loss`` for the forward and
@@ -480,11 +535,8 @@ def fit_official_predictor(
                     model=list(model.obj2model.values())[which_obj], config=config
                 )
                 if train_mode == "IOM":
-                    apply_updates_after_backward(
-                        trainer,
-                        accumulate=bool(method_config.get(IOM_ACCUMULATION_KEY, False)),
-                    )
-                    if not method_config.get(IOM_FIXED_PARTICLES_KEY, False):
+                    install_iom_updates(trainer, method_config)
+                    if not method_config.get(IOM_FIXED_PARTICLES_KEY, True):
                         track_particle_gradient(trainer, upstream.multiple_trainer)
                 elif method == ICT:
                     sort_on_run_device(

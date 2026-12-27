@@ -128,20 +128,20 @@ seed.
   of runs that gave the method a rank. `MSEpre` and `MSEsur_real` are ranked
   the same way with the smaller value first, each by its own values.
 
-**Missing runs.** In the upstream script a method without a result on a
-problem in a run has no rank there, the other methods are ranked among
-themselves, and each method's ranks are averaged over the problems it has. A
-failed or unfinished run then changes the Average Rank: the method is not
-charged for the problem it misses (it gets a better average when it would have
-ranked low there), and every method below it moves up one place on that
-problem. The summary therefore ranks a (run, problem) pair only when every
-method that has the metric has a result on it, so all methods are ranked on
-the same pairs and a missing run moves none of them. With complete results
-this is the upstream rank. `cells` and `cells_total` in `average_rank.csv`
-give the pairs that were ranked and all pairs, and a warning reports missing
-results. `--upstream-missing-ranks` ranks every run on the problems it has,
-as the upstream script does. Mean and Std always use every run a method has;
-compare `runs` between the methods.
+**Missing runs.** The summary ranks as the upstream script does: a method
+without a result on a problem in a run has no rank there, the other methods
+are ranked among themselves, and each method's ranks are averaged over the
+problems it has. A failed or unfinished run therefore changes the Average
+Rank: the method is not charged for the problem it misses (it gets a better
+average when it would have ranked low there), and every method below it moves
+up one place on that problem. The same holds for an error metric that a run
+has no finite value of. `cells` and `cells_total` in `average_rank.csv` give
+the (run, problem) pairs that gave a method a rank and all pairs, and a
+warning reports missing results. `--complete-case-ranks` ranks a pair only
+when every method that has the metric has a result on it, so that all methods
+are ranked on the same pairs and a missing run moves none of them. With
+complete results the two rules give the same rank. Mean and Std always use
+every run a method has; compare `runs` between the methods.
 
 **Validity of a metric.** The hypervolume and the errors of the surrogate are
 valid or not each on their own. A run is a success when its three hypervolumes

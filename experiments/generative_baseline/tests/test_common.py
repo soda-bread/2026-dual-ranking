@@ -82,5 +82,22 @@ class CommonTest(unittest.TestCase):
         np.testing.assert_allclose(weights, np.repeat(weights[0], 3))
 
 
+class FinalDesignTest(unittest.TestCase):
+    def test_the_portfolio_repair_can_be_left_out(self):
+        from experiments.generative_baseline.common import decode_candidates
+        from src.opt_problem import build_problem
+
+        problem = build_problem("mo-portfolio")
+        x = 0.01 + 0.5 * np.random.default_rng(0).random((5, problem.n_var))
+        x[0, 0] = 1.5
+        # Upstream evaluates the clipped designs as they are.
+        np.testing.assert_allclose(
+            decode_candidates(problem, x, portfolio=False), np.clip(x, 0.0, 1.0)
+        )
+        repaired = decode_candidates(problem, x)
+        np.testing.assert_allclose(repaired.sum(axis=1), 1.0)
+        self.assertFalse(np.allclose(np.clip(x, 0.0, 1.0).sum(axis=1), 1.0))
+
+
 if __name__ == "__main__":
     unittest.main()

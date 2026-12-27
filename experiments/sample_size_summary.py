@@ -249,7 +249,7 @@ def metric_statistics(successful, metrics):
     return pd.DataFrame.from_records(records, columns=STATISTICS_COLUMNS)
 
 
-def metric_average_ranks(successful, metrics, *, only_complete_cases=True):
+def metric_average_ranks(successful, metrics, *, only_complete_cases=False):
     """Rank of every method: mean and Std over the runs of its average rank.
 
     The methods are ranked on each problem within one run.  The ranks are
@@ -260,11 +260,12 @@ def metric_average_ranks(successful, metrics, *, only_complete_cases=True):
 
     Every metric is ranked by its own values: a run without a finite error
     is missing from the ranks of that error and keeps its hypervolume rank.
-    A problem enters the ranking of a run only when every method that has
-    the metric has a result on it in that run (``only_complete_cases``), so a
-    failed or unfinished run moves no method up or down; ``cells`` of
-    ``cells_total`` (run, problem) pairs were used.  ``False`` ranks every
-    run on the problems it has, as the upstream script does.
+    As in the upstream script, a method without a result on a problem in a
+    run has no rank there and the other methods are ranked among themselves;
+    ``cells`` of ``cells_total`` (run, problem) pairs gave the method a rank.
+    With ``only_complete_cases`` a problem enters the ranking of a run only
+    when every method that has the metric has a result on it in that run, so
+    a failed or unfinished run moves no method up or down.
     """
     from src.off_moo_statistics import average_ranks, task_type
 
@@ -297,7 +298,7 @@ def metric_average_ranks(successful, metrics, *, only_complete_cases=True):
 def summarize(
     input_dir: Path | list[Path], output_dir: Path, *,
     write_plots=True, method_settings=None, diagnostics_only=False,
-    only_complete_cases=True,
+    only_complete_cases=False,
 ):
     paths = result_paths(input_dir)
     if not paths:
@@ -516,10 +517,10 @@ def main(argv=None):
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--config", type=Path, help="method settings for older or exported result CSVs")
     parser.add_argument(
-        "--upstream-missing-ranks", action="store_true",
-        help="rank every run on the problems it has, as the upstream script does; by "
-             "default a (run, problem) pair that not every method has is left out of "
-             "the rank of all methods",
+        "--complete-case-ranks", action="store_true",
+        help="leave a (run, problem) pair that not every method has out of the rank "
+             "of all methods; by default every run is ranked on the problems it has, "
+             "as the upstream script does",
     )
     args = parser.parse_args(argv)
     output_root = Path(__file__).resolve().parents[1] / "output"
@@ -532,7 +533,7 @@ def main(argv=None):
         method_settings = load_config_file(args.config)
     problem, ranks, failed = summarize(
         inputs, output, method_settings=method_settings,
-        only_complete_cases=not args.upstream_missing_ranks,
+        only_complete_cases=args.complete_case_ranks,
     )
     print(f"Wrote {len(problem)} rows of Mean and Std (mean_std.csv), {len(ranks)} "
           f"rows of Rank (average_rank.csv), the protocol inventory, stale and "

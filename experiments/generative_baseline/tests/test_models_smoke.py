@@ -55,6 +55,7 @@ def paretoflow_config(**changes):
         "validation_fraction": 0.25,
         "keep_upstream_selection": False,
         "clip_every_continuous_task": True,
+        "keep_upstream_final_designs": True,
     }
     config.update(changes)
     return config

@@ -117,8 +117,122 @@ class SearchSpaceTests(unittest.TestCase):
         np.testing.assert_allclose(upstream.span, [1.5, 4.0, 1.0])
 
     def test_permutations_are_searched_as_they_are(self):
-        space = official_search_space("bitsp20", SimpleNamespace())
+        space = official_search_space(
+            "bitsp20", SimpleNamespace(), keep_upstream_permutation_inputs=False
+        )
+        self.assertEqual(
+            (space.lower, space.span, space.decode, space.model_inputs),
+            (None, None, None, None),
+        )
+        # The default takes upstream's statistics from the offline designs.
+        with self.assertRaisesRegex(ValueError, "offline designs"):
+            official_search_space("bitsp20", SimpleNamespace())
+
+    def test_permutation_search_scores_the_inputs_of_the_upstream_surrogate_problem(self):
+        import torch
+        from unittest.mock import patch
+
+        from experiments.DL_MOBO_baseline import core
+        from experiments.DL_MOBO_baseline.core import Predictor, Standardizer
+
+        tkwargs = upstream_modules().data.tkwargs
+        tkwargs["device"] = torch.device("cpu")
+        from off_moo_baselines.end2end.surrogate_problem import End2EndSurrogateProblem
+        from off_moo_baselines.multiple_models.surrogate_problem import (
+            MultipleSurrogateProblem,
+        )
+
+        rng = np.random.default_rng(8)
+        cities = 6
+
+        def tours(count):
+            # Tours start at city 0, so the first position is constant.
+            return np.array([
+                np.concatenate(([0], 1 + rng.permutation(cities - 1))) for _ in range(count)
+            ])
+
+        pool, test_pool = tours(40), tours(15)
+        offline, y = pool[:12], rng.random((12, 2))
+        # The statistics of upstream ``DatasetBuilder``: the envelope of the
+        # two pools, and the z-score of the dataset that the method receives.
+        both = np.vstack((pool, test_pool))
+        x_min, x_max = both.min(axis=0), both.max(axis=0)
+        mean = offline.mean(axis=0)
+        deviation = np.sqrt(np.square(offline - mean).mean(axis=0))
+        deviation = np.where(deviation == 0.0, 1.0, deviation)
+
+        def denormalize_x(x, normalization_method):
+            self.assertEqual(normalization_method, "min-max")
+            return x * (x_max - x_min) + x_min
+
+        problem = SimpleNamespace(
+            name="bitsp20", n_var=cities, n_obj=2,
+            xl=np.zeros(cities), xu=np.full(cities, cities - 1.0),
+        )
+        task = SimpleNamespace(
+            problem=problem, x=pool, x_test=test_pool,
+            denormalize_x=denormalize_x, normalize_x=lambda x: (x - mean) / deviation,
+        )
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                torch.manual_seed(0)
+                self.layer = torch.nn.Linear(cities, 2)
+
+            def set_kwargs(self, **kwargs):
+                self.to(**kwargs)
+
+            def forward(self, x):
+                return self.layer(x)
+
+        model = Model()
+        identity = Standardizer(mean=np.zeros(cities), scale=np.ones(cities))
+        predictor = Predictor(
+            models=(model,), x_scaler=identity,
+            y_scaler=Standardizer(mean=np.zeros(2), scale=np.ones(2)),
+            device=torch.device("cpu"), joint=True,
+        )
+
+        def searched_problem(space):
+            captured = {}
+
+            def capture(problem, initial, *args, **kwargs):
+                captured["problem"] = problem
+                return initial, 0
+
+            with patch.object(core, "_run_nsga2", capture):
+                designs, _ = optimize_neural(predictor, task, offline, y, 3, 8, 5, space)
+            # The search itself stays on permutations.
+            self.assertTrue(all(sorted(row) == list(range(cities)) for row in designs))
+            return captured["problem"]
+
+        candidates = tours(9)
+        space = official_search_space("bitsp20", task, x_offline=offline)
         self.assertEqual((space.lower, space.span, space.decode), (None, None, None))
+        ours = searched_problem(space).evaluate(candidates, return_values_of=["F"])
+        for upstream_class in (MultipleSurrogateProblem, End2EndSurrogateProblem):
+            with self.subTest(upstream=upstream_class.__name__):
+                theirs = upstream_class(
+                    n_var=cities, n_obj=2, model=model, task=task
+                ).evaluate(candidates, return_values_of=["F"])
+                np.testing.assert_allclose(ours, theirs, rtol=1e-6)
+        # ((x * (x_max - x_min) + x_min) - mean) / std: the first position is
+        # constant, and the others hold the values 1 to 5.
+        np.testing.assert_array_equal((x_min, x_max), ([0, 1, 1, 1, 1, 1], [0, 5, 5, 5, 5, 5]))
+        np.testing.assert_allclose(
+            space.model_inputs(candidates),
+            (candidates * [0, 4, 4, 4, 4, 4] + [0, 1, 1, 1, 1, 1] - mean) / deviation,
+        )
+        # These are not the inputs that the model was trained on.
+        as_trained = predictor.predict(candidates)
+        self.assertFalse(np.allclose(ours, as_trained, atol=1e-3))
+        plain = official_search_space(
+            "bitsp20", task, x_offline=offline, keep_upstream_permutation_inputs=False
+        )
+        np.testing.assert_allclose(
+            searched_problem(plain).evaluate(candidates, return_values_of=["F"]), as_trained
+        )
 
     def test_logit_tasks_search_the_logits_of_the_designs_inside_the_bounds(self):
         classes = [2, 4]
@@ -136,7 +250,13 @@ class SearchSpaceTests(unittest.TestCase):
             to_integers=dataset.to_integers,
         )
         every_design = np.array([[a, b] for a in range(2) for b in range(4)])
-        space = official_search_space("c10mop1", task, encode_x)
+        # The default decodes with upstream's function.
+        self.assertEqual(
+            official_search_space("c10mop1", task, encode_x).decode, dataset.to_integers
+        )
+        space = official_search_space(
+            "c10mop1", task, encode_x, keep_upstream_to_integers=False
+        )
         logits = encode_x(every_design)
         np.testing.assert_allclose(space.lower, logits.min(axis=0))
         np.testing.assert_allclose(space.lower + space.span, logits.max(axis=0))
@@ -188,7 +308,9 @@ class SearchSpaceTests(unittest.TestCase):
             with patch.object(core, "_run_nsga2", lambda problem, initial, *a, **k: (initial, 0)):
                 return optimize_neural(predictor, task, x, y, 3, 20, seed, space)[0]
 
-        space = official_search_space("in1kmop1", task, encode_x)
+        space = official_search_space(
+            "in1kmop1", task, encode_x, keep_upstream_to_integers=False
+        )
         self.assertTrue(space.fill_with_designs)
         shared = official_initial_population(problem, x, y, 20, 5)
         self.assertEqual(shared.shape, (20, 4))
@@ -198,7 +320,8 @@ class SearchSpaceTests(unittest.TestCase):
         # Upstream's envelope keeps upstream's own fill-up, the lhs rows of
         # the cube, which decode to other designs.
         upstream = official_search_space(
-            "in1kmop1", task, encode_x, keep_upstream_dataset_bounds=True
+            "in1kmop1", task, encode_x,
+            keep_upstream_to_integers=False, keep_upstream_dataset_bounds=True,
         )
         self.assertFalse(upstream.fill_with_designs)
         with_lhs = initial_designs(upstream, 5)
@@ -208,6 +331,70 @@ class SearchSpaceTests(unittest.TestCase):
         self.assertFalse(official_search_space("zdt1", SimpleNamespace(
             problem=SimpleNamespace(xl=np.zeros(2), xu=np.ones(2)),
         )).fill_with_designs)
+
+    def test_final_designs_are_the_ones_that_upstream_evaluates(self):
+        from unittest.mock import patch
+
+        from experiments.DL_MOBO_baseline import core
+        from src.discrete_benchmark import project_discrete_decisions
+        from src.official_initialization import official_initial_population
+        from src.opt_problem import build_problem
+
+        def returned(predictor, task, x, y, space):
+            # The search is skipped: the returned designs are the start.
+            with patch.object(core, "_run_nsga2", lambda problem, initial, *a, **k: (initial, 0)):
+                return optimize_neural(predictor, task, x, y, 3, len(x), 1, space)[0]
+
+        # The first position holds the values 1 to 3, as on IN-1K/MOP1.
+        classes, lower, upper = [3, 3, 2], [1, 0, 0], [3, 2, 1]
+        dataset = _discrete_dataset(classes)
+
+        def encode_x(x):
+            return dataset.to_logits(np.asarray(x, dtype=np.int64)).reshape(len(x), -1)
+
+        problem = SimpleNamespace(
+            name="in1kmop1", n_var=3, n_obj=2,
+            xl=np.array(lower, dtype=float), xu=np.array(upper, dtype=float),
+        )
+        x = np.array([[a, b, c] for a in (1, 2, 3) for b in (0, 1, 2) for c in (0, 1)])
+        y = np.random.default_rng(2).random((len(x), 2))
+        task = SimpleNamespace(
+            problem=problem, dataset=dataset, to_integers=dataset.to_integers,
+            x=x, x_test=x,
+        )
+        predictor = SimpleNamespace(search_rows=None, encode_x=encode_x)
+        upstream = official_search_space("in1kmop1", task, encode_x)
+        self.assertTrue(upstream.upstream_final_designs)
+        start = official_initial_population(problem, x, y, len(x), 1)
+        decoded = np.asarray(dataset.to_integers(encode_x(start).astype(np.float32)))
+        # Upstream's to_integers returns 0 where the designs hold 1 to 3.
+        self.assertTrue(np.any(decoded[:, 0] < 1))
+        np.testing.assert_array_equal(returned(predictor, task, x, y, upstream), decoded)
+        moved = official_search_space(
+            "in1kmop1", task, encode_x, keep_upstream_final_designs=False
+        )
+        self.assertFalse(moved.upstream_final_designs)
+        np.testing.assert_array_equal(
+            returned(predictor, task, x, y, moved),
+            project_discrete_decisions(problem, decoded),
+        )
+
+        # MO-Portfolio: upstream repairs the normalized designs during the
+        # search and evaluates the denormalized ones as they are.
+        portfolio = build_problem("mo-portfolio")
+        x = 0.01 + 0.5 * np.random.default_rng(3).random((8, portfolio.n_var))
+        y = np.random.default_rng(4).random((8, 2))
+        task = SimpleNamespace(problem=portfolio, x=x, x_test=x)
+        predictor = SimpleNamespace(search_rows=None, encode_x=None)
+        kept = returned(predictor, task, x, y, official_search_space("mo-portfolio", task))
+        self.assertEqual(kept.shape, x.shape)
+        self.assertFalse(np.allclose(kept.sum(axis=1), 1.0))
+        distance = np.abs(kept[:, None, :] - x[None, :, :]).max(axis=2).min(axis=1)
+        np.testing.assert_allclose(distance, 0.0, atol=1e-12)
+        repaired = returned(predictor, task, x, y, official_search_space(
+            "mo-portfolio", task, keep_upstream_final_designs=False
+        ))
+        np.testing.assert_allclose(repaired.sum(axis=1), 1.0)
 
     def test_search_stays_in_the_envelope_and_eliminates_duplicates(self):
         from pymoo.core.problem import Problem

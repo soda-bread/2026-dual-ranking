@@ -61,7 +61,8 @@ optimizer:
 
 # NSGA-II search of the DNN baselines.  As upstream, continuous designs
 # and the logits of the MO-NAS and sequence tasks are searched in [0, 1];
-# permutations are searched as they are.
+# permutations are searched as they are.  The three switches are part of the
+# configuration of every DNN baseline on every problem.
 search:
   # false: [0, 1] is the box of the official problem (xl and xu; for logits,
   # the logits of the designs inside xl and xu), as every other method searches.
@@ -69,11 +70,25 @@ search:
   # and test pools, and a short initial population of a logits task is filled
   # with upstream's lhs rows instead of the designs of the other methods.
   keep_upstream_dataset_bounds: false
-  # false: searched logits are decoded position by position.
   # true: as upstream.  Its to_integers reads k - 1 columns per position while
   # to_logits writes k, so it decodes columns of other positions (on C-10/MOP1
   # no design of the official pool survives to_logits followed by to_integers).
-  keep_upstream_to_integers: false
+  # false: searched logits are decoded position by position.
+  keep_upstream_to_integers: true
+  # Permutation tasks.  true: as upstream, whose surrogate problem passes a
+  # searched permutation through denormalize_x (min-max) and normalize_x
+  # (z-score) before the model, although the model is trained on the
+  # permutations as they are.  false: the model receives the permutation.
+  keep_upstream_permutation_inputs: true
+  # true: as upstream, the searched designs are evaluated as they are after
+  # denormalize_x and to_integers.  A decoded value outside the bounds goes to
+  # the oracle (IN-1K/MOP1 to 3 answer with infinite objectives, and such a
+  # row is dropped; IN-1K/MOP7 and 8 return finite objectives).  MO-Portfolio
+  # is repaired during the search on the normalized designs only, so the
+  # weights of a returned design do not sum to one.
+  # false: a decoded value outside the bounds is moved to the nearest allowed
+  # value, and the returned designs of MO-Portfolio are repaired once more.
+  keep_upstream_final_designs: true
 
 # End2End, MultiHead and MultipleModels share the official Vallina settings.
 # MultiHeadModel takes one width and uses it for both shared layers.
@@ -170,11 +185,18 @@ iom:
   hidden_size: [2048, 2048]
   val_ratio: 0.9
   num_solutions: 256
-  # The upstream training step stops on torch 1.5 and later, so its three
-  # updates are applied after its backward passes (see README).  false: each
-  # optimizer applies the gradient of its own loss.  true: the gradients add
-  # up over the backward passes, as .grad does in the upstream statements.
-  keep_upstream_gradient_accumulation: false
+  # The upstream training step updates the forward model and then
+  # backpropagates through the graph of the same forward pass, where torch 1.5
+  # and later stop (see README).
+  # true: the upstream statements run in their order.  The optimizers leave
+  # no mark on the weights, so the later backward passes run through the
+  # weights that the earlier updates changed, as before torch 1.5.
+  # false: the three updates are applied when the step returns.
+  keep_upstream_update_order: true
+  # true: the gradients add up over the backward passes, as .grad does in the
+  # upstream statements.  Required by keep_upstream_update_order: true.
+  # false: each optimizer applies the gradient of its own loss.
+  keep_upstream_gradient_accumulation: true
   # Upstream computes the representation of the particles without gradient
   # tracking, so with entropy_coefficient 0 their gradient is zero and they
   # stay at the best offline rows.  true: the upstream behaviour.  false: the
@@ -269,11 +291,13 @@ mobo:
   # NSGA-II generations on the lower confidence bound of discrete tasks.
   permutation_n_gen: 200
   sequence_n_gen: 200
-  # true: as upstream.  The solver normalizes the already normalized designs a
-  # second time with the problem bounds, and its reference point 1.1 * nadir
-  # stays in raw objective units next to normalized objectives.
-  # false: designs are normalized once and the reference point is expressed in
-  # normalized objective units.
+  # true: as upstream.  The designs are normalized by the range of upstream's
+  # dataset (minimum and maximum of the official training and test designs),
+  # the solver normalizes them a second time with the problem bounds, and its
+  # reference point 1.1 * nadir stays in raw objective units next to
+  # normalized objectives.
+  # false: designs are normalized once, by the problem bounds, and the
+  # reference point is expressed in normalized objective units.
   keep_upstream_normalization: true
   # Kernel of the MO-NAS and sequence tasks.
   # true: as upstream, exp(-lengthscale * differing positions / rows of the
@@ -283,6 +307,18 @@ mobo:
   # false: the differing positions are divided by the number of positions,
   # the formula of the upstream docstring, for every number of rows.
   keep_upstream_categorical_kernel: true
+  # NASBench201Test only.
+  # true: the solver of upstream's task table, which lists this task with the
+  # continuous ones: qNEHVI on the logits of the designs.  Upstream's own run
+  # stops before the solver on this task; README.md lists the repairs.
+  # false: the NSGA-II on the lower confidence bound that every other MO-NAS
+  # task uses.
+  keep_upstream_logits_route: true
+  # true: as upstream, the candidates are evaluated as they are after
+  # denormalize_x (and to_integers on NASBench201Test); MO-Portfolio is not
+  # repaired.  false: the returned designs of MO-Portfolio are repaired, and
+  # decoded values are moved into the bounds.
+  keep_upstream_final_designs: true
 
 output_dir: ../../output
 subset_cache_dir: ../data_subsets

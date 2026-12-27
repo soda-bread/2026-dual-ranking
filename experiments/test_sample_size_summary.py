@@ -121,14 +121,11 @@ class CombinedSummaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             pd.DataFrame(rows).to_csv(root / "results_fixture.csv", index=False)
-            # The ranks of the upstream script, which ranks a run on the
-            # problems it has.  The default leaves a (run, problem) pair that
-            # not every method has out for all methods (test_metric_validity).
+            # The default: the ranks of the upstream script, which ranks a run
+            # on the problems it has (test_metric_validity covers the other rule).
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                problem, ranks, _ = summarize(
-                    root, root / "summary", write_plots=False, only_complete_cases=False,
-                )
+                problem, ranks, _ = summarize(root, root / "summary", write_plots=False)
 
         # Mean and Std: over the runs, with the population standard deviation.
         statistics = problem.loc[problem["metric"] == "HVreal"].set_index(["method", "problem"])

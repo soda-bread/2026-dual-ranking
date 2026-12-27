@@ -151,6 +151,10 @@ paretoflow:
   # is a DTLZ or a SyntheticProblem.  Of the default problems that leaves out
   # MO-Portfolio alone; the RE problems are SyntheticProblems.
   clip_every_continuous_task: true
+  # MO-Portfolio only.  true: as upstream, the returned designs are evaluated
+  # without a repair, so their weights need not sum to one.
+  # false: the returned designs are repaired.
+  keep_upstream_final_designs: true
 
 output_dir: ../../output
 subset_cache_dir: ../data_subsets

@@ -223,7 +223,7 @@ class GroupEmissionTests(unittest.TestCase):
             }
             visited = []
 
-            def optimize(fitted, task, seed):
+            def optimize(fitted, task, seed, **settings):
                 self.assertIs(fitted, predictor)
                 visited.append(seed)
                 if seed == 2 and visited == [1, 2]:

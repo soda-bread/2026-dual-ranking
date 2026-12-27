@@ -256,8 +256,16 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(statistics.loc[("A", "MSEpre"), "runs"], 1)
         self.assertEqual(statistics.loc[("A", "MSEpre"), "mean"], 0.1)
         self.assertEqual(statistics.loc[("B", "MSEpre"), "runs"], 2)
-        self.assertEqual(self._overall(ranks, "MSEpre", "seeds"), {"A": 1, "B": 1})
+        # As in the upstream script, B is ranked alone in the second run and
+        # is first there; A is first in the one run it is ranked in.
+        self.assertEqual(self._overall(ranks, "MSEpre", "seeds"), {"A": 1, "B": 2})
+        self.assertEqual(self._overall(ranks, "MSEpre"), {"A": 1.0, "B": 1.5})
         self.assertTrue(any("1 successful runs have no finite MSEpre" in text for text in messages))
+        # On complete cases the second run enters the error rank of neither.
+        _, complete, _, _ = self._summarize(rows, only_complete_cases=True)
+        self.assertEqual(self._overall(complete, "MSEpre", "seeds"), {"A": 1, "B": 1})
+        self.assertEqual(self._overall(complete, "MSEpre"), {"A": 1.0, "B": 2.0})
+        self.assertEqual(self._overall(complete, "HVreal"), {"A": 1.5, "B": 1.5})
 
     def test_rows_of_a_removed_method_take_no_part(self):
         from experiments.method_registry import ALL_METHOD_SPECS, REMOVED_METHODS
@@ -281,7 +289,7 @@ class SummaryTests(unittest.TestCase):
         ))
         self.assertEqual(stale["method"].tolist(), [removed])
 
-    def test_a_missing_run_moves_no_method_in_the_average_rank(self):
+    def test_a_missing_run_is_ranked_as_upstream_or_on_complete_cases(self):
         # Two runs on two problems.  C is last wherever it has a result and
         # has none on RE21 in the second run.
         hypervolume = {
@@ -301,9 +309,9 @@ class SummaryTests(unittest.TestCase):
             if row["problem"] == "re21":
                 row["objective_max"] = str(nadir.tolist())
 
-        problem, ranks, messages, _ = self._summarize(rows)
-        # The pair (run 2, RE21) is left out for every method: all three are
-        # ranked on the same three pairs.
+        problem, ranks, messages, _ = self._summarize(rows, only_complete_cases=True)
+        # Complete cases: the pair (run 2, RE21) is left out for every method,
+        # so all three are ranked on the same three pairs.
         self.assertEqual(self._overall(ranks, "HVreal", "cells"), {"A": 3, "B": 3, "C": 3})
         self.assertEqual(self._overall(ranks, "HVreal", "cells_total"), {"A": 4, "B": 4, "C": 4})
         self.assertEqual(self._overall(ranks, "HVreal"), {"A": 1.0, "B": 2.0, "C": 3.0})
@@ -313,11 +321,18 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(statistics.loc[("B", "re21"), "runs"], 2)
         self.assertEqual(statistics.loc[("C", "re21"), "runs"], 1)
 
-        # The upstream script ranks run 2 on RE21 among A and B alone: B is
-        # first there and A second, and C is averaged over ZDT1 only.
-        _, upstream, _, _ = self._summarize(rows, only_complete_cases=False)
+        # The default is the rank of the upstream script.  It ranks run 2 on
+        # RE21 among A and B alone: B is first there and A second, and C is
+        # averaged over ZDT1 only.
+        _, upstream, upstream_messages, _ = self._summarize(rows)
         self.assertEqual(self._overall(upstream, "HVreal", "cells"), {"A": 4, "B": 4, "C": 3})
         self.assertEqual(self._overall(upstream, "HVreal"), {"A": 1.25, "B": 1.75, "C": 3.0})
+        self.assertTrue(any(
+            "Results are missing" in text and "each run is ranked on the problems it has" in text
+            for text in upstream_messages
+        ))
+        _, explicit, _, _ = self._summarize(rows, only_complete_cases=False)
+        self.assertEqual(self._overall(explicit, "HVreal"), self._overall(upstream, "HVreal"))
 
 
 if __name__ == "__main__":

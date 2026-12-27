@@ -184,12 +184,16 @@ class OfficialMoboPredictor:
     y_scaler: BoundsScaler
     lower: np.ndarray
     upper: np.ndarray
+    # Turns designs into the variables of the GP, the logits of a logits task.
+    encode: Any = None
 
     @property
     def baseline_x(self):
         return self.solver.X_init
 
     def predict(self, x: np.ndarray) -> np.ndarray:
+        if self.encode is not None:
+            x = self.encode(x)
         scaled = torch.as_tensor(self.x_scaler.transform(_matrix(x, "x")), **tkwargs)
         model = self.solver._get_model(self.solver.X_init, self.solver.Y_init)
         with torch.no_grad():
@@ -207,25 +211,52 @@ def fit_mobo_predictor(
     x_upper: np.ndarray,
     nadir_point: np.ndarray,
     output_size: int,
+    dataset_range: tuple[np.ndarray, np.ndarray] | None = None,
+    task_bounds: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> OfficialMoboPredictor:
+    """Fit the GP of upstream ``MOBOContinuous`` on the offline rows.
+
+    ``x_lower`` and ``x_upper`` bound the variables of the GP, the designs or
+    their logits.  ``dataset_range`` is the pair ``(x_min, x_max)`` of
+    upstream's dataset, the minimum and maximum of its training and test
+    designs.  Upstream's ``experiment.py`` normalizes the designs with it
+    before the solver and maps the candidates back with it afterwards;
+    ``keep_upstream_normalization`` needs it.  ``task_bounds`` is the pair
+    ``(task.xl, task.xu)`` that upstream hands to the solver, when it is not
+    ``(x_lower, x_upper)``.
+    """
+
     tkwargs["device"] = torch.device(device)
     set_seed(model_seed)
     x_train = _matrix(data["X_train"], "X_train")
     y_train = _matrix(data["y_train"], "y_train")
     lower = np.asarray(x_lower, dtype=float).reshape(-1)
     upper = np.asarray(x_upper, dtype=float).reshape(-1)
-    # Upstream normalizes x by the minimum and maximum of its 60,000 training
-    # and test designs, which fill the box; the box itself is used here.
-    x_scaler = BoundsScaler.fit(lower, upper)
     y_scaler = upstream_min_max(y_train)
     nadir = np.asarray(nadir_point, dtype=float).reshape(-1)
     if bool(mobo_config["keep_upstream_normalization"]):
-        # As upstream: the solver normalizes the already normalized designs
-        # again with the problem bounds, and the reference point stays in raw
-        # objective units next to normalized objectives.
-        solver_lower, solver_upper = lower, upper
+        # As upstream: experiment.py normalizes the designs by the range of
+        # the dataset, the solver normalizes them again with the problem
+        # bounds, and the reference point stays in raw objective units next
+        # to normalized objectives.
+        if dataset_range is None:
+            raise ValueError(
+                "keep_upstream_normalization needs the design range of the upstream dataset."
+            )
+        x_min = np.asarray(dataset_range[0], dtype=float).reshape(-1)
+        x_max = np.asarray(dataset_range[1], dtype=float).reshape(-1)
+        if x_min.shape != lower.shape or x_max.shape != upper.shape:
+            raise ValueError("The dataset range and the problem bounds differ in length.")
+        # Upstream divides by ``x_max - x_min`` as it is; a constant column
+        # would give NaN there.
+        x_scaler = BoundsScaler(
+            lower=x_min, span=np.where(x_max > x_min, x_max - x_min, 1.0)
+        )
+        solver_lower, solver_upper = (lower, upper) if task_bounds is None else task_bounds
         reference = 1.1 * nadir
     else:
+        # One normalization, by the box of the problem.
+        x_scaler = BoundsScaler.fit(lower, upper)
         solver_lower, solver_upper = np.zeros_like(lower), np.ones_like(upper)
         reference = 1.1 * y_scaler.transform(nadir)
 
@@ -249,7 +280,8 @@ def fit_mobo_predictor(
 def optimize_mobo(predictor: OfficialMoboPredictor, opt_seed: int) -> np.ndarray:
     set_seed(opt_seed)
     candidates = predictor.solver.run()
-    # experiment.py maps the candidates back with task.denormalize_x, and
-    # Task.predict clamps continuous designs to the problem bounds.
+    # experiment.py maps the candidates back with task.denormalize_x, which
+    # uses the range of the dataset, and Task.predict clamps continuous
+    # designs to the problem bounds.
     raw = predictor.x_scaler.inverse(candidates)
     return np.clip(raw, predictor.lower, predictor.upper)

@@ -84,7 +84,7 @@ class DiscreteMoboTests(unittest.TestCase):
         self.assertTrue(current_protocol_version("End2End-Vallina", "c10mop1").endswith("discrete_benchmark_v3"))
         self.assertEqual(
             current_protocol_version("MOBO-Vallina", "zdt1"),
-            f"{PROTOCOL_VERSION}+upstream_mobo_v1",
+            f"{PROTOCOL_VERSION}+upstream_mobo_v2",
         )
         self.assertEqual(
             current_protocol_version("MultipleModels-COM", "zdt1"),
@@ -309,11 +309,25 @@ class UpstreamCompatibilityTests(unittest.TestCase):
             else:
                 self.assertNotIn(BEST_ROWS_KEY, config[block])
         self.assertEqual(BEST_ROWS_BLOCKS, ("iom", "roma", "ict", "trimentoring"))
-        self.assertIs(config["iom"]["keep_upstream_gradient_accumulation"], False)
+        self.assertIs(config["iom"]["keep_upstream_update_order"], True)
+        self.assertIs(config["iom"]["keep_upstream_gradient_accumulation"], True)
         # The user's decisions of 2026-12-27: these three follow upstream.
         self.assertIs(config["iom"]["keep_upstream_fixed_particles"], True)
         self.assertIs(config["mobo"]["keep_upstream_normalization"], True)
         self.assertIs(config["mobo"]["keep_upstream_categorical_kernel"], True)
+        self.assertIs(config["mobo"]["keep_upstream_logits_route"], True)
+        self.assertIs(config["mobo"]["keep_upstream_final_designs"], True)
+        # The search follows upstream except for the box, which is the
+        # problem's own for every method (user's decisions).
+        from experiments.DL_MOBO_baseline.core import DEFAULT_SEARCH_CONFIG
+
+        self.assertEqual(config["search"], {
+            "keep_upstream_dataset_bounds": False,
+            "keep_upstream_to_integers": True,
+            "keep_upstream_permutation_inputs": True,
+            "keep_upstream_final_designs": True,
+        })
+        self.assertEqual(DEFAULT_SEARCH_CONFIG, config["search"])
         # Selected by name (user's decisions); MOBO-Vallina is in the default run.
         self.assertEqual(
             set(BASELINE_NAMES) - set(config["methods"]),
@@ -962,6 +976,8 @@ class OfficialTrainerTests(unittest.TestCase):
         self.assertEqual(index.device, torch.device("cpu"))
 
     def test_iom_equals_the_upstream_training_calls_with_the_bridges(self):
+        import torch
+
         from experiments.DL_MOBO_baseline.official_neural import (
             apply_updates_after_backward,
             track_particle_gradient,
@@ -969,48 +985,97 @@ class OfficialTrainerTests(unittest.TestCase):
             vector_rank_correlation,
         )
 
-        def late_updates_and_moving_particles(trainer):
-            apply_updates_after_backward(trainer)
+        class DataStepAdam:
+            """Adam that writes its update through ``.data``.
+
+            Optimizers did so before torch 1.5.  ``.data`` shares the storage
+            of a parameter and has a version counter of its own, so the
+            update leaves no mark on the parameter.
+            """
+
+            def __init__(self, optimizer):
+                (group,) = optimizer.param_groups
+                self.parameters = list(group["params"])
+                self.proxies = [parameter.data for parameter in self.parameters]
+                self.optimizer = torch.optim.Adam(self.proxies, **{
+                    key: group[key] for key in ("lr", "betas", "eps", "weight_decay", "amsgrad")
+                })
+
+            def zero_grad(self):
+                for parameter in self.parameters:
+                    parameter.grad = None
+
+            def step(self):
+                for parameter, proxy in zip(self.parameters, self.proxies):
+                    proxy.grad = parameter.grad
+                self.optimizer.step()
+
+        def write_updates_through_data(trainer):
+            for name in ("forward_opt", "rep_opt", "discriminator_opt"):
+                setattr(trainer, name, DataStepAdam(getattr(trainer, name)))
+
+        def in_order_with_moving_particles(trainer):
+            write_updates_through_data(trainer)
             track_particle_gradient(trainer, upstream_modules().multiple_trainer)
+
+        def accumulated_after_the_step(trainer):
+            apply_updates_after_backward(trainer, accumulate=True)
+
+        def reference(prepare):
+            return _reference_models(
+                "IOM", data, config, seed, prepare=prepare, bridge=vector_rank_correlation,
+            )
 
         data, seed = _com_data(rows=50), 3
         config = _trainer_config("iom")
-        # The default run: upstream's particles, which stay on their rows.
+        # The default run: the upstream statements in their order, with their
+        # gradient sums and with particles that stay on their rows.
+        self.assertIs(config["keep_upstream_update_order"], True)
+        self.assertIs(config["keep_upstream_gradient_accumulation"], True)
         self.assertIs(config["keep_upstream_fixed_particles"], True)
-        self.assertIs(config["keep_upstream_gradient_accumulation"], False)
         predictor = self.fit("MultipleModels-IOM", data, config, seed)
         self.assertTrue(all(
             isinstance(model, upstream_modules().multiple_nets.InvariantObjectiveModel)
             for model in predictor.models
         ))
-        self.assert_same_weights(
-            predictor.models,
-            _reference_models(
-                "IOM", data, config, seed,
-                prepare=apply_updates_after_backward, bridge=vector_rank_correlation,
-            ),
-        )
+        self.assert_same_weights(predictor.models, reference(write_updates_through_data))
+        # Without a bridge torch stops the upstream step at its second
+        # backward pass.
+        with self.assertRaisesRegex(RuntimeError, "modified by an inplace operation"):
+            reference(None)
+
         # Each switch selects between upstream's statement and its bridge.
-        moving_particles = self.fit(
-            "MultipleModels-IOM", data,
-            dict(config, keep_upstream_fixed_particles=False), seed,
-        )
-        self.assert_same_weights(
-            moving_particles.models,
-            _reference_models(
-                "IOM", data, config, seed,
-                prepare=late_updates_and_moving_particles, bridge=vector_rank_correlation,
+        variants = {
+            "moving particles": (
+                dict(config, keep_upstream_fixed_particles=False),
+                in_order_with_moving_particles,
             ),
-        )
-        accumulated = self.fit(
-            "MultipleModels-IOM", data,
-            dict(config, keep_upstream_gradient_accumulation=True), seed,
-        )
-        for other in (moving_particles, accumulated):
-            self.assertFalse(all(
-                np.array_equal(a.numpy(), b.numpy())
-                for a, b in zip(_weights(predictor.models[0]), _weights(other.models[0]))
-            ))
+            "updates after the step": (
+                dict(config, keep_upstream_update_order=False),
+                accumulated_after_the_step,
+            ),
+            "own gradients after the step": (
+                dict(
+                    config, keep_upstream_update_order=False,
+                    keep_upstream_gradient_accumulation=False,
+                ),
+                apply_updates_after_backward,
+            ),
+        }
+        for name, (settings, prepare) in variants.items():
+            with self.subTest(variant=name):
+                other = self.fit("MultipleModels-IOM", data, settings, seed)
+                self.assert_same_weights(other.models, reference(prepare))
+                self.assertFalse(all(
+                    np.array_equal(a.numpy(), b.numpy())
+                    for a, b in zip(_weights(predictor.models[0]), _weights(other.models[0]))
+                ))
+        # The upstream order cannot be combined with separate gradients.
+        with self.assertRaisesRegex(ValueError, "keep_upstream_gradient_accumulation"):
+            self.fit(
+                "MultipleModels-IOM", data,
+                dict(config, keep_upstream_gradient_accumulation=False), seed,
+            )
 
     def test_iom_particles_follow_the_gradient_of_the_predicted_score(self):
         import torch
@@ -1181,32 +1246,52 @@ class OfficialMoboTests(unittest.TestCase):
 
         rng = np.random.default_rng(0)
         lower, upper, nadir = np.ones(3), np.full(3, 3.0), np.array([3.0, 9.0])
-        x = lower + rng.random((12, 3)) * (upper - lower)
+        # The range of the dataset is narrower than the box in the last column.
+        x_min, x_max = lower.copy(), np.array([3.0, 3.0, 1.5])
+        x = x_min + rng.random((12, 3)) * (x_max - x_min)
         y = np.column_stack((x[:, 0], 4.0 - x[:, 0] + x[:, 1:].sum(axis=1)))
         data = {"X_train": x, "y_train": y}
         settings = {"train_gp_data_size": 8, "permutation_n_gen": 200, "sequence_n_gen": 200}
 
-        def fitted(keep):
+        def fitted(keep, dataset_range=None):
             return official_mobo.fit_mobo_predictor(
                 data, {**settings, "keep_upstream_normalization": keep},
-                1, "cpu", lower, upper, nadir, 2,
+                1, "cpu", lower, upper, nadir, 2, dataset_range=dataset_range,
             )
 
-        upstream = fitted(True)
+        upstream = fitted(True, (x_min, x_max))
         self.assertEqual(len(upstream.baseline_x), 8)
-        # Designs in [0, 1] and objectives in [0, 1], negated for maximization.
-        self.assertTrue(float(upstream.solver.X_init.min()) >= 0.0)
-        self.assertTrue(float(upstream.solver.X_init.max()) <= 1.0)
+        # experiment.py: the designs are normalized by the range of the
+        # dataset, so mapping them back by that range gives offline rows.
+        normalized = upstream.solver.X_init.cpu().numpy()
+        self.assertTrue(np.all((normalized >= 0.0) & (normalized <= 1.0)))
+        back = x_min + (x_max - x_min) * normalized
+        distance = np.abs(back[:, None, :] - x[None, :, :]).max(axis=2).min(axis=1)
+        np.testing.assert_allclose(distance, 0.0, atol=1e-5)
+        # Objectives in [0, 1], negated for maximization.
         self.assertTrue(float(upstream.solver.Y_init.min()) >= -1.0)
         self.assertTrue(float(upstream.solver.Y_init.max()) <= 0.0)
         # Upstream: bounds of the raw problem and the raw reference point.
         np.testing.assert_allclose(upstream.solver.bounds.numpy(), [lower, upper])
         np.testing.assert_allclose(upstream.solver.ref_point.numpy(), -1.1 * nadir, rtol=1e-6)
+        # The solver returns candidates inside the problem bounds, and
+        # experiment.py maps them back by the range of the dataset.
+        solved = np.array([[1.0, 2.0, 1.0], [3.0, 1.5, 1.2]])
+        upstream.solver.run = lambda: solved
+        np.testing.assert_allclose(
+            official_mobo.optimize_mobo(upstream, 5),
+            np.clip(x_min + (x_max - x_min) * solved, lower, upper),
+        )
+        del upstream.solver.run
         candidates = official_mobo.optimize_mobo(upstream, 5)
         self.assertEqual(candidates.shape, (2, 3))
-        # The second normalization sends every candidate above the box, and
-        # the clamp of Task.predict returns the upper corner.
-        np.testing.assert_allclose(candidates, np.tile(upper, (2, 1)))
+        # The second normalization sends the first two columns above the box,
+        # and the clamp of Task.predict returns the upper bound there.  The
+        # last column stays inside the range of the dataset, [1.5, 2.5].
+        np.testing.assert_allclose(candidates[:, :2], np.tile(upper[:2], (2, 1)))
+        self.assertTrue(np.all((candidates[:, 2] >= 1.5) & (candidates[:, 2] <= 2.5)))
+        with self.assertRaisesRegex(ValueError, "design range of the upstream dataset"):
+            fitted(True)
 
         repaired = fitted(False)
         np.testing.assert_allclose(repaired.solver.bounds.numpy(), [np.zeros(3), np.ones(3)])
@@ -1220,6 +1305,122 @@ class OfficialMoboTests(unittest.TestCase):
 
         rows = get_N_nondominated_index(y, 8)
         np.testing.assert_allclose(repaired.predict(x[rows]), y[rows], atol=0.3)
+
+    def test_nasbench201test_runs_the_continuous_solver_on_logits(self):
+        from experiments.DL_MOBO_baseline import core
+        from experiments.DL_MOBO_baseline.test_search_space import _discrete_dataset
+
+        # The helper also puts upstream on the import path.
+        dataset = _discrete_dataset([3, 3, 3])
+        from off_moo_bench.task_set import CONTINUOUSTASKS, MONASLogits, SEQUENCETASKS
+
+        # Upstream's task table lists the logits task with the continuous ones.
+        self.assertEqual(MONASLogits, ["NASBench201Test-Exact-v0"])
+        self.assertIn(MONASLogits[0], CONTINUOUSTASKS)
+        self.assertNotIn(MONASLogits[0], SEQUENCETASKS)
+        settings = {
+            "train_gp_data_size": 8, "permutation_n_gen": 200, "sequence_n_gen": 200,
+            "keep_upstream_normalization": True, "keep_upstream_categorical_kernel": True,
+            "keep_upstream_logits_route": True, "keep_upstream_final_designs": True,
+        }
+        core.check_mobo_config(settings)
+        self.assertTrue(core.mobo_searches_logits("nasbench201test", settings))
+        self.assertFalse(core.mobo_searches_logits("c10mop1", settings))
+        self.assertFalse(core.mobo_searches_logits(
+            "nasbench201test", {**settings, "keep_upstream_logits_route": False}
+        ))
+
+        every = np.array([[a, b, c] for a in range(3) for b in range(3) for c in range(3)])
+        pool = every[np.random.default_rng(3).permutation(len(every))]
+        task = SimpleNamespace(
+            problem=SimpleNamespace(
+                name="nasbench201test", n_var=3, xl=np.zeros(3), xu=np.full(3, 2.0)
+            ),
+            x=pool[:15], x_test=pool[15:],
+            to_logits=dataset.to_logits, to_integers=dataset.to_integers,
+            nadir_point=np.array([2.0, 6.0]),
+        )
+        x = pool[:12]
+        y = np.column_stack((x[:, 0], 6.0 - x.sum(axis=1))).astype(float)
+        encode_x = core.logits_encoder(task)
+        width = encode_x(x).shape[1]
+        self.assertEqual(width, 9)
+        predictor = core.fit_mobo_predictor(
+            {"X_train": x, "y_train": y}, settings, 1, "cpu", task, 3, encode_x=encode_x
+        )
+        # The GP sees the logits, normalized by their range in the dataset.
+        x_min, x_max = core.dataset_bounds(task, encode_x)
+        normalized = predictor.solver.X_init.cpu().numpy()
+        self.assertEqual(normalized.shape, (8, width))
+        self.assertTrue(np.all((normalized >= 0.0) & (normalized <= 1.0)))
+        back = x_min + (x_max - x_min) * normalized
+        distance = np.abs(back[:, None, :] - encode_x(x)[None, :, :]).max(axis=2).min(axis=1)
+        np.testing.assert_allclose(distance, 0.0, atol=1e-5)
+        # Every logit column has the bounds of upstream's problem, 0 and 1.
+        np.testing.assert_allclose(
+            predictor.solver.bounds.numpy(), [np.zeros(width), np.ones(width)]
+        )
+        np.testing.assert_allclose(
+            predictor.solver.ref_point.numpy(), -1.1 * task.nadir_point, rtol=1e-6
+        )
+        # Predictions take designs, not logits.
+        self.assertEqual(predictor.predict(x).shape, (12, 2))
+        # experiment.py: the candidates go back by the range of the dataset
+        # and then through to_integers.
+        solved = np.random.default_rng(4).random((5, width))
+        predictor.solver.run = lambda: solved
+        candidates, evaluations = core.optimize_mobo(predictor, task, 5)
+        logits = (x_min + (x_max - x_min) * solved).astype(np.float32)
+        np.testing.assert_array_equal(candidates, np.asarray(dataset.to_integers(logits)))
+        self.assertTrue(np.isnan(evaluations))
+        del predictor.solver.run
+        candidates, _ = core.optimize_mobo(predictor, task, 5)
+        self.assertEqual(candidates.shape, (3, 3))
+        self.assertTrue(np.all((candidates >= 0) & (candidates <= 2)))
+        np.testing.assert_array_equal(candidates, np.rint(candidates))
+
+    def test_final_designs_are_the_ones_that_upstream_evaluates(self):
+        from experiments.DL_MOBO_baseline import core, official_mobo
+        from src.discrete_benchmark import DiscreteBenchmarkProblem, oracle_judges_bounds
+        from src.opt_problem import build_problem
+
+        # MO-Portfolio: experiment.py evaluates the clamped candidates.
+        portfolio = build_problem("mo-portfolio")
+        width = portfolio.n_var
+        solved = 0.01 + 0.5 * np.random.default_rng(5).random((4, width))
+        predictor = official_mobo.OfficialMoboPredictor(
+            solver=SimpleNamespace(run=lambda: solved),
+            x_scaler=core.BoundsScaler(lower=np.zeros(width), span=np.ones(width)),
+            y_scaler=None, lower=np.zeros(width), upper=np.ones(width),
+        )
+        task = SimpleNamespace(problem=portfolio)
+        np.testing.assert_allclose(core.optimize_mobo(predictor, task, 1)[0], solved)
+        repaired = core.optimize_mobo(predictor, task, 1, keep_upstream_final_designs=False)[0]
+        np.testing.assert_allclose(repaired.sum(axis=1), 1.0)
+        self.assertFalse(np.allclose(solved.sum(axis=1), 1.0))
+
+        # An architecture outside the bounds reaches the oracle only inside
+        # oracle_judges_bounds; elsewhere it stays an error.
+        problem = object.__new__(DiscreteBenchmarkProblem)
+        problem.name, problem.n_var = "in1kmop1", 2
+        problem.xl, problem.xu = np.array([1.0, 0.0]), np.array([3.0, 2.0])
+        problem._evaluate_architectures = lambda x: np.where(
+            (x < problem.xl).any(axis=1, keepdims=True), np.inf, 1.0
+        ) * np.ones((len(x), 2))
+        designs = np.array([[1, 0], [0, 2]])
+        with self.assertRaisesRegex(ValueError, "Out-of-bounds"):
+            problem._evaluate(designs, {})
+        out = {}
+        with oracle_judges_bounds(problem):
+            problem._evaluate(designs, out)
+        np.testing.assert_array_equal(np.isfinite(out["F"]).all(axis=1), [True, False])
+        self.assertFalse(problem.oracle_judges_bounds)
+        with self.assertRaisesRegex(ValueError, "Out-of-bounds"):
+            problem._evaluate(designs, {})
+        # A permutation or sequence task keeps the check.
+        problem.name = "bitsp20"
+        with oracle_judges_bounds(problem), self.assertRaisesRegex(ValueError, "Out-of-bounds"):
+            problem._evaluate(designs, {})
 
     def test_discrete_models_use_the_upstream_rows_and_objective_scale(self):
         import torch
