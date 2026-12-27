@@ -150,11 +150,6 @@ class Survival_dr(Survival):
         )
 
 
-# Compatibility for notebooks and external scripts written before the public
-# method-category name was shortened from ``dual-ranking`` to ``dr``.
-Survival_dual_ranking = Survival_dr
-
-
 class Survival_eb_shrinkage(Survival):
     """Three-regime empirical-Bayes dual-view survival (``ebu_dr``)."""
 

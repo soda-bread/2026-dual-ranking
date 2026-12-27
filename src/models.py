@@ -129,7 +129,8 @@ def _require_gpy():
     except ImportError as err:
         raise ImportError(
             "GPy is required for GPR_RBF/GPR_Matern. "
-            "Install it only for GPR notebooks, then restart the runtime before continuing."
+            "Install the repository environment with "
+            "`python3.11 scripts/setup_environment.py`."
         ) from err
     return GPy
 
