@@ -27,6 +27,7 @@ import numpy as np
 import yaml
 
 from experiments.DL_MOBO_baseline import BASELINE_NAMES, PROTOCOL_VERSION, VALLINA_NAMES
+from experiments.shared_settings import apply_shared_settings
 from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS, canonical_problem_name
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -187,7 +188,11 @@ TRAINER_METHODS = {
 BEST_ROWS_BLOCKS = ("iom", "roma", "ict", "trimentoring")
 # Keys of upstream ``configs/algorithm/MOBO-Vallina.yaml``.
 MOBO_ALGORITHM_KEYS = ("train_gp_data_size", "permutation_n_gen", "sequence_n_gen")
+# Generations of the NSGA-II of discrete MOBO.  None: those of the run.
+MOBO_GENERATION_KEYS = ("permutation_n_gen", "sequence_n_gen")
 MOBO_LOGITS_ROUTE_KEY = "keep_upstream_logits_route"
+# Decoding of the logits that MOBO-Vallina searches on NASBench201Test.
+MOBO_TO_INTEGERS_KEY = "keep_upstream_to_integers"
 # In the ``search`` block of the DNN baselines and in the ``mobo`` block.
 FINAL_DESIGNS_KEY = "keep_upstream_final_designs"
 # Revisions of the methods; a change invalidates the saved rows of a method.
@@ -205,10 +210,10 @@ METHOD_REVISIONS = {
     "MOBO-Vallina": "upstream_mobo_v2",
 }
 DEFAULT_SEARCH_CONFIG = {
-    "keep_upstream_to_integers": True,
+    "keep_upstream_to_integers": False,
     "keep_upstream_dataset_bounds": False,
-    "keep_upstream_permutation_inputs": True,
-    FINAL_DESIGNS_KEY: True,
+    "keep_upstream_permutation_inputs": False,
+    FINAL_DESIGNS_KEY: False,
 }
 
 
@@ -365,9 +370,17 @@ def ensure_import_paths() -> None:
     suppress_offline_moo_optional_warnings()
 
 
-def load_config(path: Path) -> dict[str, Any]:
+def load_config(path: Path, shared_path: Path | None = None) -> dict[str, Any]:
+    """Read the settings of the methods and add those of the experiment.
+
+    The problems, sample sizes, seeds, search budget and output folders are
+    shared by every method.  They come from ``shared_path``, by default
+    ``experiments/config_official_pool.yaml``, and may not be repeated here.
+    """
+
     with Path(path).open("r", encoding="utf-8") as handle:
         config = yaml.safe_load(handle) or {}
+    apply_shared_settings(config, Path(path), shared_path)
     missing = [name for name in ("methods", "problems") if not config.get(name)]
     if missing:
         raise ValueError(f"Configuration is missing non-empty keys: {missing}.")
@@ -425,12 +438,17 @@ def check_mobo_config(mobo: dict[str, Any]) -> None:
         "keep_upstream_normalization",
         "keep_upstream_categorical_kernel",
         MOBO_LOGITS_ROUTE_KEY,
+        MOBO_TO_INTEGERS_KEY,
         FINAL_DESIGNS_KEY,
     )
     missing = [key for key in required if key not in mobo]
     if missing:
         raise ValueError(f"MOBO configuration is missing keys: {missing}.")
-    invalid = [key for key in MOBO_ALGORITHM_KEYS if int(mobo[key]) < 1]
+    invalid = [
+        key for key in MOBO_ALGORITHM_KEYS
+        if not (key in MOBO_GENERATION_KEYS and mobo[key] is None)
+        and int(mobo[key]) < 1
+    ]
     if invalid:
         raise ValueError(f"MOBO settings must be positive: {invalid}.")
 
@@ -655,10 +673,10 @@ def official_search_space(
     encode_x: Callable[[np.ndarray], np.ndarray] | None = None,
     *,
     x_offline: np.ndarray | None = None,
-    keep_upstream_to_integers: bool = True,
+    keep_upstream_to_integers: bool = False,
     keep_upstream_dataset_bounds: bool = False,
-    keep_upstream_permutation_inputs: bool = True,
-    keep_upstream_final_designs: bool = True,
+    keep_upstream_permutation_inputs: bool = False,
+    keep_upstream_final_designs: bool = False,
 ) -> SearchSpace:
     """Return the NSGA-II search space of the neural baselines.
 
@@ -667,17 +685,18 @@ def official_search_space(
     Upstream maps it to the min-max envelope of its dataset instead;
     ``keep_upstream_dataset_bounds`` selects that envelope.
 
-    Searched logits are decoded by upstream's ``to_integers``
-    (``keep_upstream_to_integers``) or position by position
-    (``aligned_to_integers``).  On a permutation task the model receives the
-    inputs of upstream's surrogate problem (``keep_upstream_permutation_inputs``,
-    which needs the offline designs ``x_offline``) or the permutation itself.
+    Searched logits are decoded position by position
+    (``aligned_to_integers``); ``keep_upstream_to_integers`` selects upstream's
+    ``to_integers``.  On a permutation task the model receives the permutation,
+    as it was trained; ``keep_upstream_permutation_inputs`` gives it the inputs
+    of upstream's surrogate problem, which needs the offline designs
+    ``x_offline`` and reads the design range of upstream's whole dataset.
 
-    Upstream evaluates the searched designs as they are after ``denormalize_x``
-    and ``to_integers`` (``keep_upstream_final_designs``).  Without it a
-    decoded value outside the bounds is moved to the nearest allowed value,
-    and the designs of MO-Portfolio are repaired once more in raw units, which
-    makes their weights sum to one.
+    The returned designs follow the rule of every method: a decoded value
+    outside the bounds is moved to the nearest allowed value, and the designs
+    of MO-Portfolio are repaired in raw units, so that their weights sum to
+    one.  ``keep_upstream_final_designs`` returns them as upstream evaluates
+    them, after ``denormalize_x`` and ``to_integers`` and without either step.
     """
 
     from src.discrete_benchmark import PERMUTATION_ASSETS
@@ -1032,13 +1051,20 @@ def _optimize_surrogate_nsga2(predict, true_problem, initial, n_gen, opt_seed):
     return np.asarray(candidates, dtype=float), evaluations
 
 
-def discrete_mobo_generations(problem_name: str, mobo_config: dict[str, Any]) -> int:
-    """Generations of the NSGA-II that upstream MOBO runs on a discrete task."""
+def discrete_mobo_generations(
+    problem_name: str, mobo_config: dict[str, Any], n_gen: int
+) -> int:
+    """Generations of the NSGA-II that MOBO runs on a discrete task.
+
+    ``n_gen``, the generations of every NSGA-II of the run, unless the
+    configuration gives a number of its own (upstream: 200).
+    """
 
     from src.discrete_benchmark import PERMUTATION_ASSETS
 
     key = "permutation_n_gen" if problem_name in PERMUTATION_ASSETS else "sequence_n_gen"
-    return int(mobo_config[key])
+    configured = mobo_config.get(key)
+    return int(n_gen if configured is None else configured)
 
 
 def _optimize_discrete_mobo(predictor, problem, pop_size, n_gen, opt_seed):
@@ -1050,13 +1076,18 @@ def _optimize_discrete_mobo(predictor, problem, pop_size, n_gen, opt_seed):
     )
 
 
-def optimize_mobo(predictor, task, opt_seed: int, keep_upstream_final_designs=True):
+def optimize_mobo(
+    predictor, task, opt_seed: int, keep_upstream_final_designs=False,
+    keep_upstream_to_integers=False,
+):
     """One run of upstream ``MOBOContinuous`` for one optimization seed.
 
-    On a logits task the candidates are logits, and ``experiment.py`` turns
-    them into designs with ``task.to_integers``.  Upstream evaluates the
-    designs as they are then; without ``keep_upstream_final_designs`` decoded
-    values are moved into the bounds and MO-Portfolio is repaired.
+    On a logits task the candidates are logits.  They are decoded position by
+    position (``aligned_to_integers``); ``keep_upstream_to_integers`` calls
+    ``task.to_integers`` as upstream's ``experiment.py`` does.  The returned
+    designs follow the rule of every method: decoded values lie inside the
+    bounds and MO-Portfolio is repaired.  ``keep_upstream_final_designs``
+    returns them as upstream evaluates them, without either step.
     """
 
     from experiments.DL_MOBO_baseline import official_mobo
@@ -1064,7 +1095,13 @@ def optimize_mobo(predictor, task, opt_seed: int, keep_upstream_final_designs=Tr
 
     candidates = official_mobo.optimize_mobo(predictor, opt_seed)
     if predictor.encode is not None:
-        candidates = np.asarray(task.to_integers(candidates.astype(np.float32)))
+        logits = candidates.astype(np.float32)
+        if keep_upstream_to_integers:
+            candidates = np.asarray(task.to_integers(logits))
+        else:
+            candidates = aligned_to_integers(
+                task.dataset, logits, task.problem.xl, task.problem.xu
+            )
         if not keep_upstream_final_designs:
             from src.discrete_benchmark import project_discrete_decisions
 
@@ -1333,7 +1370,7 @@ def run_group(
     logits_mobo = method == "MOBO-Vallina" and mobo_searches_logits(problem, mobo_config)
     upstream_final_designs = bool(
         (mobo_config if method == "MOBO-Vallina" else search_config).get(
-            FINAL_DESIGNS_KEY, True
+            FINAL_DESIGNS_KEY, False
         )
     )
     device = resolve_device(device_name)
@@ -1437,7 +1474,7 @@ def run_group(
         optimization_started = time.perf_counter()
         try:
             if method == "MOBO-Vallina" and discrete and not logits_mobo:
-                generation_count = discrete_mobo_generations(problem, mobo_config)
+                generation_count = discrete_mobo_generations(problem, mobo_config, n_gen)
                 candidates, evaluation_count = _optimize_discrete_mobo(
                     predictor, task.problem, pop_size, generation_count, opt_seed,
                 )
@@ -1445,6 +1482,9 @@ def run_group(
                 candidates, evaluation_count = optimize_mobo(
                     predictor, task, opt_seed,
                     keep_upstream_final_designs=upstream_final_designs,
+                    keep_upstream_to_integers=bool(
+                        mobo_config.get(MOBO_TO_INTEGERS_KEY, False)
+                    ),
                 )
                 generation_count = 1
             else:

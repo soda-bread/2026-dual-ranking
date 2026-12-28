@@ -21,6 +21,7 @@ from experiments.DL_MOBO_baseline.core import (
     TRAINER_METHODS,
     VALLINA_ALGORITHM_KEYS,
     MOBO_ALGORITHM_KEYS,
+    MOBO_GENERATION_KEYS,
     OFFLINE_MOO_ROOT,
     BoundsScaler,
     PROTOCOL_VERSION,
@@ -285,6 +286,12 @@ class UpstreamCompatibilityTests(unittest.TestCase):
             if block == "mobo":
                 # Read by experiment.py only; MOBO does not prune its data.
                 self.assertIs(upstream.pop("data_pruning"), False)
+                # Upstream runs 200 generations on a discrete task.  Here
+                # the search has the generations of every NSGA-II of the
+                # run (the user's decision of 2026-12-28).
+                for key in MOBO_GENERATION_KEYS:
+                    self.assertEqual(upstream[key], 200)
+                    upstream[key] = None
             elif block in trainer_blocks:
                 # Upstream keeps the best 20 % of the rows for these trainers.
                 self.assertEqual(
@@ -311,21 +318,26 @@ class UpstreamCompatibilityTests(unittest.TestCase):
         self.assertEqual(BEST_ROWS_BLOCKS, ("iom", "roma", "ict", "trimentoring"))
         self.assertIs(config["iom"]["keep_upstream_update_order"], True)
         self.assertIs(config["iom"]["keep_upstream_gradient_accumulation"], True)
-        # The user's decisions of 2026-12-27: these three follow upstream.
+        # The user's decisions of 2026-12-27.  The algorithms keep upstream's
+        # design: the IOM particles, the kernel and the solver of each task.
         self.assertIs(config["iom"]["keep_upstream_fixed_particles"], True)
-        self.assertIs(config["mobo"]["keep_upstream_normalization"], True)
         self.assertIs(config["mobo"]["keep_upstream_categorical_kernel"], True)
         self.assertIs(config["mobo"]["keep_upstream_logits_route"], True)
-        self.assertIs(config["mobo"]["keep_upstream_final_designs"], True)
-        # The search follows upstream except for the box, which is the
-        # problem's own for every method (user's decisions).
+        # Decoding, coordinate transforms and the returned designs are
+        # corrected: one normalization by the problem bounds, logits decoded
+        # position by position, and the repair of every method.
+        self.assertIs(config["mobo"]["keep_upstream_normalization"], False)
+        self.assertIs(config["mobo"]["keep_upstream_to_integers"], False)
+        self.assertIs(config["mobo"]["keep_upstream_final_designs"], False)
+        # The search uses the box of the problem, gives the model the
+        # permutation it was trained on and reads nothing outside the N rows.
         from experiments.DL_MOBO_baseline.core import DEFAULT_SEARCH_CONFIG
 
         self.assertEqual(config["search"], {
             "keep_upstream_dataset_bounds": False,
-            "keep_upstream_to_integers": True,
-            "keep_upstream_permutation_inputs": True,
-            "keep_upstream_final_designs": True,
+            "keep_upstream_to_integers": False,
+            "keep_upstream_permutation_inputs": False,
+            "keep_upstream_final_designs": False,
         })
         self.assertEqual(DEFAULT_SEARCH_CONFIG, config["search"])
         # Selected by name (user's decisions); MOBO-Vallina is in the default run.
@@ -1232,6 +1244,30 @@ class OfficialTrainerTests(unittest.TestCase):
 
 
 class OfficialMoboTests(unittest.TestCase):
+    def test_discrete_search_has_the_generations_of_the_run(self):
+        from experiments.DL_MOBO_baseline import core
+        from src.discrete_benchmark import PERMUTATION_ASSETS
+
+        config = load_config(Path(__file__).with_name("config.yaml"))
+        permutation = next(iter(PERMUTATION_ASSETS))
+        for problem in (permutation, "c10mop1"):
+            self.assertEqual(
+                core.discrete_mobo_generations(
+                    problem, config["mobo"], config["optimizer"]["n_gen"]
+                ),
+                100,
+            )
+            self.assertEqual(core.discrete_mobo_generations(problem, config["mobo"], 7), 7)
+        # A number in the configuration is kept; upstream's is 200.
+        upstream = {**config["mobo"], "permutation_n_gen": 200, "sequence_n_gen": 150}
+        core.check_mobo_config(upstream)
+        self.assertEqual(core.discrete_mobo_generations(permutation, upstream, 100), 200)
+        self.assertEqual(core.discrete_mobo_generations("c10mop1", upstream, 100), 150)
+        with self.assertRaisesRegex(ValueError, "must be positive"):
+            core.check_mobo_config({**config["mobo"], "sequence_n_gen": 0})
+        with self.assertRaisesRegex(ValueError, "must be positive"):
+            core.check_mobo_config({**config["mobo"], "train_gp_data_size": 0})
+
     def test_continuous_solver_is_the_upstream_class(self):
         from experiments.DL_MOBO_baseline import official_mobo
 
@@ -1322,6 +1358,7 @@ class OfficialMoboTests(unittest.TestCase):
             "train_gp_data_size": 8, "permutation_n_gen": 200, "sequence_n_gen": 200,
             "keep_upstream_normalization": True, "keep_upstream_categorical_kernel": True,
             "keep_upstream_logits_route": True, "keep_upstream_final_designs": True,
+            "keep_upstream_to_integers": True,
         }
         core.check_mobo_config(settings)
         self.assertTrue(core.mobo_searches_logits("nasbench201test", settings))
@@ -1336,7 +1373,7 @@ class OfficialMoboTests(unittest.TestCase):
             problem=SimpleNamespace(
                 name="nasbench201test", n_var=3, xl=np.zeros(3), xu=np.full(3, 2.0)
             ),
-            x=pool[:15], x_test=pool[15:],
+            x=pool[:15], x_test=pool[15:], dataset=dataset,
             to_logits=dataset.to_logits, to_integers=dataset.to_integers,
             nadir_point=np.array([2.0, 6.0]),
         )
@@ -1365,26 +1402,36 @@ class OfficialMoboTests(unittest.TestCase):
         )
         # Predictions take designs, not logits.
         self.assertEqual(predictor.predict(x).shape, (12, 2))
-        # experiment.py: the candidates go back by the range of the dataset
-        # and then through to_integers.
+        # The candidates go back by the range of the dataset and are decoded
+        # position by position, as the DNN baselines decode.
         solved = np.random.default_rng(4).random((5, width))
         predictor.solver.run = lambda: solved
         candidates, evaluations = core.optimize_mobo(predictor, task, 5)
         logits = (x_min + (x_max - x_min) * solved).astype(np.float32)
-        np.testing.assert_array_equal(candidates, np.asarray(dataset.to_integers(logits)))
+        np.testing.assert_array_equal(
+            candidates,
+            core.aligned_to_integers(dataset, logits, task.problem.xl, task.problem.xu),
+        )
         self.assertTrue(np.isnan(evaluations))
+        # experiment.py: through to_integers, evaluated as they are.
+        upstream, _ = core.optimize_mobo(
+            predictor, task, 5,
+            keep_upstream_final_designs=True, keep_upstream_to_integers=True,
+        )
+        np.testing.assert_array_equal(upstream, np.asarray(dataset.to_integers(logits)))
+        self.assertFalse(np.array_equal(upstream, candidates))
         del predictor.solver.run
         candidates, _ = core.optimize_mobo(predictor, task, 5)
         self.assertEqual(candidates.shape, (3, 3))
         self.assertTrue(np.all((candidates >= 0) & (candidates <= 2)))
         np.testing.assert_array_equal(candidates, np.rint(candidates))
 
-    def test_final_designs_are_the_ones_that_upstream_evaluates(self):
+    def test_returned_designs_follow_the_shared_rule_unless_upstream_is_selected(self):
         from experiments.DL_MOBO_baseline import core, official_mobo
         from src.discrete_benchmark import DiscreteBenchmarkProblem, oracle_judges_bounds
         from src.opt_problem import build_problem
 
-        # MO-Portfolio: experiment.py evaluates the clamped candidates.
+        # MO-Portfolio: every method returns repaired portfolios.
         portfolio = build_problem("mo-portfolio")
         width = portfolio.n_var
         solved = 0.01 + 0.5 * np.random.default_rng(5).random((4, width))
@@ -1394,10 +1441,14 @@ class OfficialMoboTests(unittest.TestCase):
             y_scaler=None, lower=np.zeros(width), upper=np.ones(width),
         )
         task = SimpleNamespace(problem=portfolio)
-        np.testing.assert_allclose(core.optimize_mobo(predictor, task, 1)[0], solved)
-        repaired = core.optimize_mobo(predictor, task, 1, keep_upstream_final_designs=False)[0]
+        repaired = core.optimize_mobo(predictor, task, 1)[0]
         np.testing.assert_allclose(repaired.sum(axis=1), 1.0)
         self.assertFalse(np.allclose(solved.sum(axis=1), 1.0))
+        # experiment.py evaluates the clamped candidates as they are.
+        np.testing.assert_allclose(
+            core.optimize_mobo(predictor, task, 1, keep_upstream_final_designs=True)[0],
+            solved,
+        )
 
         # An architecture outside the bounds reaches the oracle only inside
         # oracle_judges_bounds; elsewhere it stays an error.

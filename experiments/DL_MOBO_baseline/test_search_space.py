@@ -117,16 +117,16 @@ class SearchSpaceTests(unittest.TestCase):
         np.testing.assert_allclose(upstream.span, [1.5, 4.0, 1.0])
 
     def test_permutations_are_searched_as_they_are(self):
-        space = official_search_space(
-            "bitsp20", SimpleNamespace(), keep_upstream_permutation_inputs=False
-        )
+        space = official_search_space("bitsp20", SimpleNamespace())
         self.assertEqual(
             (space.lower, space.span, space.decode, space.model_inputs),
             (None, None, None, None),
         )
-        # The default takes upstream's statistics from the offline designs.
+        # Upstream's inputs take their statistics from the offline designs.
         with self.assertRaisesRegex(ValueError, "offline designs"):
-            official_search_space("bitsp20", SimpleNamespace())
+            official_search_space(
+                "bitsp20", SimpleNamespace(), keep_upstream_permutation_inputs=True
+            )
 
     def test_permutation_search_scores_the_inputs_of_the_upstream_surrogate_problem(self):
         import torch
@@ -208,7 +208,9 @@ class SearchSpaceTests(unittest.TestCase):
             return captured["problem"]
 
         candidates = tours(9)
-        space = official_search_space("bitsp20", task, x_offline=offline)
+        space = official_search_space(
+            "bitsp20", task, x_offline=offline, keep_upstream_permutation_inputs=True
+        )
         self.assertEqual((space.lower, space.span, space.decode), (None, None, None))
         ours = searched_problem(space).evaluate(candidates, return_values_of=["F"])
         for upstream_class in (MultipleSurrogateProblem, End2EndSurrogateProblem):
@@ -250,8 +252,8 @@ class SearchSpaceTests(unittest.TestCase):
             to_integers=dataset.to_integers,
         )
         every_design = np.array([[a, b] for a in range(2) for b in range(4)])
-        # The default decodes with upstream's function.
-        self.assertEqual(
+        # The default decodes position by position, not with upstream's function.
+        self.assertNotEqual(
             official_search_space("c10mop1", task, encode_x).decode, dataset.to_integers
         )
         space = official_search_space(
@@ -332,7 +334,7 @@ class SearchSpaceTests(unittest.TestCase):
             problem=SimpleNamespace(xl=np.zeros(2), xu=np.ones(2)),
         )).fill_with_designs)
 
-    def test_final_designs_are_the_ones_that_upstream_evaluates(self):
+    def test_returned_designs_follow_the_shared_rule_unless_upstream_is_selected(self):
         from unittest.mock import patch
 
         from experiments.DL_MOBO_baseline import core
@@ -363,15 +365,23 @@ class SearchSpaceTests(unittest.TestCase):
             x=x, x_test=x,
         )
         predictor = SimpleNamespace(search_rows=None, encode_x=encode_x)
-        upstream = official_search_space("in1kmop1", task, encode_x)
-        self.assertTrue(upstream.upstream_final_designs)
         start = official_initial_population(problem, x, y, len(x), 1)
+        # The default: the designs that are returned are the designs whose
+        # logits were searched.
+        shared = official_search_space("in1kmop1", task, encode_x)
+        self.assertFalse(shared.upstream_final_designs)
+        np.testing.assert_array_equal(returned(predictor, task, x, y, shared), start)
+        upstream = official_search_space(
+            "in1kmop1", task, encode_x,
+            keep_upstream_to_integers=True, keep_upstream_final_designs=True,
+        )
+        self.assertTrue(upstream.upstream_final_designs)
         decoded = np.asarray(dataset.to_integers(encode_x(start).astype(np.float32)))
         # Upstream's to_integers returns 0 where the designs hold 1 to 3.
         self.assertTrue(np.any(decoded[:, 0] < 1))
         np.testing.assert_array_equal(returned(predictor, task, x, y, upstream), decoded)
         moved = official_search_space(
-            "in1kmop1", task, encode_x, keep_upstream_final_designs=False
+            "in1kmop1", task, encode_x, keep_upstream_to_integers=True
         )
         self.assertFalse(moved.upstream_final_designs)
         np.testing.assert_array_equal(
@@ -379,21 +389,24 @@ class SearchSpaceTests(unittest.TestCase):
             project_discrete_decisions(problem, decoded),
         )
 
-        # MO-Portfolio: upstream repairs the normalized designs during the
-        # search and evaluates the denormalized ones as they are.
+        # MO-Portfolio: the returned designs are repaired.  Upstream repairs
+        # the normalized designs during the search and evaluates the
+        # denormalized ones as they are.
         portfolio = build_problem("mo-portfolio")
         x = 0.01 + 0.5 * np.random.default_rng(3).random((8, portfolio.n_var))
         y = np.random.default_rng(4).random((8, 2))
         task = SimpleNamespace(problem=portfolio, x=x, x_test=x)
         predictor = SimpleNamespace(search_rows=None, encode_x=None)
-        kept = returned(predictor, task, x, y, official_search_space("mo-portfolio", task))
+        kept = returned(predictor, task, x, y, official_search_space(
+            "mo-portfolio", task, keep_upstream_final_designs=True
+        ))
         self.assertEqual(kept.shape, x.shape)
         self.assertFalse(np.allclose(kept.sum(axis=1), 1.0))
         distance = np.abs(kept[:, None, :] - x[None, :, :]).max(axis=2).min(axis=1)
         np.testing.assert_allclose(distance, 0.0, atol=1e-12)
-        repaired = returned(predictor, task, x, y, official_search_space(
-            "mo-portfolio", task, keep_upstream_final_designs=False
-        ))
+        repaired = returned(
+            predictor, task, x, y, official_search_space("mo-portfolio", task)
+        )
         np.testing.assert_allclose(repaired.sum(axis=1), 1.0)
 
     def test_search_stays_in_the_envelope_and_eliminates_duplicates(self):

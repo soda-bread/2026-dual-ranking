@@ -288,14 +288,17 @@ For `RE22`-`RE25`, the second objective in the offline-moo implementation is the
 
 ## Running Benchmark Experiments
 
-The experiments run from the two entries in `experiments/`. The problems,
-seeds, sample sizes, population size and generations of the primary methods
-and the classical baselines are set in `experiments/config_official_pool.yaml`;
-the Off-MOO and the generative baselines read
+The experiments run from the two entries in `experiments/`. Under the
+official-pool protocol the problems, seeds, sample sizes, population size and
+generations of every method are set in one file,
+`experiments/config_official_pool.yaml`.
 `experiments/DL_MOBO_baseline/config.yaml` and
-`experiments/generative_baseline/config.yaml`. The options `--problems`,
+`experiments/generative_baseline/config.yaml` hold the settings of the
+Off-MOO and the generative baselines themselves and nothing else; a shared
+setting that one of them repeats is an error. The options `--problems`,
 `--training-sizes`, `--offline-seeds`, `--optimization-seeds`, `--n-gen` and
-`--pop-size` of an entry apply to every method it runs.
+`--pop-size` of an entry apply to every method it runs; `--pop-size` is also
+the number of designs that a generative run submits.
 
 The active suite is split into two fixed experiment entries. The primary
 entry runs six methods by default: `normal` and `dr` with GPR-RBF, GPR-Matern

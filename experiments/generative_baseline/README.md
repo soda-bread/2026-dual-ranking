@@ -135,10 +135,11 @@ What differs from an upstream run, besides the common protocol below:
   `main` without editing the upstream file, and
   `clip_every_continuous_task: false` selects the pinned behaviour. The
   designs of the discrete tasks are not clipped inside the sampler.
-- **Final designs of MO-Portfolio.** Upstream evaluates the selected designs
-  without a repair, so their weights need not sum to one. The default,
-  `paretoflow.keep_upstream_final_designs: true`, does the same; with `false`
-  the returned designs are repaired.
+- **Returned designs of MO-Portfolio.** Upstream evaluates the selected
+  designs without a repair, so their weights need not sum to one. The
+  default, `paretoflow.keep_upstream_final_designs: false`, repairs them as
+  the designs of every method are repaired; `true` selects the upstream
+  behaviour.
 
 ### PCD
 
@@ -170,9 +171,8 @@ decay `ln.weight`).
 
 The common protocol intentionally requests 100 outputs rather than the
 upstream 256, fits x/y standardization on the selected official-pool subset
-rather than the full dataset, and applies final task-bound clipping. PCD also
-applies the repository's portfolio repair; ParetoFlow leaves it out by
-default, as upstream does. PCD conditions are not clipped in objective
+rather than the full dataset, and applies final task-bound clipping plus the
+repository's portfolio repair. PCD conditions are not clipped in objective
 space. Protocol v2 invalidated results produced by the earlier simplified
 ParetoFlow and PCD adapters.
 
@@ -255,7 +255,11 @@ Example full run for one task:
   --optimization-seeds 1
 ```
 
-Defaults are defined in `config.yaml`. Run records are written to
+The settings of the methods are defined in `config.yaml`. The problems, the
+sample sizes, the seeds, the number of submitted designs (`pop_size`) and the
+output folders are the settings of every method of the experiment and are
+read from `../config_official_pool.yaml`; `config.yaml` may not repeat them,
+and `--shared-config` names another file. Run records are written to
 `results/results_pcd.csv` and `results/results_paretoflow.csv` in the selected
 output directory. Final candidates are stored in its `candidates/<method>/`
 subdirectory. Resume also reads a `generative_baselines.csv` of an older run
@@ -265,7 +269,7 @@ Successful rows are resumed by default. Use `--no-resume` to force a rerun.
 ## Implementation Scope
 
 All 30 current benchmark tasks use fixed-length continuous decision
-representations supported by this directory. Portfolio candidates of PCD
+representations supported by this directory. Portfolio candidates continue to
 pass through the repository's existing repair logic. The adapters do not copy
 wandb or gin integration, task duplicates, plotting scripts, result
 post-processing, surrogate duplicates, or ParetoFlow network duplicates from

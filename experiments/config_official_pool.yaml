@@ -1,5 +1,12 @@
 # Independent small-data mode backed by the untouched Off-MOO-Bench pools.
 # The legacy config.yaml remains the default and continues to use LHS data.
+#
+# In this mode the problems below and, under sample_size_ablation, the sample
+# sizes, the seeds, the budget (n_gen and pop_size) and the output folders
+# are the settings of every method: the primary methods, the classical
+# baselines, D(best), the DL/MOBO baselines and the generative baselines all
+# read them from this file.  The files DL_MOBO_baseline/config.yaml and
+# generative_baseline/config.yaml hold the settings of their methods only.
 problem_names:
   - zdt1
   - zdt2
@@ -34,10 +41,6 @@ problem_names:
   # loads large RDKit/Chemprop model assets in every worker. It remains
   # available explicitly through --problems molecule.
 
-# Optimizer settings.  pop_size=100 is independent of the offline sample sizes.
-n_gen: 100
-pop_size: 100
-
 dr_quantile: 0.90
 
 bnn:
@@ -66,6 +69,9 @@ sample_size_ablation:
   offline_seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
   optimization_seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 
+  # Budget of every NSGA-II of the experiment.  pop_size is also the number
+  # of designs that a run submits (the output size of the generative
+  # baselines) and is independent of the offline sample sizes.
   n_gen: 100
   pop_size: 100
   max_workers: 1

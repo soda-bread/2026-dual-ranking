@@ -257,7 +257,11 @@ def parse_args(argv=None):
     parser.add_argument(
         "--proxy-epochs", type=int, help="generative ParetoFlow proxy epochs"
     )
-    parser.add_argument("--output-size", type=int, help="generative output size")
+    parser.add_argument(
+        "--output-size",
+        type=int,
+        help="designs submitted by a generative run (default: --pop-size)",
+    )
     parser.add_argument(
         "--max-workers",
         type=int,
@@ -478,6 +482,9 @@ def build_commands(args):
             str(HERE / "DL_MOBO_baseline" / "run.py"),
             "--config",
             str(args.dl_mobo_config.resolve()),
+            # Problems, sample sizes, seeds, budget and folders of every method.
+            "--shared-config",
+            str(args.main_config.resolve()),
             "--methods",
             ",".join(groups["dl_mobo"]),
             "--device",
@@ -506,6 +513,8 @@ def build_commands(args):
             str(HERE / "generative_baseline" / "run.py"),
             "--config",
             str(args.generative_config.resolve()),
+            "--shared-config",
+            str(args.main_config.resolve()),
             "--methods",
             ",".join(groups["generative"]),
             "--device",
@@ -520,7 +529,12 @@ def build_commands(args):
         _append_option(command, "--training-sizes", args.training_sizes)
         _append_option(command, "--offline-seeds", args.offline_seeds)
         _append_option(command, "--optimization-seeds", args.optimization_seeds)
-        _append_option(command, "--output-size", args.output_size)
+        # The designs that a run submits: the population of the other methods.
+        _append_option(
+            command,
+            "--output-size",
+            args.output_size if args.output_size is not None else args.pop_size,
+        )
         _append_option(command, "--proxy-epochs", args.proxy_epochs)
         _append_option(command, "--max-workers", args.max_workers)
         if args.smoke:

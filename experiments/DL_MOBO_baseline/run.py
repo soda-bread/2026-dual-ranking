@@ -61,6 +61,14 @@ def _resolve_relative(value, config_path: Path) -> Path:
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=HERE / "config.yaml")
+    parser.add_argument(
+        "--shared-config",
+        type=Path,
+        help=(
+            "file with the problems, sample sizes, seeds, budget and output "
+            "folders of every method (default: experiments/config_official_pool.yaml)"
+        ),
+    )
     parser.add_argument("--methods", help="comma-separated baseline names")
     parser.add_argument("--problems", help="comma-separated canonical problem names")
     parser.add_argument("--training-sizes", help="comma-separated offline N values")
@@ -91,7 +99,7 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
 
     config_path = args.config.resolve()
-    config = load_config(config_path)
+    config = load_config(config_path, args.shared_config)
     args.methods = _csv(args.methods) or list(config["methods"])
     args.problems = [
         canonical_problem_name(name) for name in (_csv(args.problems) or config["problems"])

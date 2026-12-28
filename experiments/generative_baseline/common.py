@@ -18,6 +18,7 @@ from typing import Any
 import numpy as np
 
 from experiments.generative_baseline import BASELINE_NAMES, PROTOCOL_VERSION
+from experiments.shared_settings import apply_shared_settings
 
 
 RESULT_FIELDS = (
@@ -61,13 +62,22 @@ def matrix(values, name):
     return values
 
 
-def load_config(path: Path) -> dict[str, Any]:
+def load_config(path: Path, shared_path: Path | None = None) -> dict[str, Any]:
+    """Read the settings of the methods and add those of the experiment.
+
+    The problems, sample sizes, seeds, number of submitted designs and output
+    folders are shared by every method.  They come from ``shared_path``, by
+    default ``experiments/config_official_pool.yaml``, and may not be
+    repeated here.
+    """
+
     try:
         import yaml
     except ImportError as error:
         raise ImportError("PyYAML is required to read generative baseline config.") from error
     with Path(path).open("r", encoding="utf-8") as handle:
         config = yaml.safe_load(handle) or {}
+    apply_shared_settings(config, Path(path), shared_path)
     missing = [key for key in ("methods", "problems") if not config.get(key)]
     if missing:
         raise ValueError(f"Configuration is missing non-empty keys: {missing}.")
