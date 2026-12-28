@@ -42,6 +42,27 @@ def _fit(method, problem, data, method_config, proxy_config, model_seed, device,
     raise ValueError(f"Unknown generative baseline: {method!r}.")
 
 
+# Methods whose run may submit fewer designs than output_size.  ParetoFlow
+# removes the duplicates of its archive and, as upstream, returns the designs
+# that are left; they are scored as they are, without a fill-up.
+MAY_SUBMIT_FEWER = ("ParetoFlow",)
+
+
+def check_candidate_count(method, candidates, output_size):
+    """Reject a set of candidates whose size the method may not return."""
+
+    count = len(candidates) if candidates.ndim == 2 else -1
+    if method in MAY_SUBMIT_FEWER:
+        allowed, rule = 1 <= count <= int(output_size), "1 to"
+    else:
+        allowed, rule = count == int(output_size), "exactly"
+    if not allowed:
+        raise ValueError(
+            f"{method} must return {rule} {output_size} candidates; "
+            f"received shape {candidates.shape}."
+        )
+
+
 def _generate(method, model, data, method_config, opt_seed, output_size, task):
     if method == "PCD":
         from experiments.generative_baseline.pcd import generate_pcd
@@ -98,6 +119,7 @@ def run_group(
     subset_cache_dir: Path,
     output_dir: Path,
     output_size: int,
+    n_gen: int,
     method_config: dict[str, Any],
     proxy_config: dict[str, Any],
     device_name: str,
@@ -126,6 +148,7 @@ def run_group(
             data,
             output_size,
             config_hash,
+            n_gen,
         )
         if result_key(probe) not in completed:
             pending.append(int(opt_seed))
@@ -160,6 +183,7 @@ def run_group(
                 data,
                 output_size,
                 config_hash,
+                n_gen,
             )
             row["runtime_training"] = training_time
             row["error_message"] = f"{type(error).__name__}: {error}"
@@ -177,6 +201,7 @@ def run_group(
             data,
             output_size,
             config_hash,
+            n_gen,
         )
         # Rows that fitted the model when it holds part of the N rows out.
         if getattr(model, "fit_size", None) is not None:
@@ -198,11 +223,7 @@ def run_group(
                 task,
             )
             candidates = np.asarray(candidates, dtype=float)
-            if candidates.ndim != 2 or len(candidates) != int(output_size):
-                raise ValueError(
-                    f"{method} must return exactly {output_size} candidates; "
-                    f"received shape {candidates.shape}."
-                )
+            check_candidate_count(method, candidates, output_size)
             evaluation = evaluate_candidates(
                 problem, task, data, candidates, surrogate_y
             )
@@ -224,6 +245,7 @@ def run_group(
                 generation_time,
                 relative_path,
                 mse_pre,
+                submitted_count=len(candidates),
             )
         except Exception as error:
             row["runtime_training"] = training_time

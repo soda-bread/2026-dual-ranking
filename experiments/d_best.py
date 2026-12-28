@@ -5,12 +5,15 @@ D(best) is not an optimizer.  It is the best solutions that are already in the
 offline dataset: Off-MOO-Bench applies the NSGA-II selection to the training
 objectives, keeps as many solutions as every method returns, and reports their
 hypervolume next to the methods.  Here the dataset is the N-row offline subset
-that every method is trained on, and the stored objective values are scored
-with the same normalization bounds and reference point as the methods.
+that every method is trained on.  The designs are selected by their stored
+objective values, the only values an offline dataset has.
 
-``HVreal_reevaluated`` is the hypervolume of the same designs when the true
-objective function evaluates them, as it evaluates the solutions of a method.
-On the MO-NAS tasks the stored values are not the values of that function.
+The selected designs are then evaluated by the true objective function, as
+the solutions of every method are, and ``HVreal`` is the hypervolume of those
+values, with the normalization bounds and reference point of the methods.
+Off-MOO-Bench scores the stored values instead; that hypervolume is kept in
+``HVreal_stored``.  The two agree except on the MO-NAS tasks, whose stored
+values are not the values of the objective function.
 """
 
 from __future__ import annotations
@@ -35,14 +38,15 @@ from experiments.method_registry import D_BEST_METHOD  # noqa: E402
 from src.problem_specs import PROBLEM_SPECS, canonical_problem_name  # noqa: E402
 
 
-PROTOCOL_VERSION = "d_best_v4_offline_subset_one_hv_with_reevaluation"
-REEVALUATED_HV = "HVreal_reevaluated"
+PROTOCOL_VERSION = "d_best_v5_offline_subset_true_evaluation"
+# Hypervolume of the stored objective values: the D(best) of Off-MOO-Bench.
+STORED_HV = "HVreal_stored"
 RESULT_FIELDS = (
     "problem", "method", "dataset_source", "protocol_version",
     "configured_n_gen", "configured_pop_size", "training_size",
     "offline_sample_size", "offline_seed", "lhs_seed", "opt_seed",
     "subset_indices_hash", "MSEsur_real", "HVreal", "HVreal_75th", "HVreal_50th",
-    REEVALUATED_HV, "reevaluated_solution_count",
+    STORED_HV,
     "objective_normalization_source", "objective_min", "objective_max",
     "hv_reference_point_normalized", "final_output_target",
     "submitted_solution_count", "number_of_feasible_solutions",
@@ -95,12 +99,14 @@ def read_success_keys(path):
     return keys
 
 
-def score_subset(problem, data, output_size, true_problem=None):
+def score_subset(problem, data, output_size, true_problem):
     """Return the D(best) hypervolume of one offline subset and its context.
 
-    With ``true_problem``, the problem object that evaluates the solutions of
-    the methods, the selected designs are also evaluated by it and scored by
-    the shared evaluator (``HVreal_reevaluated``).
+    The designs are selected by their stored objective values.
+    ``true_problem``, the problem object that evaluates the solutions of the
+    methods, evaluates them, and the shared evaluator scores the result; a
+    design without finite true objectives is left out, as it is for a method.
+    The hypervolume of the stored values is returned as ``HVreal_stored``.
     """
 
     from src.metrics import (
@@ -119,31 +125,27 @@ def score_subset(problem, data, output_size, true_problem=None):
     hv, obj_min, obj_max = candidate_metric_context(
         problem, None, data["metric_reference_values"],
     )
-    reevaluated = {REEVALUATED_HV: np.nan, "reevaluated_count": 0, "reevaluation_error": ""}
-    if true_problem is not None:
-        try:
-            designs = np.asarray(data["X_offline"], dtype=float)[finite][rows]
-            evaluation = evaluate_final_candidates(
-                true_problem, designs, (hv, obj_min, obj_max),
-            )
-            reevaluated[REEVALUATED_HV] = evaluation["HVreal"]
-            reevaluated["reevaluated_count"] = len(evaluation["real_y"])
-        except Exception as error:  # the stored-value D(best) stays valid
-            reevaluated["reevaluation_error"] = f"{type(error).__name__}: {error}"
+    if true_problem is None:
+        raise ValueError(
+            "D(best) needs the problem that evaluates the solutions of the methods."
+        )
+    designs = np.asarray(data["X_offline"], dtype=float)[finite][rows]
+    evaluation = evaluate_final_candidates(true_problem, designs, (hv, obj_min, obj_max))
     return {
-        **reevaluated,
         # Off-MOO-Bench computes one D(best) hypervolume and enters it in the
         # 100th, 75th and 50th percentile tables alike (process_results.py);
         # it does not remove the best rows of D(best) for a percentile.
-        **dict.fromkeys(HV_COLUMNS, score_objectives(selected, hv, obj_min, obj_max)),
+        **dict.fromkeys(HV_COLUMNS, evaluation["HVreal"]),
+        STORED_HV: score_objectives(selected, hv, obj_min, obj_max),
         "objective_min": obj_min,
         "objective_max": obj_max,
         "normalized_ref": hv.ref_point,
         "selected_count": len(selected),
+        "evaluated_count": len(evaluation["real_y"]),
     }
 
 
-def build_rows(problem, training_size, offline_seed, opt_seeds, data, args, true_problem=None):
+def build_rows(problem, training_size, offline_seed, opt_seeds, data, args, true_problem):
     from src.metrics import HV_COLUMNS
 
     indices = np.ascontiguousarray(data["offline_indices"], dtype=np.int64)
@@ -168,26 +170,21 @@ def build_rows(problem, training_size, offline_seed, opt_seeds, data, args, true
         scored = score_subset(problem, data, args.output_size, true_problem)
         if not np.isfinite([scored[name] for name in HV_COLUMNS]).all():
             raise ValueError("D(best) hypervolume is not finite.")
-        reevaluated = scored[REEVALUATED_HV]
+        stored = scored[STORED_HV]
         row.update({
             **{name: scored[name] for name in HV_COLUMNS},
-            REEVALUATED_HV: reevaluated if np.isfinite(reevaluated) else "",
-            "reevaluated_solution_count": (
-                scored["reevaluated_count"] if true_problem is not None else ""
-            ),
-            # A failed re-evaluation leaves the stored-value D(best) a success.
-            "error_message": (
-                f"re-evaluation: {scored['reevaluation_error']}"
-                if scored["reevaluation_error"] else ""
-            ),
+            STORED_HV: stored if np.isfinite(stored) else "",
             "objective_min": json.dumps(scored["objective_min"].tolist()),
             "objective_max": json.dumps(scored["objective_max"].tolist()),
             "hv_reference_point_normalized": json.dumps(scored["normalized_ref"].tolist()),
             "submitted_solution_count": scored["selected_count"],
-            "number_of_feasible_solutions": scored["selected_count"],
+            # Designs with finite true objectives, as for a method.
+            "number_of_feasible_solutions": scored["evaluated_count"],
             "status": "success",
         })
-    except Exception as error:  # one bad subset must not stop the sweep
+    except Exception as error:
+        # A subset that cannot be evaluated is a failed row, which --resume
+        # retries; it must not stop the sweep.
         row.update({"status": "failed", "error_message": f"{type(error).__name__}: {error}"})
     # D(best) has no optimizer, so it is identical for every optimization
     # seed.  One row per seed lets the summary pair it with the method runs.
@@ -317,15 +314,13 @@ def main(argv=None):
         append_csv_rows(path, RESULT_FIELDS, rows)
         if rows[0]["status"] == "success":
             written += len(rows)
-            reevaluated = rows[0][REEVALUATED_HV]
+            stored = rows[0][STORED_HV]
             print(
                 f"[D(best)] {problem} | N={size} | offline_seed={offline_seed} | "
-                f"HV={rows[0]['HVreal']:.6f} | re-evaluated="
-                + (f"{reevaluated:.6f}" if reevaluated != "" else "not available"),
+                f"HV={rows[0]['HVreal']:.6f} | stored values="
+                + (f"{stored:.6f}" if stored != "" else "not available"),
                 flush=True,
             )
-            if rows[0]["error_message"]:
-                print(f"[D(best)] {problem}: {rows[0]['error_message']}", file=sys.stderr, flush=True)
         else:
             failed += len(rows)
             print(

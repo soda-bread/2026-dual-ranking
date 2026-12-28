@@ -513,6 +513,8 @@ def build_commands(args):
         _append_option(command, "--training-sizes", args.training_sizes)
         _append_option(command, "--offline-seeds", args.offline_seeds)
         _append_option(command, "--optimization-seeds", args.optimization_seeds)
+        # A generative run has no generations; the number names its comparison group.
+        _append_option(command, "--n-gen", args.n_gen)
         # The designs that a run submits: the population of the other methods.
         _append_option(
             command,

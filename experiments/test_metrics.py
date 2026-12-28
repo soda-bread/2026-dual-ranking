@@ -515,25 +515,53 @@ class UpstreamFilterTests(unittest.TestCase):
             self.assertEqual(len(evaluation["candidates"]), 2)
 
 
+class _TrueObjectives:
+    """True objectives of a design: the design itself plus ``shift``.
+
+    The designs of the tests equal their stored objectives, so the rows can be
+    told apart and ``shift=0`` is a task whose stored values are the true ones.
+    """
+
+    @staticmethod
+    def problem(shift=0.0, without=None):
+        from pymoo.core.problem import Problem
+
+        class Shifted(Problem):
+            def __init__(self):
+                super().__init__(n_var=2, n_obj=2, xl=np.zeros(2), xu=np.full(2, 10.0))
+
+            def _evaluate(self, x, out, *args, **kwargs):
+                values = np.asarray(x, dtype=float) + shift
+                if without is not None:
+                    values[np.isclose(x, without).all(axis=1)] = np.inf
+                out["F"] = values
+
+        return Shifted()
+
+
 class DBestTests(unittest.TestCase):
     @staticmethod
     def _data():
+        stored = np.vstack((FRONTS, [[np.nan, 1.0]]))
         return {
-            "y_offline": np.vstack((FRONTS, [[np.nan, 1.0]])),
+            "y_offline": stored,
+            "X_offline": np.nan_to_num(stored, nan=0.5),
             # Bounds of the official training and test objectives.
             "metric_reference_values": np.array([[0.0, 0.0], [1.0, 7.8250663], [0.5, 0.5]]),
             "offline_indices": np.arange(8),
         }
 
-    def test_d_best_scores_the_best_stored_offline_objectives(self):
-        scored = d_best.score_subset("zdt1", self._data(), 5)
+    def test_d_best_selects_the_best_stored_offline_objectives(self):
+        scored = d_best.score_subset("zdt1", self._data(), 5, _TrueObjectives.problem())
         hv, lower, upper = candidate_metric_context(
             "zdt1", None, self._data()["metric_reference_values"],
         )
         np.testing.assert_allclose(scored["normalized_ref"], [2.2, 2.2])
         self.assertEqual(scored["selected_count"], 5)
         best = FRONTS[[0, 1, 2, 3, 6]]
+        # Stored values that are the true ones: both hypervolumes agree.
         self.assertEqual(scored["HVreal"], score_objectives(best, hv, lower, upper))
+        self.assertEqual(scored["HVreal_stored"], scored["HVreal"])
         # As in the Off-MOO-Bench tables: the one D(best) hypervolume at every
         # percentile, not the hypervolume left after its best rows are removed.
         self.assertEqual({scored[name] for name in HV_COLUMNS}, {scored["HVreal"]})
@@ -541,11 +569,14 @@ class DBestTests(unittest.TestCase):
             score_percentiles(best, hv, lower, upper)["HVreal_50th"], scored["HVreal"]
         )
         # With fewer offline rows than requested, every finite row is kept.
-        self.assertEqual(d_best.score_subset("zdt1", self._data(), 100)["selected_count"], 7)
+        everything = d_best.score_subset("zdt1", self._data(), 100, _TrueObjectives.problem())
+        self.assertEqual(everything["selected_count"], 7)
 
     def test_rows_are_written_once_per_optimization_seed_and_resumed(self):
         args = SimpleNamespace(n_gen=100, pop_size=100, output_size=5)
-        rows = d_best.build_rows("zdt1", 8, 3, [1, 2], self._data(), args)
+        rows = d_best.build_rows(
+            "zdt1", 8, 3, [1, 2], self._data(), args, _TrueObjectives.problem()
+        )
         self.assertEqual([row["opt_seed"] for row in rows], [1, 2])
         self.assertEqual({row["method"] for row in rows}, {D_BEST_METHOD})
         self.assertEqual({row["status"] for row in rows}, {"success"})
@@ -568,64 +599,52 @@ class DBestTests(unittest.TestCase):
                 {(d_best.PROTOCOL_VERSION, "zdt1", 100, 100, 8, 3, seed, 5) for seed in (1, 2)},
             )
 
-    def test_d_best_designs_are_also_scored_by_the_true_objective_function(self):
-        from pymoo.core.problem import Problem
-
-        class Shifted(Problem):
-            """True objectives: the stored ones plus 0.1; one design fails."""
-
-            def __init__(self):
-                super().__init__(n_var=2, n_obj=2, xl=np.zeros(2), xu=np.full(2, 10.0))
-
-            def _evaluate(self, x, out, *args, **kwargs):
-                values = np.asarray(x, dtype=float) + 0.1
-                values[np.isclose(x[:, 0], FRONTS[0, 0]) & np.isclose(x[:, 1], FRONTS[0, 1])] = np.inf
-                out["F"] = values
-
+    def test_d_best_is_scored_by_the_true_objective_function(self):
         data = self._data()
-        # Designs equal to the stored objectives, so the rows can be told apart.
-        data["X_offline"] = np.nan_to_num(data["y_offline"], nan=0.5)
         hv, lower, upper = candidate_metric_context(
             "zdt1", None, data["metric_reference_values"],
         )
-        scored = d_best.score_subset("zdt1", data, 5, Shifted())
+        # True objectives 0.1 above the stored ones; one selected design fails.
+        problem = _TrueObjectives.problem(shift=0.1, without=FRONTS[0])
+        scored = d_best.score_subset("zdt1", data, 5, problem)
         best = FRONTS[[0, 1, 2, 3, 6]]
-        # The stored-value D(best) is unchanged.
-        self.assertEqual(scored["HVreal"], score_objectives(best, hv, lower, upper))
-        # The same five designs, evaluated; the one without a finite value is
-        # left out, as it is for a method.
-        self.assertEqual(scored["reevaluated_count"], 4)
-        self.assertAlmostEqual(
-            scored["HVreal_reevaluated"],
-            score_objectives(best[1:] + 0.1, hv, lower, upper),
-        )
-        self.assertLess(scored["HVreal_reevaluated"], scored["HVreal"])
+        # The five designs are selected by their stored values and evaluated;
+        # the one without a finite value is left out, as it is for a method.
+        self.assertEqual((scored["selected_count"], scored["evaluated_count"]), (5, 4))
+        expected = score_objectives(best[1:] + 0.1, hv, lower, upper)
+        for column in HV_COLUMNS:
+            self.assertAlmostEqual(scored[column], expected)
+        # The number of Off-MOO-Bench, the hypervolume of the stored values.
+        self.assertEqual(scored["HVreal_stored"], score_objectives(best, hv, lower, upper))
+        self.assertLess(scored["HVreal"], scored["HVreal_stored"])
 
         args = SimpleNamespace(n_gen=100, pop_size=100, output_size=5)
-        row = d_best.build_rows("zdt1", 8, 3, [1], data, args, Shifted())[0]
+        row = d_best.build_rows("zdt1", 8, 3, [1], data, args, problem)[0]
         self.assertEqual(row["status"], "success")
-        self.assertEqual(row["HVreal_reevaluated"], scored["HVreal_reevaluated"])
-        self.assertEqual(row["reevaluated_solution_count"], 4)
-        self.assertIn("HVreal_reevaluated", d_best.RESULT_FIELDS)
-        # Without the problem object the column stays empty.
-        row = d_best.build_rows("zdt1", 8, 3, [1], data, args)[0]
-        self.assertEqual((row["HVreal_reevaluated"], row["reevaluated_solution_count"]), ("", ""))
+        self.assertEqual({row[column] for column in HV_COLUMNS}, {scored["HVreal"]})
+        self.assertEqual(row["HVreal_stored"], scored["HVreal_stored"])
+        self.assertEqual(
+            (row["submitted_solution_count"], row["number_of_feasible_solutions"]), (5, 4)
+        )
+        self.assertIn("HVreal_stored", d_best.RESULT_FIELDS)
+        self.assertNotIn("HVreal_reevaluated", d_best.RESULT_FIELDS)
 
-        class Broken(Shifted):
+        class Broken(type(problem)):
             def _evaluate(self, x, out, *args, **kwargs):
                 raise RuntimeError("no oracle")
 
-        # A failed re-evaluation leaves the stored-value D(best) a success.
-        row = d_best.build_rows("zdt1", 8, 3, [1], data, args, Broken())[0]
-        self.assertEqual(row["status"], "success")
-        self.assertEqual(row["HVreal_reevaluated"], "")
-        self.assertIn("re-evaluation", row["error_message"])
-        self.assertEqual(row["HVreal"], scored["HVreal"])
+        # Without the true evaluation there is no D(best): the row fails, and
+        # a failed row is run again by --resume.
+        for unusable, reason in ((Broken(), "no oracle"), (None, "needs the problem")):
+            row = d_best.build_rows("zdt1", 8, 3, [1], data, args, unusable)[0]
+            self.assertEqual(row["status"], "failed")
+            self.assertIn(reason, row["error_message"])
+            self.assertNotIn("HVreal", row)
 
     def test_a_subset_without_finite_objectives_is_recorded_as_failed(self):
         data = dict(self._data(), y_offline=np.full((3, 2), np.nan))
         args = SimpleNamespace(n_gen=100, pop_size=100, output_size=5)
-        rows = d_best.build_rows("zdt1", 3, 1, [1], data, args)
+        rows = d_best.build_rows("zdt1", 3, 1, [1], data, args, _TrueObjectives.problem())
         self.assertEqual(rows[0]["status"], "failed")
         self.assertIn("ValueError", rows[0]["error_message"])
 

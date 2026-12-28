@@ -182,16 +182,17 @@ class CombinedSummaryTests(unittest.TestCase):
                 set(ranks.loc[ranks["method"] == D_BEST_METHOD, "metric"]), {"HVreal"}
             )
 
-            # The re-evaluated D(best) is reported and not ranked.
+            # The hypervolume of the stored values of D(best), the number of
+            # Off-MOO-Bench, is reported and not ranked.
             pd.DataFrame(
-                [dict(row, HVreal_reevaluated=value) for row, value in zip(rows[2:], (0.4, 0.2))]
+                [dict(row, HVreal_stored=value) for row, value in zip(rows[2:], (0.4, 0.2))]
             ).to_csv(path, index=False)
-            problem, ranks_again, _ = summarize(root, root / "reevaluated", write_plots=False)
-            reported = problem.loc[problem["metric"] == "HVreal_reevaluated"]
+            problem, ranks_again, _ = summarize(root, root / "stored", write_plots=False)
+            reported = problem.loc[problem["metric"] == "HVreal_stored"]
             self.assertEqual(list(reported["method"]), [D_BEST_METHOD])
             self.assertAlmostEqual(float(reported["mean"].iloc[0]), 0.3)
             self.assertEqual(int(reported["runs"].iloc[0]), 2)
-            self.assertNotIn("HVreal_reevaluated", set(ranks_again["metric"]))
+            self.assertNotIn("HVreal_stored", set(ranks_again["metric"]))
             self.assertEqual(_overall(ranks_again), _overall(ranks))
 
             pd.DataFrame(

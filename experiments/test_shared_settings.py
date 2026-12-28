@@ -185,5 +185,75 @@ class UnifiedEntryTests(unittest.TestCase):
         self.assertEqual(_option(chosen["generative"], "--output-size"), "30")
 
 
+class GenerativeComparisonGroupTests(unittest.TestCase):
+    """A generative run has no generations; its rows carry those of the experiment."""
+
+    @staticmethod
+    def _row(n_gen):
+        import numpy as np
+
+        from experiments.generative_baseline.common import base_row
+
+        data = {
+            "X_train": np.zeros((45, 3)),
+            "X_test": np.zeros((7, 3)),
+            "offline_indices": np.arange(50),
+        }
+        return base_row("zdt1", "PCD", 50, 1, 2, data, 100, "hash", n_gen)
+
+    def test_rows_record_the_generations_of_the_experiment(self):
+        from experiments.generative_baseline.common import RESULT_FIELDS, result_key
+
+        row, other = self._row(60), self._row(100)
+        self.assertIn("configured_n_gen", RESULT_FIELDS)
+        self.assertEqual((row["configured_n_gen"], row["configured_output_size"]), (60, 100))
+        # Another budget is another run, as for the methods that search in generations.
+        self.assertNotEqual(result_key(row), result_key(other))
+
+    def test_rows_saved_without_the_column_belong_to_the_default_budget(self):
+        import csv
+        from unittest.mock import patch
+
+        from experiments.generative_baseline.common import (
+            RESULT_FIELDS, read_success_keys, result_key,
+        )
+
+        row = {**self._row(100), "status": "success"}
+        old_fields = [name for name in RESULT_FIELDS if name != "configured_n_gen"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results_pcd.csv"
+            with path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, old_fields, extrasaction="ignore")
+                writer.writeheader()
+                writer.writerow(row)
+            with patch("src.metrics.evaluation_references_are_current", return_value=True):
+                keys = read_success_keys(path)
+        self.assertEqual(keys, {result_key(row)})
+        self.assertNotIn(result_key(self._row(60)), keys)
+
+    def test_the_runner_takes_the_generations_from_the_main_file(self):
+        from experiments.generative_baseline import run as generative_run
+
+        default, _ = generative_run.parse_args(["--dry-run"])
+        self.assertEqual(default.n_gen, load_shared_settings()["n_gen"])
+        with tempfile.TemporaryDirectory() as directory:
+            path = _shared_file(directory, n_gen=60)
+            shared, _ = generative_run.parse_args(["--shared-config", str(path), "--dry-run"])
+        chosen, _ = generative_run.parse_args(["--n-gen", "40", "--dry-run"])
+        self.assertEqual((shared.n_gen, chosen.n_gen), (60, 40))
+
+    def test_the_unified_entry_forwards_the_generations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = _shared_file(directory)
+            options = ["--methods", "MOBO-Vallina,PCD", "--main-config", str(path), "--dry-run"]
+            plain = dict(run_all_methods.build_commands(run_all_methods.parse_args(options)))
+            chosen = dict(run_all_methods.build_commands(
+                run_all_methods.parse_args([*options, "--n-gen", "60"])
+            ))
+        self.assertNotIn("--n-gen", plain["generative"])
+        for group in ("dl_mobo", "generative"):
+            self.assertEqual(_option(chosen[group], "--n-gen"), "60")
+
+
 if __name__ == "__main__":
     unittest.main()

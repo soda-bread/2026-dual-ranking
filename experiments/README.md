@@ -287,10 +287,12 @@ upstream commit `64773b5`; discrete designs are evaluated as they are.
 `run_baselines.py` also scores `D(best)`, the best `pop_size` solutions of the N
 offline samples, as the reference entry of Off-MOO-Bench
 (`results/results_d_best.csv`). As upstream, D(best) has one hypervolume, which
-is entered at all three percentiles. Its column `HVreal_reevaluated` scores
-the same designs with the objective function of the task; the summary reports
-its mean and standard deviation and does not rank it. The root README
-describes the protocol in full.
+is entered at all three percentiles. Its designs are selected by their stored
+objective values and scored after the objective function of the task has
+evaluated them, as the solutions of every method are. The column
+`HVreal_stored` keeps the hypervolume of the stored values, which
+Off-MOO-Bench reports; the summary lists its mean and standard deviation and
+does not rank it. The root README describes the protocol in full.
 
 Three things are the same for every method and come from the Off-MOO-Bench
 code:

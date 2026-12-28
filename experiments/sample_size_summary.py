@@ -22,9 +22,10 @@ import pandas as pd
 # are removed (the 100th, 75th and 50th percentile of Off-MOO-Bench).
 HV_METRICS = ("HVreal", "HVreal_75th", "HVreal_50th")
 METRICS = ("MSEpre", "MSEsur_real", *HV_METRICS)
-# Reported with mean and Std, not ranked: the D(best) designs as the true
-# objective function evaluates them (experiments/d_best.py).
-REFERENCE_METRICS = ("HVreal_reevaluated",)
+# Reported with mean and Std, not ranked: the hypervolume of the stored
+# objective values of D(best), the number Off-MOO-Bench reports.  D(best) is
+# ranked by HVreal, the true evaluation of its designs (experiments/d_best.py).
+REFERENCE_METRICS = ("HVreal_stored",)
 RANK_SETTING_KEYS = ["dataset_source", "configured_n_gen", "configured_pop_size", "training_size"]
 PROBLEM_KEYS = [*RANK_SETTING_KEYS[:-1], "problem", "method", "training_size"]
 # One run.  The benchmark's tables call it a seed.

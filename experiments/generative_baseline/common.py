@@ -21,11 +21,16 @@ from experiments.generative_baseline import BASELINE_NAMES, PROTOCOL_VERSION
 from experiments.shared_settings import apply_shared_settings
 
 
+# Generations of the rows that were saved before the column existed: those of
+# the default budget, as the summary reads such rows.
+DEFAULT_COMPARISON_N_GEN = 100
+
 RESULT_FIELDS = (
     "problem", "method", "dataset_source", "protocol_version",
     "configuration_hash", "training_size", "offline_sample_size", "fit_size",
     "test_size", "offline_seed", "model_seed", "opt_seed",
-    "subset_indices_hash", "configured_output_size", "MSEpre", "MSEsur_real",
+    "subset_indices_hash", "configured_n_gen", "configured_output_size",
+    "MSEpre", "MSEsur_real",
     "HVreal", "HVreal_75th", "HVreal_50th", "objective_min",
     "objective_max", "hv_reference_point_normalized",
     "submitted_solution_count",
@@ -327,7 +332,16 @@ def current_protocol_version(problem):
     return problem_search_protocol(version, problem, re22_revision=2, discrete_revision=2)
 
 
-def base_row(problem, method, size, offline_seed, opt_seed, data, output_size, config_hash):
+def base_row(
+    problem, method, size, offline_seed, opt_seed, data, output_size, config_hash, n_gen
+):
+    """Identity of one run.
+
+    A generative method has no generations.  ``n_gen`` is that of the methods
+    it is compared with; with ``output_size`` it names the budget of the
+    experiment, so that the summary ranks the run in the same group.
+    """
+
     return {
         "problem": problem,
         "method": method,
@@ -342,6 +356,7 @@ def base_row(problem, method, size, offline_seed, opt_seed, data, output_size, c
         "model_seed": int(offline_seed),
         "opt_seed": int(opt_seed),
         "subset_indices_hash": subset_hash(data),
+        "configured_n_gen": int(n_gen),
         "configured_output_size": int(output_size),
         "status": "failed",
         "error_message": "",
@@ -349,9 +364,16 @@ def base_row(problem, method, size, offline_seed, opt_seed, data, output_size, c
 
 
 def result_key(row):
+    """Identity of a run.  A row without ``configured_n_gen`` predates the column."""
+
+    row = {
+        **row,
+        "configured_n_gen": row.get("configured_n_gen") or DEFAULT_COMPARISON_N_GEN,
+    }
     return tuple(row[name] for name in (
         "protocol_version", "configuration_hash", "problem", "method",
-        "training_size", "offline_seed", "opt_seed", "configured_output_size",
+        "training_size", "offline_seed", "opt_seed", "configured_n_gen",
+        "configured_output_size",
     ))
 
 
@@ -375,8 +397,12 @@ def read_success_keys(path: Path):
                 and not candidate_archive_exists(run_directory(path), row)
             ):
                 continue
-            for name in ("training_size", "offline_seed", "opt_seed", "configured_output_size"):
-                row[name] = int(row[name])
+            row["configured_n_gen"] = row.get("configured_n_gen") or DEFAULT_COMPARISON_N_GEN
+            for name in (
+                "training_size", "offline_seed", "opt_seed", "configured_n_gen",
+                "configured_output_size",
+            ):
+                row[name] = int(float(row[name]))
             keys.add(result_key(row))
     return keys
 
@@ -387,7 +413,14 @@ def append_row(path: Path, row: dict[str, Any]) -> None:
     append_csv_rows(path, RESULT_FIELDS, [row])
 
 
-def complete_row(row, evaluation, training_time, generation_time, candidate_path, mse_pre=np.nan):
+def complete_row(
+    row, evaluation, training_time, generation_time, candidate_path, mse_pre=np.nan,
+    submitted_count=None,
+):
+    """Fill a successful row.  ``submitted_count``: designs the method returned."""
+
+    if submitted_count is None:
+        submitted_count = row["configured_output_size"]
     row.update({
         "MSEpre": mse_pre,
         "MSEsur_real": evaluation["MSEsur_real"],
@@ -397,7 +430,7 @@ def complete_row(row, evaluation, training_time, generation_time, candidate_path
         "objective_min": json.dumps(evaluation["objective_min"].tolist()),
         "objective_max": json.dumps(evaluation["objective_max"].tolist()),
         "hv_reference_point_normalized": json.dumps(evaluation["normalized_ref"].tolist()),
-        "submitted_solution_count": int(row["configured_output_size"]),
+        "submitted_solution_count": int(submitted_count),
         "number_of_feasible_solutions": int(len(evaluation["candidates"])),
         "runtime_training": float(training_time),
         "runtime_generation": float(generation_time),

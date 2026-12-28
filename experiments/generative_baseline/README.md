@@ -61,7 +61,11 @@ the calls of upstream `paretoflow_experiments.py` on the `N` offline rows:
 5. **Selection**: as the end of `paretoflow_sample`. Upstream
    `remove_duplicates` drops repeated designs, the rest is denormalized, and
    `output_size` designs are kept by non-dominated rank and crowding distance
-   of the proxy predictions, with the Off-MOO-Bench selection code.
+   of the proxy predictions, with the Off-MOO-Bench selection code. When
+   fewer unique designs than `output_size` are left, all of them are returned,
+   as upstream does: the run is a success, the set is scored as it is and is
+   not filled up, and `submitted_solution_count` holds its size. A PCD run
+   returns `output_size` designs or fails.
 
 The `proxy` and `paretoflow` blocks of `config.yaml` carry upstream's argument
 names and values; a unit test compares them with upstream
@@ -265,6 +269,13 @@ output directory. Final candidates are stored in its `candidates/<method>/`
 subdirectory. Resume also reads a `generative_baselines.csv` of an older run
 that lies directly in the output directory.
 Successful rows are resumed by default. Use `--no-resume` to force a rerun.
+
+A generative run has no generations. Its rows still carry `configured_n_gen`,
+the generations of the methods it is compared with (`n_gen` of the shared
+settings, or `--n-gen`), next to `configured_output_size`: the two name the
+budget of the experiment, and the summary ranks the rows of one budget
+together. Another `n_gen` is therefore another run, as it is for MOBO and
+D(best). A row saved before the column existed counts as 100 generations.
 
 ## Implementation Scope
 

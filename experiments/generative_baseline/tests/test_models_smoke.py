@@ -593,12 +593,68 @@ class ModelSmokeTest(unittest.TestCase):
                     method=method, problem="zdt1", training_size=rows_total, offline_seed=1,
                     opt_seeds=[1], all_training_sizes=(rows_total,),
                     subset_cache_dir=Path(directory), output_dir=Path(directory),
-                    output_size=4, method_config={}, proxy_config={}, device_name="cpu",
+                    output_size=4, n_gen=100, method_config={}, proxy_config={},
+                    device_name="cpu",
                     completed=set(),
                 )
                 self.assertEqual(rows[0]["status"], "success", rows[0]["error_message"])
+                self.assertEqual(rows[0]["submitted_solution_count"], 4)
                 self.assertEqual(rows[0]["fit_size"], expected)
                 self.assertEqual(rows[0]["training_size"], rows_total)
+
+    def test_paretoflow_may_submit_fewer_designs_than_requested(self):
+        """The user's decision of 2026-12-28: a short ParetoFlow set is scored as it is."""
+
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from experiments.generative_baseline import core
+
+        self.assertEqual(core.MAY_SUBMIT_FEWER, ("ParetoFlow",))
+        for count in (1, 3, 4):
+            core.check_candidate_count("ParetoFlow", np.zeros((count, 3)), 4)
+        for candidates in (np.zeros((0, 3)), np.zeros((5, 3)), np.zeros(4)):
+            with self.assertRaisesRegex(ValueError, "1 to 4"):
+                core.check_candidate_count("ParetoFlow", candidates, 4)
+        core.check_candidate_count("PCD", np.zeros((4, 3)), 4)
+        with self.assertRaisesRegex(ValueError, "exactly 4"):
+            core.check_candidate_count("PCD", np.zeros((3, 3)), 4)
+
+        rows_total = len(self.data["X_train"])
+        evaluation = {
+            "candidates": np.zeros((3, 3)), "real_y": np.zeros((3, 2)), "surrogate_y": np.zeros((3, 2)),
+            "MSEsur_real": 0.0, "HVreal": 1.0, "HVreal_75th": 1.0, "HVreal_50th": 1.0,
+            "objective_min": np.zeros(2), "objective_max": np.ones(2), "normalized_ref": np.ones(2),
+        }
+        data = dict(self.data, offline_indices=np.arange(rows_total))
+        for method, status in (("ParetoFlow", "success"), ("PCD", "failed")):
+            with (
+                self.subTest(method=method),
+                tempfile.TemporaryDirectory() as directory,
+                patch.object(core, "load_data", return_value=(self.task, data)),
+                patch.object(core, "_fit", return_value=SimpleNamespace()),
+                patch.object(core, "_proxy_mse", return_value=0.5),
+                # Three designs where four were requested.
+                patch.object(core, "_generate", return_value=(np.zeros((3, 3)), None)),
+                patch.object(core, "evaluate_candidates", return_value=evaluation),
+            ):
+                row = core.run_group(
+                    method=method, problem="zdt1", training_size=rows_total, offline_seed=1,
+                    opt_seeds=[1], all_training_sizes=(rows_total,),
+                    subset_cache_dir=Path(directory), output_dir=Path(directory),
+                    output_size=4, n_gen=100, method_config={}, proxy_config={},
+                    device_name="cpu", completed=set(),
+                )[0]
+                self.assertEqual(row["status"], status, row["error_message"])
+                if status == "success":
+                    self.assertEqual(
+                        (row["configured_output_size"], row["submitted_solution_count"],
+                         row["number_of_feasible_solutions"]),
+                        (4, 3, 3),
+                    )
+                else:
+                    self.assertIn("exactly 4", row["error_message"])
 
     def test_sampler_clips_on_every_continuous_task(self):
         """Upstream commit 64773b5: ``paretoflow_sample`` also repairs the
@@ -711,8 +767,10 @@ class ModelSmokeTest(unittest.TestCase):
         np.testing.assert_allclose(
             selected[np.argsort(selected[:, 0])], expected, atol=1e-6
         )
-        # More requested than unique designs: the five unique designs remain.
+        # More requested than unique designs: the five unique designs remain,
+        # with either selection.
         self.assertEqual(len(select_solutions(upstream, archive, proxy, 10, False)), 5)
+        self.assertEqual(len(select_solutions(upstream, archive, proxy, 10, True)), 5)
 
         # keep_upstream_selection calls the upstream function as it is, with
         # the index function of upstream main.
