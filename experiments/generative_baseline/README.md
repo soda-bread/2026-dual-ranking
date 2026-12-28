@@ -44,6 +44,8 @@ ParetoFlow runs the implementation vendored under
 the calls of upstream `paretoflow_experiments.py` on the `N` offline rows:
 
 1. Designs and objectives are z-scored with the statistics of the `N` rows.
+   On a task of categorical designs the designs are first replaced by
+   their logits (upstream `to_logits`), as the upstream scripts do.
 2. **Proxies** (`train_proxies`): upstream `MultipleModels`, `get_dataloader`
    and `SingleModelBaseTrainer`. One 2048-2048 MLP per objective, 200 epochs,
    batch size 128, Adam at 0.001 decayed by 0.98 per epoch, a random 90%/10%
@@ -59,19 +61,35 @@ the calls of upstream `paretoflow_experiments.py` on the `N` offline rows:
    the upstream arguments (1,000 steps, 5 offspring, `n_obj + 1` neighbours,
    guidance scale 2 from `t = 0.8`, D-best initialization).
 5. **Selection**: as the end of `paretoflow_sample`. Upstream
-   `remove_duplicates` drops repeated designs, the rest is denormalized, and
-   `output_size` designs are kept by non-dominated rank and crowding distance
-   of the proxy predictions, with the Off-MOO-Bench selection code. When
-   fewer unique designs than `output_size` are left, all of them are returned,
-   as upstream does: the run is a success, the set is scored as it is and is
-   not filled up, and `submitted_solution_count` holds its size. A PCD run
-   returns `output_size` designs or fails.
+   `remove_duplicates` drops repeated rows, the rest is denormalized and, on
+   a discrete problem, decoded, and `output_size` designs are kept by
+   non-dominated rank and crowding distance of the proxy predictions, with
+   the Off-MOO-Bench selection code. When fewer unique designs than
+   `output_size` are left, all of them are returned, as upstream does: the
+   run is a success, the set is scored as it is and is not filled up, and
+   `submitted_solution_count` holds its size. A PCD run returns `output_size`
+   designs or fails.
 
 The `proxy` and `paretoflow` blocks of `config.yaml` carry upstream's argument
 names and values; a unit test compares them with upstream
 `paretoflow_args.py`. A second unit test checks that the trained proxies and
 flow model equal those of the upstream statements bit for bit, given the same
 rows, seed and batches.
+
+Two steps are corrections of the upstream code by default: the scores of
+the start designs and the inputs of the selection, both described below. The
+ParetoFlow of the default run is therefore a corrected version of the
+official implementation and is to be declared as such where its results are
+reported. `keep_upstream_initial_scores: true` and `keep_upstream_selection:
+true` together restore the two upstream steps.
+
+Two more steps concern the 27 discrete problems, on which the upstream code
+either stops with an error or has no decoding: the logits of the category
+tasks and the decoding before the selection, both described below. They
+follow the design of the upstream code and repair it where it does not run,
+and belong to the same declaration. `logits_on_category_tasks: false` and
+`select_after_decoding: false` restore what this adapter did before
+2026-12-28.
 
 What differs from an upstream run, besides the common protocol below:
 
@@ -103,27 +121,84 @@ What differs from an upstream run, besides the common protocol below:
   1.9 GB at `N = 1000`.
 - **Start designs.** The sampler starts from one offline design per weight
   vector, 300 or more. A dataset with fewer rows is repeated.
+- **Scores of the start designs (correction).** For every weight vector,
+  upstream's D-best initialization takes the offline design with the largest
+  weighted sum of the standardized objectives and stores that sum as the
+  score that an offspring has to beat. The objectives are minimized, so this
+  is the worst offline design of the weight vector. The score of an offspring
+  is a weighted sum of negated proxy predictions, the opposite direction. The
+  default, `keep_upstream_initial_scores: false`, hands the initialization
+  the negated standardized objectives: the start design is the best offline
+  design of its weight vector, and its score has the direction of the scores
+  of the offspring. With `true` the initialization runs as upstream.
 - **No true evaluations inside the sampler.** Upstream's sampler calls the
   true problem for a hypervolume that it prints. Here that call returns proxy
   predictions; the true objectives are queried only by the shared evaluator.
-- **Selection inputs.** The sampler returns one design per weight vector,
-  300 or more, and upstream's `get_N_non_dominated_solutions` keeps
-  `output_size` of them. It gives the proxies denormalized designs, although
-  they were trained on normalized ones, and ranks the negated predictions as
-  if they were minimized. The default, `keep_upstream_selection: true`, calls
-  the upstream function as it is. With `false` the proxies predict from
-  normalized designs and the predictions are ranked as minimized objectives.
+- **Selection inputs (correction).** The sampler returns one design per
+  weight vector, 300 or more, and upstream's `get_N_non_dominated_solutions`
+  keeps `output_size` of them. It gives the proxies denormalized designs,
+  although they were trained on normalized ones, and ranks the negated
+  predictions as if they were minimized. With the default,
+  `keep_upstream_selection: false`, the proxies predict from normalized
+  designs and the predictions are ranked as minimized objectives, with the
+  same selection code. With `true` the upstream function is called as it is.
+- **One remaining design.** When the duplicates of the archive leave one
+  design, the upstream selection squeezes the row dimension of its
+  predictions away and its sorting fails, in the sampler and in the final
+  selection. `selection_keeps_single_design` returns the one design in that
+  case; with two or more designs the upstream function runs unchanged.
 - **Rows of the last front.** That upstream function takes its row numbers
   from `get_N_nondominated_indices` of `off_moo_bench/utils.py`. At the
   pinned revision this function returns positions inside the last front as
   rows of the archive; upstream commit 03c0867 fixed it.
   `selection_indices_of_upstream_main` puts the function of upstream `main`
   (commit 64773b5) in place while the selection runs.
-- **Discrete tasks.** Upstream's ParetoFlow stops with an error on the MO-NAS
-  and sequence tasks (it unpacks three array dimensions from two-dimensional
-  logits) and has no decoding for permutations. Here the integer designs are
-  modelled as real vectors and the returned designs are decoded by
-  `project_discrete_decisions`.
+- **Category tasks: logits (correction).** On a discrete task the upstream
+  scripts replace the designs by `task.to_logits` of them, so that the
+  proxies and the flow model work on logits, and decode the samples with
+  `to_integers`. The default run has 16 such tasks: 13 MO-NAS tasks,
+  NASBench201Test, Regex and ZINC. On all of them the scripts stop with an
+  error: they unpack three array dimensions from logits that have two,
+  because the positions differ in their number of classes. With the default,
+  `logits_on_category_tasks: true`, the models take the same logits as one
+  row per design, z-scored with the statistics of the `N` rows, and the
+  sampler receives the logits of its start designs from the adapter instead
+  of calling `to_logits` itself. Sampled logits are decoded position by
+  position (`aligned_to_integers`, the decoding of the neural baselines;
+  upstream's `to_integers` reads columns of other positions) and moved into
+  the bounds. The network, the training and the sampler are unchanged; only
+  the number of input columns grows, from 26 to 57 on C-10/MOP1 and from 4
+  to 112 on Regex. With `false` the models take the integers of the designs
+  and a sampled row is rounded to the nearest design. In the three runs per
+  problem of the measurement under "Decoding before the selection" (`N = 50`,
+  both encodings with `select_after_decoding: true`), the 100th-percentile
+  hypervolume on Regex was 4.91, 5.76 and 4.91 with logits and 6.32, 5.81
+  and 6.47 with integers; on C-10/MOP1 it was 4.36, 4.37 and 4.37 against
+  4.32, 4.38 and 4.38. One offline seed does not rank the two encodings.
+- **Permutation tasks.** A permutation task is not a discrete task upstream,
+  and upstream has no decoding for its samples. The 11 permutation tasks are
+  modelled as real vectors with either setting, and a sampled row becomes
+  the permutation of its ranks (`project_discrete_decisions`).
+- **Decoding before the selection (correction).** Upstream's sampler decodes
+  the rows of a discrete task before it selects among them, and its
+  `remove_duplicates` compares the rows before the decoding, within `1e-3`.
+  Different rows decode to one design, so the selected set repeats designs.
+  With the default, `select_after_decoding: true`, the rows of a discrete
+  problem are decoded after `remove_duplicates`, a design that occurs more
+  than once is kept once (at its first row), the proxies predict from the
+  decoded designs, and at most `output_size` of them are selected. With
+  `false`, `output_size` rows are selected first and decoded afterwards.
+  Measured at `N = 50` with offline seed 1 and generation seeds 1 to 3: the
+  100 designs submitted with `false` held 12 to 14 different designs on
+  C-10/MOP1, 24 to 50 on Bi-TSP-20 and 42 to 47 on Regex (the models taking
+  integers). With `true`, 23 to 26, 53 to 89 and 70 to 88 designs were
+  submitted, each once; with logits as well, 19 to 30 on C-10/MOP1 and 35 to
+  41 on Regex. With integers in both cases, the 100th-percentile
+  hypervolume of a run rose by 0.08 to 0.22 on Bi-TSP-20, by 0 to 0.51 on
+  Regex and by 0 to 0.01 on C-10/MOP1: the designs submitted with `true`
+  include every different design submitted with `false`. The 75th and 50th
+  percentiles are taken over fewer designs than before.
+  Continuous problems are not affected.
 - **One decision variable.** Upstream's sampler squeezes the designs that it
   stores and the two archives that it stacks. With one variable (VLMOP1) the
   stored designs then have two different shapes and `torch.stack` stops with

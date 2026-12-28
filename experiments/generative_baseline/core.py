@@ -37,14 +37,16 @@ def _fit(method, problem, data, method_config, proxy_config, model_seed, device,
 
         # Upstream trains on the whole official training pool, ``task.x``.
         return fit_paretoflow(
-            data, method_config, proxy_config, model_seed, device, len(task.x)
+            data, method_config, proxy_config, model_seed, device, len(task.x),
+            task=task,
         )
     raise ValueError(f"Unknown generative baseline: {method!r}.")
 
 
 # Methods whose run may submit fewer designs than output_size.  ParetoFlow
 # removes the duplicates of its archive and, as upstream, returns the designs
-# that are left; they are scored as they are, without a fill-up.
+# that are left; they are scored as they are, without a fill-up.  On a
+# discrete problem a decoded design that occurs more than once counts once.
 MAY_SUBMIT_FEWER = ("ParetoFlow",)
 
 

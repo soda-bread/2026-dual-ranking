@@ -107,11 +107,43 @@ paretoflow:
   # dataset.  With 50 to 1,000 offline rows the validation part is this share
   # of N, taken from the end of the subset.
   validation_fraction: 0.1
+  # Start designs of the sampler (fm_init_method: d_best): one offline design
+  # per weight vector, with the score that an offspring has to beat.  The
+  # score of an offspring is a weighted sum of negated proxy predictions.
+  # false: the start design has the largest weighted sum of the negated
+  # standardized objectives, the direction of the scores of the offspring.
+  # This is a correction of the upstream code.
+  # true: as upstream, which takes the largest weighted sum of the
+  # standardized objectives themselves: the worst offline design of a weight
+  # vector, with a score of the opposite sign.
+  keep_upstream_initial_scores: false
+  # Reduction of the sampler's archive to output_size designs.
+  # false: by the proxies' predictions from normalized designs, ranked as
+  # minimized objectives.  This is a correction of the upstream code.
   # true: as upstream, whose selection gives the proxies denormalized designs
   # and ranks the negated predictions as if they were minimized.
-  # false: the returned archive is reduced to output_size by the proxies'
-  # predictions from normalized designs, ranked as minimized objectives.
-  keep_upstream_selection: true
+  keep_upstream_selection: false
+  # Tasks of categorical designs: MO-NAS, NASBench201Test, Regex and ZINC.
+  # true: the proxies and the flow model take the logits of the designs
+  # (upstream to_logits, one row per design), which is the design of the
+  # upstream scripts.  Their statements read the logits as three-dimensional
+  # and stop on these tasks, so the logits are handed over as they are, and
+  # sampled logits are decoded position by position, as the neural baselines
+  # decode.  This is a correction of the upstream code.
+  # false: the models take the integers of the designs, and a sampled row is
+  # rounded to the nearest design.
+  # The permutation tasks are not discrete tasks upstream; their designs are
+  # real vectors with either value.
+  logits_on_category_tasks: true
+  # Discrete problems only.
+  # true: the sampled rows are decoded before the selection, as upstream's
+  # sampler decodes them.  Upstream removes only rows that agree before the
+  # decoding; here a decoded design that occurs more than once is kept once,
+  # and the proxies rank the decoded designs.  Fewer than output_size designs
+  # are submitted as they are.  This is a correction of the upstream code.
+  # false: output_size rows are selected first and decoded afterwards, so the
+  # submitted designs may repeat.
+  select_after_decoding: true
   # true: the sampler clips its samples to the bounds of every continuous
   # task, as upstream does since commit 64773b5 (2026-12-02).
   # false: as the pinned upstream revision, which clips only if the problem

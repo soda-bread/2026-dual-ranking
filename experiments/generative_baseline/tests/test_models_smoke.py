@@ -13,6 +13,9 @@ from experiments.generative_baseline.paretoflow import (
     _DesignRows,
     _OfficialPoolTaskAdapter,
     _quiet,
+    design_decoder,
+    design_encoder,
+    first_occurrences,
     fit_paretoflow,
     generate_paretoflow,
     keep_design_dimension,
@@ -54,6 +57,9 @@ def paretoflow_config(**changes):
         "fm_adaptive": False,
         "validation_fraction": 0.25,
         "keep_upstream_selection": False,
+        "keep_upstream_initial_scores": False,
+        "logits_on_category_tasks": True,
+        "select_after_decoding": True,
         "clip_every_continuous_task": True,
         "keep_upstream_final_designs": False,
     }
@@ -209,6 +215,14 @@ class ModelSmokeTest(unittest.TestCase):
             self.assertEqual(config["paretoflow"][key], upstream[key], key)
         for key in PROXY_ARGUMENT_KEYS:
             self.assertEqual(config["proxy"][key], upstream[key], key)
+        # The user's decision of 2026-12-28: the scores of the start designs
+        # and the final selection are corrections of the upstream code.
+        self.assertIs(config["paretoflow"]["keep_upstream_initial_scores"], False)
+        self.assertIs(config["paretoflow"]["keep_upstream_selection"], False)
+        # The user's decision of 2026-12-28: logits on the category tasks,
+        # and decoded designs without repeats before the selection.
+        self.assertIs(config["paretoflow"]["logits_on_category_tasks"], True)
+        self.assertIs(config["paretoflow"]["select_after_decoding"], True)
 
     def test_paretoflow_fit_and_generate(self):
         config = paretoflow_config()
@@ -721,6 +735,132 @@ class ModelSmokeTest(unittest.TestCase):
         self.assertEqual(len(x_60), 60)
         self.assertEqual(len(np.unique(x_60, axis=0)), len(y))
 
+    def test_start_scores_follow_the_direction_of_the_offspring(self):
+        """Upstream's start design of a weight vector is the offline row with
+        the largest weighted sum of the standardized objectives: the worst row
+        of a minimized task, with a score of the opposite sign to the scores
+        of the offspring.  The default hands upstream the negated values."""
+
+        import torch
+
+        from experiments.DL_MOBO_baseline.official_neural import upstream_z_score
+        from src.off_moo_selection import get_N_nondominated_index
+
+        nets = upstream_modules("cpu").nets
+        x, y = self.data["X_train"], self.data["y_train"]
+        proxy = SimpleNamespace(
+            x_scaler=upstream_z_score(x), y_scaler=upstream_z_score(y), device="cpu"
+        )
+        z = proxy.y_scaler.transform(y)
+        # The rows that the sampler starts from, and their second objective.
+        rows = np.asarray(get_N_nondominated_index(y, 3), dtype=int)
+        second = z[rows, 1]
+        weights = torch.tensor([[0.0, 1.0], [1.0, 0.0], [0.5, 0.5]], dtype=torch.float64)
+        for keep_upstream, sign, pick in ((False, -1.0, np.argmin), (True, 1.0, np.argmax)):
+            with self.subTest(keep_upstream=keep_upstream):
+                adapter = _OfficialPoolTaskAdapter(
+                    self.task, self.data, proxy, keep_upstream_initial_scores=keep_upstream
+                )
+                np.testing.assert_array_equal(adapter.normalize_y(y), sign * z)
+                # The min-max values of the printed hypervolume keep their sign.
+                np.testing.assert_allclose(
+                    adapter.normalize_y(y, normalization_method="min-max"),
+                    (y - y.min(axis=0)) / (y.max(axis=0) - y.min(axis=0)),
+                )
+                start = nets.FlowMatching.initialize_pareto_set(
+                    SimpleNamespace(D=3), 3, objectives_weights=weights, task=adapter,
+                    methods="d_best",
+                )
+                # Weight (0, 1): the row with the smallest second objective by
+                # default, the row with the largest one as upstream.
+                design, score = start[0]
+                chosen = int(pick(second))
+                np.testing.assert_allclose(
+                    design.numpy(), proxy.x_scaler.transform(x[rows])[chosen]
+                )
+                self.assertAlmostEqual(float(score), sign * second[chosen])
+        # The default score is the negated objective, as the score of an
+        # offspring is the negated prediction: the best row has the largest.
+        self.assertEqual(-second.min(), (-second).max())
+
+    def test_one_remaining_design_is_selected_and_scored(self):
+        """When the duplicates of the archive leave one design, upstream's
+        selection squeezes the row dimension away and its sorting fails, in
+        the sampler and in the final selection."""
+
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from experiments.generative_baseline import core
+        from experiments.generative_baseline.paretoflow import selection_keeps_single_design
+
+        nets = upstream_modules("cpu").nets
+        config = paretoflow_config()
+        model = fit_paretoflow(self.data, config, self.proxy, 1, "cpu", OFFICIAL_ROWS)
+        classifiers = list(model.proxy.models)
+        name = "get_N_non_dominated_solutions"
+        pinned = vars(nets.FlowMatching)[name]
+        one, two = np.full((1, 3), 0.5), np.array([[0.2, 0.5, 0.5], [0.8, 0.5, 0.5]])
+        with self.assertRaises(Exception):
+            nets.FlowMatching.get_N_non_dominated_solutions(one, np.zeros((1, 2)), 4, classifiers)
+        expected, _ = nets.FlowMatching.get_N_non_dominated_solutions(
+            two, np.zeros((2, 2)), 4, classifiers
+        )
+        with selection_keeps_single_design(nets):
+            kept, _ = nets.FlowMatching.get_N_non_dominated_solutions(
+                one, np.zeros((1, 2)), 4, classifiers
+            )
+            np.testing.assert_array_equal(kept, one)
+            # Two or more rows: the upstream function.
+            several, _ = nets.FlowMatching.get_N_non_dominated_solutions(
+                two, np.zeros((2, 2)), 4, classifiers
+            )
+            np.testing.assert_array_equal(several, expected)
+        self.assertIs(vars(nets.FlowMatching)[name], pinned)
+
+        first_row_only = staticmethod(lambda pareto_set: [pareto_set[0].float()])
+        for keep_upstream in (False, True):
+            with self.subTest(keep_upstream_selection=keep_upstream), patch.object(
+                nets.FlowMatching, "remove_duplicates", first_row_only
+            ):
+                settings = paretoflow_config(keep_upstream_selection=keep_upstream)
+                designs, predicted = generate_paretoflow(
+                    model, self.data, settings, 2, 4, self.task
+                )
+                self.assertEqual((designs.shape, predicted.shape), ((1, 3), (1, 2)))
+                self.assertTrue(np.all(np.isfinite(designs)))
+            self.assertIs(vars(nets.FlowMatching)[name], pinned)
+
+        # The run: one design is submitted, evaluated and scored.
+        rows_total = len(self.data["X_train"])
+        everything = np.vstack((self.data["y_train"], self.data["y_test"]))
+        data = dict(
+            self.data, offline_indices=np.arange(rows_total),
+            metric_reference_values=everything,
+        )
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(core, "load_data", return_value=(self.task, data)),
+            patch.object(core, "_fit", return_value=model),
+            patch.object(core, "_proxy_mse", return_value=0.5),
+            patch.object(nets.FlowMatching, "remove_duplicates", first_row_only),
+        ):
+            row = core.run_group(
+                method="ParetoFlow", problem="zdt1", training_size=rows_total,
+                offline_seed=1, opt_seeds=[2], all_training_sizes=(rows_total,),
+                subset_cache_dir=Path(directory), output_dir=Path(directory),
+                output_size=4, n_gen=100, method_config=config, proxy_config=self.proxy,
+                device_name="cpu", completed=set(),
+            )[0]
+        self.assertEqual(row["status"], "success", row["error_message"])
+        self.assertEqual(
+            (row["configured_output_size"], row["submitted_solution_count"],
+             row["number_of_feasible_solutions"]),
+            (4, 1, 1),
+        )
+        self.assertTrue(np.isfinite([row["HVreal"], row["HVreal_75th"], row["HVreal_50th"]]).all())
+
     def test_selection_removes_duplicates_and_ranks_minimized_predictions(self):
         import torch
 
@@ -798,6 +938,168 @@ class ModelSmokeTest(unittest.TestCase):
         np.testing.assert_array_equal(
             selected[np.lexsort(selected.T)], unique[rows][np.lexsort(unique[rows].T)]
         )
+
+    @staticmethod
+    def category_task(classes=(3, 3, 3)):
+        """A task of categorical designs with upstream's logits functions."""
+
+        from experiments.DL_MOBO_baseline.test_search_space import _discrete_dataset
+
+        dataset = _discrete_dataset(classes)
+        upper = np.asarray(classes, dtype=float) - 1.0
+        return SimpleNamespace(
+            problem=SimpleNamespace(
+                name="c10mop1", n_var=len(classes), xl=np.zeros(len(classes)), xu=upper
+            ),
+            is_discrete=True, dataset=dataset,
+            to_logits=dataset.to_logits, to_integers=dataset.to_integers,
+        )
+
+    @staticmethod
+    def category_data():
+        every = np.array(
+            [[a, b, c] for a in range(3) for b in range(3) for c in range(3)], dtype=float
+        )
+        x = every[np.random.default_rng(5).permutation(len(every))]
+        y = np.column_stack((x[:, 0] + 0.1 * x[:, 2], (2.0 - x[:, 0]) + 0.1 * x[:, 1]))
+        return {"X_train": x[:22], "y_train": y[:22], "X_test": x[22:], "y_test": y[22:]}
+
+    def test_category_designs_are_encoded_as_logits(self):
+        """Upstream trains ParetoFlow on ``to_logits`` of a discrete task; its
+        statements unpack three sizes from the two-dimensional result."""
+
+        task, data = self.category_task(), self.category_data()
+        config = paretoflow_config()
+        x = data["X_train"]
+
+        logits = task.to_logits(x.astype(np.int64))
+        self.assertEqual(logits.shape, (len(x), 9))
+        with self.assertRaises(ValueError):
+            _, _, _ = tuple(logits.shape)  # paretoflow_experiments.py
+
+        encode_x = design_encoder(task, config)
+        np.testing.assert_array_equal(encode_x(x), logits)
+        # The switch, a continuous task and a permutation task: no encoder.
+        self.assertIsNone(design_encoder(task, paretoflow_config(logits_on_category_tasks=False)))
+        self.assertIsNone(design_encoder(self.task, config))
+        self.assertIsNone(design_encoder(None, config))
+        permutation = SimpleNamespace(problem=SimpleNamespace(name="bitsp20"), is_discrete=False)
+        self.assertIsNone(design_encoder(permutation, config))
+
+        model = fit_paretoflow(data, config, self.proxy, 1, "cpu", OFFICIAL_ROWS, task=task)
+        self.assertEqual(model.flow.D, 9)
+        np.testing.assert_allclose(model.proxy.x_scaler.mean, logits.mean(axis=0))
+        # Predictions take designs, not logits.
+        self.assertEqual(model.proxy.predict(data["X_test"]).shape, (5, 2))
+
+        # The sampler starts from the logits of the offline designs.
+        adapter = _OfficialPoolTaskAdapter(task, data, model.proxy)
+        self.assertFalse(adapter.is_continuous)
+        self.assertFalse(adapter.is_discrete or adapter.is_sequence)
+        start_x, start_y = adapter.get_N_non_dominated_solutions(N=5)
+        self.assertEqual(start_x.shape, (5, 9))
+        from src.off_moo_selection import get_N_nondominated_index
+
+        rows = get_N_nondominated_index(data["y_train"], 5)
+        np.testing.assert_array_equal(start_x, logits[rows])
+        np.testing.assert_array_equal(start_y, data["y_train"][rows])
+        self.assertEqual(adapter.denormalize_x(np.zeros(18)).shape, (2, 9))
+
+        # Sampled logits are decoded position by position, inside the bounds.
+        from experiments.DL_MOBO_baseline.core import aligned_to_integers
+
+        decode = design_decoder(task, model.proxy)
+        sampled = np.random.default_rng(6).normal(size=(40, 9))
+        np.testing.assert_array_equal(
+            decode(sampled),
+            aligned_to_integers(task.dataset, sampled, task.problem.xl, task.problem.xu),
+        )
+        np.testing.assert_array_equal(decode(logits), x)
+        self.assertFalse(
+            np.array_equal(decode(sampled), np.asarray(task.to_integers(sampled)))
+        )
+
+        for keep_upstream in (False, True):
+            with self.subTest(keep_upstream_selection=keep_upstream):
+                settings = paretoflow_config(keep_upstream_selection=keep_upstream)
+                designs, predicted = generate_paretoflow(model, data, settings, 2, 4, task)
+                self.assertEqual(designs.shape[1], 3)
+                self.assertTrue(1 <= len(designs) <= 4)
+                self.assertEqual(predicted.shape, (len(designs), 2))
+                np.testing.assert_array_equal(designs, np.rint(designs))
+                self.assertTrue(np.all((designs >= 0) & (designs <= 2)))
+                # No design is submitted twice.
+                self.assertEqual(len(np.unique(designs, axis=0)), len(designs))
+
+        # The switch: the models take the three integers of a design.
+        settings = paretoflow_config(logits_on_category_tasks=False)
+        numeric = fit_paretoflow(data, settings, self.proxy, 1, "cpu", OFFICIAL_ROWS, task=task)
+        self.assertEqual(numeric.flow.D, 3)
+        self.assertIsNone(numeric.proxy.encode_x)
+        designs, _ = generate_paretoflow(numeric, data, settings, 2, 4, task)
+        np.testing.assert_array_equal(designs, np.rint(designs))
+        self.assertEqual(len(np.unique(designs, axis=0)), len(designs))
+
+    def test_decoded_designs_are_selected_without_repeats(self):
+        """Rows that differ before the decoding decode to one design.  It is
+        kept once, and the proxies rank the decoded designs."""
+
+        import torch
+
+        from experiments.DL_MOBO_baseline.core import Predictor, Standardizer
+
+        class First(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.anchor = torch.nn.Parameter(torch.zeros(1))
+
+            def forward(self, x):
+                return x[:, :1] + x[:, 1:2]
+
+        class Second(First):
+            def forward(self, x):
+                return 1.0 - x[:, :1] + x[:, 1:2]
+
+        identity = Standardizer(mean=np.zeros(2), scale=np.ones(2))
+        proxy = Predictor(
+            models=(First(), Second()), x_scaler=identity, y_scaler=identity,
+            device=torch.device("cpu"), joint=False,
+        )
+        upstream = upstream_modules("cpu")
+        archive = np.array(
+            [[0.1, 0.0], [0.9, 0.0], [0.2, 0.0], [1.1, 0.0], [0.4, 1.0], [2.0, 0.0]],
+            dtype=np.float32,
+        )
+
+        def decode(rows):
+            return np.rint(rows).astype(np.int64)
+
+        np.testing.assert_array_equal(first_occurrences(decode(archive)), [0, 1, 4, 5])
+        unique = np.array([[0, 0], [1, 0], [0, 1], [2, 0]])
+        # (0, 1) is dominated by (0, 0): the three other designs are kept.
+        selected = select_solutions(upstream, archive, proxy, 3, False, decode=decode)
+        np.testing.assert_array_equal(
+            selected[np.lexsort(selected.T[::-1])], [[0, 0], [1, 0], [2, 0]]
+        )
+        for keep_upstream in (False, True):
+            with self.subTest(keep_upstream_selection=keep_upstream):
+                # More requested than designs: the four designs, once each.
+                everything = select_solutions(
+                    upstream, archive, proxy, 10, keep_upstream, decode=decode
+                )
+                np.testing.assert_array_equal(
+                    everything[np.lexsort(everything.T[::-1])],
+                    unique[np.lexsort(unique.T[::-1])],
+                )
+                some = select_solutions(
+                    upstream, archive, proxy, 2, keep_upstream, decode=decode
+                )
+                self.assertEqual(len(np.unique(some, axis=0)), 2)
+        # Without the decoding the six rows are kept and returned as they
+        # are; decoded afterwards they hold two designs twice.
+        rows = select_solutions(upstream, archive, proxy, 10, False)
+        self.assertEqual(rows.shape, (6, 2))
+        self.assertEqual(len(np.unique(decode(rows), axis=0)), 4)
 
     def test_paretoflow_settings_change_the_configuration_hash(self):
         old = {"algorithm": {"train_steps": 10000}, "proxy": {"epochs": 200}}

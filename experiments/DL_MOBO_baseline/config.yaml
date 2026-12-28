@@ -273,13 +273,14 @@ mobo:
   # objectives.
   keep_upstream_normalization: false
   # Kernel of the MO-NAS and sequence tasks.
+  # false: the differing positions are divided by the number of positions,
+  # the formula of the upstream docstring, for every number of rows.  This is
+  # a correction of the upstream code.
   # true: as upstream, exp(-lengthscale * differing positions / rows of the
   # first argument).  The divisor is the number of GP rows when the kernel is
   # fitted and the number of rows of the population when it is evaluated;
-  # upstream has 256 of each.
-  # false: the differing positions are divided by the number of positions,
-  # the formula of the upstream docstring, for every number of rows.
-  keep_upstream_categorical_kernel: true
+  # upstream has 256 of each, this experiment min(N, 256) and pop_size.
+  keep_upstream_categorical_kernel: false
   # NASBench201Test only.
   # true: the solver of upstream's task table, which lists this task with the
   # continuous ones: qNEHVI on the logits of the designs.  Upstream's own run

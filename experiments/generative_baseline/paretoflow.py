@@ -5,6 +5,20 @@ upstream objects in ``external/offline-moo/off_moo_baselines/paretoflow``.
 This module issues the calls of upstream ``paretoflow_experiments.py``
 (``train_proxies``, ``train_flow_matching``, ``sampling``) on the N-row offline
 dataset of this repository.
+
+Two steps are corrections of the upstream code by default, each with a switch
+that restores upstream: the scores of the start designs follow the direction
+of the scores of the offspring (``keep_upstream_initial_scores``), and the
+final selection gives the proxies normalized designs and ranks their
+predictions as minimized objectives (``keep_upstream_selection``).
+
+Two more steps follow the design of the upstream code where the code itself
+does not run, each with a switch that restores the earlier behaviour of this
+module.  On a task of categorical designs the models take the logits of the
+designs (``logits_on_category_tasks``), as upstream's scripts prepare them.
+On a discrete problem the designs are decoded before the selection, as
+upstream's sampler decodes them, and a design that occurs more than once is
+kept once (``select_after_decoding``).
 """
 
 from __future__ import annotations
@@ -89,6 +103,9 @@ def check_config(config, proxy_config):
         for key in (
             "validation_fraction",
             "keep_upstream_selection",
+            "keep_upstream_initial_scores",
+            "logits_on_category_tasks",
+            "select_after_decoding",
             "clip_every_continuous_task",
             "keep_upstream_final_designs",
         )
@@ -169,6 +186,70 @@ def proxy_training_rows(row_count, proxy_config):
     """
 
     return int((1 - float(proxy_config["proxies_val_ratio"])) * int(row_count))
+
+
+def is_discrete_problem(problem):
+    from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS
+
+    return getattr(problem, "name", None) in DISCRETE_BENCHMARK_PROBLEMS
+
+
+def design_encoder(task, config):
+    """Encoder of the designs of a category task; ``None`` on every other task.
+
+    Upstream's ``train_proxies``, ``train_flow_matching`` and ``sampling``
+    replace the designs of a discrete task by ``task.to_logits`` of them
+    before the z-score, so the proxies and the flow model work on logits.
+    The tasks are those that the neural baselines encode: MO-NAS,
+    NASBench201Test, Regex and ZINC.  A permutation task is not a discrete
+    task upstream, and its designs stay as they are.
+
+    The upstream statements read the logits as ``(rows, positions, classes)``.
+    ``to_logits`` returns ``(rows, columns)`` on these tasks, whose positions
+    differ in their number of classes, and the statements stop there.  The
+    encoder returns the same logits as one row per design.
+
+    ``logits_on_category_tasks: false`` gives the models the integers of the
+    designs, as this module did before.
+    """
+
+    if task is None or not bool(config["logits_on_category_tasks"]):
+        return None
+    if not is_discrete_problem(task.problem) or not getattr(task, "is_discrete", False):
+        return None
+    from experiments.DL_MOBO_baseline.core import logits_encoder
+
+    return logits_encoder(task)
+
+
+def design_decoder(task, proxy, portfolio=True):
+    """Function that turns rows of model inputs into designs of the problem.
+
+    The rows are those of the sampler after ``x_scaler.inverse``.  Logits are
+    decoded position by position (``aligned_to_integers``, the decoding of the
+    neural baselines; upstream's ``to_integers`` reads columns of other
+    positions) and moved into the bounds.  Every other row is decoded by
+    ``decode_candidates``.
+    """
+
+    problem = task.problem
+    if getattr(proxy, "encode_x", None) is None:
+        return lambda rows: decode_candidates(problem, rows, portfolio=portfolio)
+
+    from experiments.DL_MOBO_baseline.core import aligned_to_integers
+
+    def decode(rows):
+        designs = aligned_to_integers(task.dataset, rows, problem.xl, problem.xu)
+        return decode_candidates(problem, designs, portfolio=portfolio)
+
+    return decode
+
+
+def first_occurrences(designs):
+    """Rows that hold the first occurrence of every design, in their order."""
+
+    _, first = np.unique(np.asarray(designs), axis=0, return_index=True)
+    return np.sort(first)
 
 
 class ParetoFlowModel:
@@ -310,11 +391,14 @@ def train_flow_matching(upstream, X, config, model_seed, device, store, steps_pe
     return model_best, nll_val
 
 
-def fit_paretoflow(data, config, proxy_config, model_seed, device, official_rows):
+def fit_paretoflow(
+    data, config, proxy_config, model_seed, device, official_rows, task=None
+):
     """Train the proxies and the flow model on the offline rows of ``data``.
 
     ``official_rows`` is the row count of the dataset that upstream trains on
     for this problem; it sets the optimizer steps between two validations.
+    ``task`` says whether the designs are encoded as logits (``design_encoder``).
     """
 
     from experiments.DL_MOBO_baseline.core import Predictor
@@ -325,6 +409,10 @@ def fit_paretoflow(data, config, proxy_config, model_seed, device, official_rows
     upstream = upstream_modules(device)
     x = matrix(data["X_train"], "X_train")
     y = matrix(data["y_train"], "y_train")
+    encode_x = design_encoder(task, config)
+    if encode_x is not None:
+        # ``X = task.to_logits(X)`` of the upstream scripts.
+        x = matrix(encode_x(x), "logits of X_train")
     # ``ob.make(..., x_normalize_method="z-score", y_normalize_method="z-score")``.
     x_scaler = upstream_z_score(x)
     y_scaler = upstream_z_score(y)
@@ -343,6 +431,7 @@ def fit_paretoflow(data, config, proxy_config, model_seed, device, official_rows
         y_scaler=y_scaler,
         device=device,
         joint=False,
+        encode_x=encode_x,
     )
     # The proxies train on a random 90% of the rows and the flow model on
     # the rows before the last 10%; neither is fitted on all N rows.
@@ -355,10 +444,14 @@ def fit_paretoflow(data, config, proxy_config, model_seed, device, official_rows
 class _OfficialPoolTaskAdapter:
     """Expose only the selected official-pool subset to upstream's sampler."""
 
-    def __init__(self, task, data, proxy, clip_every_continuous_task=True):
+    def __init__(
+        self, task, data, proxy, clip_every_continuous_task=True,
+        keep_upstream_initial_scores=False,
+    ):
         from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS
 
         self.problem = task.problem
+        self.keep_upstream_initial_scores = bool(keep_upstream_initial_scores)
         # Upstream ``Task.is_continuous`` (commit 64773b5): the sampler clips
         # its samples to the bounds of such a task.
         self.is_continuous = bool(clip_every_continuous_task) and (
@@ -367,6 +460,14 @@ class _OfficialPoolTaskAdapter:
         self.proxy = proxy
         self.x = matrix(data["X_train"], "X_train")
         self.y = matrix(data["y_train"], "y_train")
+        # Rows as the models take them before the z-score: the designs, or
+        # their logits on a category task.  The upstream sampler would call
+        # ``task.to_logits`` itself if ``is_discrete`` were set, and read the
+        # result as three-dimensional; it receives the logits from here.
+        encode_x = getattr(proxy, "encode_x", None)
+        self.model_x = (
+            self.x if encode_x is None else matrix(encode_x(self.x), "logits of X_train")
+        )
         self.xl = np.asarray(self.problem.xl, dtype=float)
         self.xu = np.asarray(self.problem.xu, dtype=float)
         self.nadir_point = np.max(self.y, axis=0)
@@ -383,12 +484,22 @@ class _OfficialPoolTaskAdapter:
         # hypervolume that it only prints.  Keep it standardized; the returned
         # archive is converted to task coordinates in ``select_solutions``.
         # The sampler squeezes the set first; restore its ``(rows, D)`` shape.
-        return np.asarray(values, dtype=float).reshape(-1, self.x.shape[1])
+        return np.asarray(values, dtype=float).reshape(-1, self.model_x.shape[1])
 
     def normalize_y(self, values, normalization_method="z-score"):
         if normalization_method == "min-max":
             return (np.asarray(values, dtype=float) - self._y_min) / self._y_span
-        return self.proxy.y_scaler.transform(values)
+        # The z-scores have one caller, ``initialize_pareto_set``.  It takes
+        # the row with the largest weighted sum of these values as the start
+        # design of a weight vector and stores the sum as the score that an
+        # offspring has to beat.  The scores of the offspring are weighted
+        # sums of negated proxy predictions, which grow as the minimized
+        # objectives fall.  Upstream passes the z-scores as they are: the
+        # start design is the worst offline row of its weight vector, and its
+        # score has the opposite sign.  The negated z-scores give the best
+        # row and a score in the direction of the offspring.
+        scores = self.proxy.y_scaler.transform(values)
+        return scores if self.keep_upstream_initial_scores else -scores
 
     def predict(self, values):
         # The true objectives are queried only by the shared evaluator.
@@ -413,7 +524,7 @@ class _OfficialPoolTaskAdapter:
             # The sampler needs one starting design per weight vector (300 or
             # more); a smaller offline dataset is repeated.
             indices = np.resize(indices, requested)
-        selected_x, selected_y = self.x[indices], self.y[indices]
+        selected_x, selected_y = self.model_x[indices], self.y[indices]
         return (
             selected_x if return_x else None,
             selected_y if return_y else None,
@@ -514,18 +625,60 @@ def selection_indices_of_upstream_main(nets):
         nets.get_N_nondominated_indices = pinned
 
 
-def select_solutions(upstream, archive, proxy, output_size, keep_upstream_selection):
+@contextlib.contextmanager
+def selection_keeps_single_design(nets):
+    """Let upstream's selection run on a set of one design.
+
+    ``get_N_non_dominated_solutions`` squeezes its ``(rows, objectives, 1)``
+    predictions.  With one row that leaves ``(objectives,)``, which the
+    non-dominated sorting rejects.  ``paretoflow_sample`` calls the function
+    on its archive without duplicates, and ``select_solutions`` calls it on
+    the returned designs.  During the block a set of one design is returned
+    as it is, which is the selection of one design; with two or more rows the
+    upstream function runs unchanged.
+    """
+
+    flow_class = nets.FlowMatching
+    name = "get_N_non_dominated_solutions"
+    pinned = vars(flow_class)[name]
+    select = getattr(flow_class, name)
+
+    def select_rows(res_x, res_y, N, classifiers):
+        if len(res_x) == 1 and int(N) >= 1:
+            return res_x, res_y
+        return select(res_x, res_y, N, classifiers)
+
+    setattr(flow_class, name, staticmethod(select_rows))
+    try:
+        yield
+    finally:
+        setattr(flow_class, name, pinned)
+
+
+def select_solutions(
+    upstream, archive, proxy, output_size, keep_upstream_selection, decode=None
+):
     """Reduce the sampler's archive as the end of ``paretoflow_sample`` does.
 
-    Upstream removes duplicates, denormalizes the designs and keeps
-    ``num_solutions`` of them by non-dominated rank and crowding distance of
-    the proxy predictions.  Its ``get_N_non_dominated_solutions`` gives the
-    proxies the denormalized designs, although they were trained on
-    normalized ones, and ranks the negated predictions as if they were
-    minimized.  ``keep_upstream_selection`` calls that function as it is, with
-    the index function of upstream main (``selection_indices_of_upstream_main``);
-    otherwise the proxies predict from normalized designs and the predictions
-    are ranked as minimized objectives with the same selection code.
+    Upstream removes duplicates, denormalizes the rows, decodes them on a
+    discrete task and keeps ``num_solutions`` of them by non-dominated rank
+    and crowding distance of the proxy predictions.
+
+    ``decode`` turns the denormalized rows into designs before the selection
+    (discrete problems).  Upstream's duplicates are rows that agree within
+    ``1e-3`` before the decoding, and different rows decode to one design; a
+    design that occurs more than once is kept once, at its first row.  The
+    proxies then predict from the decoded designs.  Without ``decode`` the
+    rows themselves are selected and returned.
+
+    Upstream's ``get_N_non_dominated_solutions`` gives the proxies the
+    denormalized rows, although they were trained on normalized ones, and
+    ranks the negated predictions as if they were minimized.  By default the
+    proxies predict from normalized inputs and the predictions are ranked as
+    minimized objectives with the same selection code, a correction of the
+    upstream code.  ``keep_upstream_selection`` calls the upstream function as
+    it is on the denormalized rows, with the index function of upstream main
+    (``selection_indices_of_upstream_main``).
     """
 
     import torch
@@ -534,33 +687,44 @@ def select_solutions(upstream, archive, proxy, output_size, keep_upstream_select
     archive = np.asarray(archive)
     unique = flow_class.remove_duplicates([torch.as_tensor(row) for row in archive])
     standardized = torch.stack(unique, dim=0).reshape(-1, archive.shape[1])
-    designs = proxy.x_scaler.inverse(standardized.cpu().detach().numpy())
+    rows = proxy.x_scaler.inverse(standardized.cpu().detach().numpy())
+    designs = None
+    if decode is not None:
+        designs = np.asarray(decode(rows))
+        first = first_occurrences(designs)
+        rows, designs = rows[first], designs[first]
     if keep_upstream_selection:
-        placeholder = np.zeros((len(designs), len(proxy.models)))
-        with selection_indices_of_upstream_main(upstream.nets):
-            designs, _ = flow_class.get_N_non_dominated_solutions(
-                designs, placeholder, int(output_size), list(proxy.models)
+        # The function returns ``res_y`` of the rows it keeps: their numbers.
+        with selection_indices_of_upstream_main(
+            upstream.nets
+        ), selection_keeps_single_design(upstream.nets):
+            _, keep = flow_class.get_N_non_dominated_solutions(
+                rows, np.arange(len(rows)), int(output_size), list(proxy.models)
             )
-        return designs
-    from src.off_moo_selection import get_N_nondominated_index
+    else:
+        from src.off_moo_selection import get_N_nondominated_index
 
-    predicted = proxy.predict(designs)
-    keep = get_N_nondominated_index(predicted, min(int(output_size), len(designs)))
-    return designs[np.asarray(keep, dtype=int)]
+        predicted = (
+            proxy.predict_features(rows) if designs is None else proxy.predict(designs)
+        )
+        keep = get_N_nondominated_index(predicted, min(int(output_size), len(rows)))
+    keep = np.asarray(keep, dtype=int)
+    return rows[keep] if designs is None else designs[keep]
 
 
 def generate_paretoflow(model, data, config, opt_seed, output_size, task):
     upstream = upstream_modules(model.device)
     set_seed(opt_seed)
     adapter = _OfficialPoolTaskAdapter(
-        task, data, model.proxy, bool(config["clip_every_continuous_task"])
+        task, data, model.proxy, bool(config["clip_every_continuous_task"]),
+        keep_upstream_initial_scores=bool(config["keep_upstream_initial_scores"]),
     )
     neighborhood_size = int(config["fm_K"])
     if neighborhood_size == 0:
         neighborhood_size = data["y_train"].shape[1] + 1
     with _quiet(), keep_design_dimension(model.flow), sampler_clips_continuous_task(
         upstream.nets, adapter
-    ):
+    ), selection_keeps_single_design(upstream.nets):
         archive, _ = model.flow.paretoflow_sample(
             list(model.proxy.models),
             T=int(config["fm_sampling_steps"]),
@@ -577,13 +741,20 @@ def generate_paretoflow(model, data, config, opt_seed, output_size, task):
             gamma=float(config["fm_gamma"]),
         )
     # The sampler squeezes the archive that it returns.
-    archive = np.asarray(archive).reshape(-1, adapter.x.shape[1])
-    designs = select_solutions(
+    archive = np.asarray(archive).reshape(-1, adapter.model_x.shape[1])
+    # Upstream evaluates the selected designs without the MO-Portfolio repair.
+    decode = design_decoder(
+        task, model.proxy, portfolio=not bool(config["keep_upstream_final_designs"])
+    )
+    # Discrete problems: decoded before the selection, as upstream's sampler
+    # does.  The designs of a continuous problem are selected as they are.
+    decode_first = is_discrete_problem(task.problem) and bool(
+        config["select_after_decoding"]
+    )
+    selected = select_solutions(
         upstream, archive, model.proxy, output_size,
         bool(config["keep_upstream_selection"]),
+        decode=decode if decode_first else None,
     )
-    # Upstream evaluates the selected designs without the MO-Portfolio repair.
-    designs = decode_candidates(
-        task.problem, designs, portfolio=not bool(config["keep_upstream_final_designs"])
-    )
+    designs = np.asarray(selected if decode_first else decode(selected), dtype=float)
     return designs, model.proxy.predict(designs)

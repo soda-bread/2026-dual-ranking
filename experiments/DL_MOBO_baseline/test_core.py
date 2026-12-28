@@ -319,10 +319,12 @@ class UpstreamCompatibilityTests(unittest.TestCase):
         self.assertIs(config["iom"]["keep_upstream_update_order"], True)
         self.assertIs(config["iom"]["keep_upstream_gradient_accumulation"], True)
         # The user's decisions of 2026-12-27.  The algorithms keep upstream's
-        # design: the IOM particles, the kernel and the solver of each task.
+        # design: the IOM particles and the solver of each task.
         self.assertIs(config["iom"]["keep_upstream_fixed_particles"], True)
-        self.assertIs(config["mobo"]["keep_upstream_categorical_kernel"], True)
         self.assertIs(config["mobo"]["keep_upstream_logits_route"], True)
+        # The user's decision of 2026-12-28: the categorical kernel divides by
+        # the number of positions, a correction of the upstream code.
+        self.assertIs(config["mobo"]["keep_upstream_categorical_kernel"], False)
         # Decoding, coordinate transforms and the returned designs are
         # corrected: one normalization by the problem bounds, logits decoded
         # position by position, and the repair of every method.
@@ -1485,7 +1487,10 @@ class OfficialMoboTests(unittest.TestCase):
         codes = rng.integers(0, 4, size=(14, 5)).astype(float)
         y = rng.random((14, 2)) * [10.0, 0.1] + [5.0, -3.0]
         scaled = (y - y.min(axis=0)) / (y.max(axis=0) - y.min(axis=0))
-        rows = get_N_nondominated_index(scaled, 10)
+        # experiment.py: ``torch.Tensor(y)``, single precision, then double.
+        rounded = torch.Tensor(scaled).double().numpy()
+        np.testing.assert_allclose(rounded, scaled, rtol=1e-6)
+        rows = get_N_nondominated_index(rounded, 10)
         for problem, x in (("bitsp20", tours), ("regex", codes)):
             with self.subTest(problem=problem):
                 predictor = fit_discrete_mobo_predictor(
@@ -1494,9 +1499,50 @@ class OfficialMoboTests(unittest.TestCase):
                 np.testing.assert_array_equal(predictor.baseline_x.numpy(), x[rows])
                 targets = predictor.model.train_targets
                 targets = torch.stack(targets, dim=-1) if problem == "bitsp20" else targets.T
-                np.testing.assert_allclose(targets.numpy(), scaled[rows])
+                np.testing.assert_array_equal(targets.numpy(), rounded[rows])
                 self.assertEqual(predictor.predict(x).shape, (14, 2))
                 self.assertEqual(predictor.lower_confidence_bound(x[:3]).shape, (3, 2))
+
+    def test_gp_rows_are_selected_on_the_single_precision_objectives(self):
+        """Upstream selects the GP rows after ``torch.Tensor(y)`` has rounded
+        the objectives to single precision.  A tie that the rounding makes
+        changes the rows of the last front that enters the GP."""
+
+        import torch
+
+        from experiments.DL_MOBO_baseline.discrete_mobo import (
+            fit_discrete_mobo_predictor, upstream_solver_inputs,
+        )
+        from src.off_moo_selection import get_N_nondominated_index
+
+        # Min-max normalized already.  Row 3 beats row 2 on the first
+        # objective by 1e-9, which single precision does not hold: in double
+        # precision row 3 is in the first front, after the rounding row 2
+        # dominates it and it is the middle row of the second front.
+        y = np.array([
+            [0.0, 1.0], [1.0, 0.0], [0.5, 0.5], [0.5 - 1e-9, 0.6],
+            [0.1, 1.0], [0.6, 0.51],
+        ])
+        designs = np.array([np.roll(np.arange(6), shift) for shift in range(6)], dtype=float)
+        x_init, y_init = upstream_solver_inputs(designs, y)
+        np.testing.assert_array_equal(x_init, designs)
+        self.assertEqual((y_init.dtype, y_init[3, 0]), (np.float64, 0.5))
+        np.testing.assert_array_equal(y_init, y.astype(np.float32).astype(np.float64))
+        self.assertIn(3, get_N_nondominated_index(y, 4))
+        rows = get_N_nondominated_index(y_init, 4)
+        self.assertNotIn(3, rows)
+        settings = {"train_gp_data_size": 4, "keep_upstream_categorical_kernel": False}
+        for problem in ("bitsp20", "regex"):
+            with self.subTest(problem=problem):
+                predictor = fit_discrete_mobo_predictor(
+                    problem, {"X_train": designs, "y_train": y}, settings, 3,
+                    torch.device("cpu"),
+                )
+                # Rows and targets of the GP are those of the rounded values.
+                np.testing.assert_array_equal(predictor.baseline_x.numpy(), designs[rows])
+                targets = predictor.model.train_targets
+                targets = torch.stack(targets, dim=-1) if problem == "bitsp20" else targets.T
+                np.testing.assert_array_equal(targets.numpy(), y_init[rows])
 
     def test_categorical_kernel_equals_the_upstream_kernel(self):
         """``divide_by_rows`` computes upstream ``TransformedCategorical.forward``

@@ -82,6 +82,16 @@ rows. The departures:
   selects the upstream envelope.
 - **Budget.** 100 generations with a population of 100; upstream runs 50
   generations with a population of 256.
+- **pymoo version.** On continuous designs and logits (45 of the 56
+  problems) the search uses the operators that the installed pymoo gives
+  NSGA-II by default, as upstream does. The installed version is 0.6.1.6;
+  upstream runs 0.5.0. Both versions use simulated binary crossover
+  (probability 0.9, eta 15) and polynomial mutation (eta 20, a variable
+  changes with probability `1 / n_var`). In 0.5.0 every offspring passes
+  through the mutation; in 0.6.1.6 an offspring does so with probability
+  0.9, and the probability per variable is at most 0.5. This is a difference
+  of the library version, not of a setting, and it is kept. The operators of
+  the permutation tasks are set by name and do not depend on it.
 - **Small data.** Upstream fills a population shortage with its `lhs`
   function, which returns real numbers of the searched cube. Continuous tasks
   keep that fill; in task coordinates these are the rows that every other
@@ -511,28 +521,35 @@ What the implementation does:
 - Discrete tasks: `discrete_mobo.py` follows `MOBOPermutation` and
   `MOBOSequence`: the same GP training rows, min-max objectives, fixed noise
   levels, marginal likelihoods and lower confidence bound, with duplicate
-  elimination. The NSGA-II runs the `n_gen` generations of every search of
+  elimination. As in upstream `experiment.py`, the normalized objectives pass
+  through single precision before the GP rows are selected and the GP is
+  fitted (`upstream_solver_inputs`). The rounding makes or breaks ties
+  between rows, which decides some of the 256 rows when `N` is larger than
+  256. The NSGA-II runs the `n_gen` generations of every search of
   the experiment, 100, where upstream runs 200; a number in
   `mobo.permutation_n_gen` or `mobo.sequence_n_gen` replaces it. Designs stay
   integer coordinates.
   The order kernel computes the upstream kernel in vectorized form (a unit
   test compares the two). The search uses the operators of
   `experiments/discrete_benchmark/`.
-- **The categorical kernel divides by a number of rows.** The upstream
-  docstring of the kernel of the MO-NAS and sequence tasks divides the number
-  of differing positions by the number of positions. The upstream code
-  divides by the number of rows of its first argument. An upstream run has
-  256 GP rows and populations of 256 rows, so its divisor is always 256. The
-  default, `mobo.keep_upstream_categorical_kernel: true`, computes the
-  upstream code (a unit test compares the two). Here the GP has `min(N, 256)`
-  rows and the search evaluates populations of `pop_size` rows, 100 by
-  default, so the kernel is fitted with one divisor and evaluated with
-  another, except at `N = 100`. NSGA-II also evaluates offspring in smaller
-  calls after it removes duplicates, and those calls have their own divisor.
-  For `MSEpre` and `MSEsur_real` the model predicts in calls of `pop_size`
-  rows, the last one filled up with copies of its last row; this rule is a
-  choice of this repository. With `false` the kernel divides by the number of
-  positions for every number of rows.
+- **The categorical kernel divides by the number of positions, a correction
+  of the upstream code.** The upstream docstring of the kernel of the MO-NAS
+  and sequence tasks divides the number of differing positions by the number
+  of positions. The upstream code divides by the number of rows of its first
+  argument. An upstream run has 256 GP rows and populations of 256 rows, so
+  its divisor is always 256. Here the GP has `min(N, 256)` rows and the
+  search evaluates populations of `pop_size` rows, 100 by default, so the
+  upstream expression is fitted with one divisor and evaluated with another,
+  except at `N = 100`. The default, `mobo.keep_upstream_categorical_kernel:
+  false`, computes the formula of the docstring, the same kernel for every
+  number of rows. On these tasks MOBO-Vallina is therefore a corrected
+  version of the official implementation and is to be declared as such where
+  its results are reported. With `true` the kernel computes the upstream code
+  (a unit test compares the two). NSGA-II then also evaluates offspring in
+  smaller calls after it removes duplicates, and those calls have their own
+  divisor; for `MSEpre` and `MSEsur_real` the model predicts in calls of
+  `pop_size` rows, the last one filled up with copies of its last row, a rule
+  of this repository.
 
 ## Installation
 

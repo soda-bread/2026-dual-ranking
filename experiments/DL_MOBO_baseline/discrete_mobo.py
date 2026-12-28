@@ -3,8 +3,10 @@
 The models follow ``MOBOPermutation`` and ``MOBOSequence`` in
 ``off_moo_baselines/mobo/mobo_vallina.py``: the GP training rows, the min-max
 objectives, the fixed noise levels, the marginal likelihoods and the lower
-confidence bound.  The two kernels compute the upstream kernel functions in
-vectorized form (see their docstrings).
+confidence bound.  The order kernel computes the upstream kernel function in
+vectorized form.  The categorical kernel divides by the number of positions,
+a correction of the upstream code, or computes the upstream function (see
+their docstrings).
 """
 
 from dataclasses import dataclass
@@ -54,6 +56,11 @@ class OrderKernel(Kernel):
 class TransformedCategoricalKernel(Kernel):
     """Off-MOO non-ARD categorical kernel with broadcastable GP batches.
 
+    ``divide_by_rows=False``, the default of this repository, divides by the
+    number of positions, the formula in the upstream docstring:
+    ``exp(-lengthscale * (share of differing positions))``, the same kernel
+    for every number of rows.  It is a correction of the upstream code.
+
     ``divide_by_rows=True`` computes the upstream expression,
     ``exp(-lengthscale * (number of differing positions) / x1.shape[1])``.
     The GP is a batch over the objectives, so ``x1`` has the shape
@@ -62,10 +69,6 @@ class TransformedCategoricalKernel(Kernel):
     evaluated population has 256 rows, so the divisor is a constant.  Here
     the row counts differ, and the kernel that is fitted on the GP rows is
     evaluated with another divisor on a population of another size.
-
-    ``divide_by_rows=False`` divides by the number of positions, the formula
-    in the upstream docstring: ``exp(-lengthscale * (share of differing
-    positions))``, the same kernel for every number of rows.
     """
 
     has_lengthscale = True
@@ -133,6 +136,22 @@ class DiscreteMoboPredictor:
         return (posterior.mean - 0.2 * posterior.variance.sqrt()).cpu().numpy()
 
 
+def upstream_solver_inputs(x, y):
+    """Designs and objectives as upstream hands them to its solver.
+
+    ``experiment.py`` builds both with ``torch.Tensor(...)``, a tensor of
+    single precision, and converts that tensor to double precision.  The
+    solver selects its GP rows and fits the GP on those values.  Integer
+    designs are unchanged.  Objectives are rounded to single precision, which
+    makes or breaks ties between rows and so decides rows of the last front
+    that enters the GP.
+    """
+
+    return tuple(
+        torch.Tensor(np.asarray(values)).double().numpy() for values in (x, y)
+    )
+
+
 def fit_discrete_mobo_predictor(problem, data, config, model_seed, device, query_rows=None):
     """Fit the GP of upstream MOBO on a permutation or a sequence task.
 
@@ -146,11 +165,12 @@ def fit_discrete_mobo_predictor(problem, data, config, model_seed, device, query
     y_train = _matrix(data["y_train"], "y_train")
     # experiment.py: objectives are min-max normalized, designs are not.
     y_scaler = upstream_min_max(y_train)
-    y_scaled = y_scaler.transform(y_train)
-    # _sample_data: the best rows in NSGA-II order.
-    indices = get_N_nondominated_index(y_scaled, int(config["train_gp_data_size"]))
-    x = torch.as_tensor(x_train[indices], dtype=torch.double, device=device)
-    y = torch.as_tensor(y_scaled[indices], dtype=x.dtype, device=device)
+    # experiment.py: X_init and Y_init, single precision turned into double.
+    x_init, y_init = upstream_solver_inputs(x_train, y_scaler.transform(y_train))
+    # _sample_data: the best rows in NSGA-II order, selected on those values.
+    indices = get_N_nondominated_index(y_init, int(config["train_gp_data_size"]))
+    x = torch.as_tensor(x_init[indices], dtype=torch.double, device=device)
+    y = torch.as_tensor(y_init[indices], dtype=x.dtype, device=device)
 
     batch_rows = None
     if problem in PERMUTATION_ASSETS:
