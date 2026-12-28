@@ -265,17 +265,13 @@ tasks; they start from the same designs, written as logits. The default
 optimization seeds are 1..10 and are controlled independently of the
 offline/model seeds 1..10.
 
-The official-pool configuration uses a common generation budget across
-NSGA-II, Prob-RVEA, Prob-MOEA/D, TGPR-MO, and DDMOEA-GAN: generation 1 is the
-initial population and the optimizer then executes `n_gen - 1` offspring
-generations. Actual surrogate-evaluation counts are recorded separately because
-Prob-RVEA and TGPR-MO deterministically fill empty APD reference-vector slots to
-keep a live population of fixed size. Every run of NSGA-II, TGPR-MO and
-DDMOEA-GAN is checked for 100 generations, population size 100, and 10,000
-surrogate evaluations. Prob-RVEA and Prob-MOEA/D use the reference vectors of
-their official code, one design per vector: 50 designs for two objectives and
-105 for three. They stop by the official rule, just above 10,000 evaluations
-(201 and about 95 generations; 10,050 to 10,080 evaluations).
+The official-pool configuration gives every method that searches in generations
+the same number of generations, 100 with the initial population as the first.
+NSGA-II and DDMOEA-GAN keep 100 designs and are checked for 10,000 surrogate
+evaluations. Prob-RVEA, Prob-MOEA/D and TGPR-MO keep at most one design per
+reference vector of their simplex lattice: 100 vectors for two objectives and
+105 for three. Prob-RVEA and TGPR-MO leave a vector without a design empty, as
+their official code does, so they can evaluate and submit fewer designs.
 Versioned result keys prevent resume from reusing results produced
 under an older official-pool termination protocol; configured generation and
 population budgets are included in the same identity.

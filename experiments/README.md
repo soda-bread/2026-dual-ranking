@@ -454,32 +454,45 @@ and search inside the bounds of the official problem, as every other method
 does. Test objectives contribute to evaluation only. The offline
 and optimization seeds are recorded separately.
 
-In official-pool mode, NSGA-II, Prob-RVEA, Prob-MOEA/D, TGPR-MO, and
-DDMOEA-GAN all use the configured `n_gen` with the same convention: the initial
-population is generation 1, followed by `n_gen - 1` offspring generations.
-Prob-RVEA and TGPR-MO keep APD-selected solutions and deterministically fill
-empty reference-vector slots by Pareto rank and crowding, so the size of the
-live population stays fixed.
+In official-pool mode, every method that searches in generations runs the
+configured `n_gen` with the same convention: the initial population is
+generation 1, followed by `n_gen - 1` offspring generations. NSGA-II and
+DDMOEA-GAN keep `pop_size` designs, and with the defaults their runs are
+checked for exactly 10,000 surrogate evaluations.
 
-Prob-RVEA and Prob-MOEA/D use the reference vectors of their official code: a
-simplex lattice with 50 vectors for two objectives and 105 for three, one
-design per vector. Their live population, and therefore the number of designs
-they submit, is 50 or 105 instead of `pop_size`. The budget is
-`n_gen * pop_size` evaluations with the official stopping rule: another
-generation starts while the evaluations so far are at most the budget, so a run
-ends just above it. With the defaults that is 201 generations and 10,050
-evaluations for two objectives. For three objectives it is 96 generations and
-10,080 evaluations, or 95 and 10,069 for Prob-RVEA on continuous problems,
-because the official crossover makes 106 children from 105 parents.
+Prob-RVEA, Prob-MOEA/D and TGPR-MO are decomposition-based: they keep at most
+one design per reference vector, so the number of vectors is their population
+size. The vectors are the simplex lattice of the official code. Two objectives
+use 99 divisions, which gives 100 vectors, the population of the other methods
+(`lattice_100_two_objectives_v1`; the official default is 50). A lattice of
+three objectives cannot have 100 vectors, so they keep the official 105. The
+runs start with one design per vector and last `n_gen` generations
+(`n_gen_generations_v1`); the official drivers stop after 40,000 evaluations
+(Prob-RVEA, Prob-MOEA/D) or 1,000 generations (TGPR-MO).
 
-As in the official drivers, the vectors are adapted to the objective ranges of
-the population before every tenth generation. Prob-MOEA/D skips an adaptation
-when an objective is constant in the population, because its selection then
-fails.
-Generation `g` of their `generation_metrics` is the population after at most
-`g * pop_size` evaluations, and the last one is the final population.
+- Prob-MOEA/D keeps one design per vector: 10,000 evaluations for two
+  objectives and 10,500 for three.
+- Prob-RVEA and TGPR-MO leave a vector without a design empty, as the official
+  code does (`official_variable_population_v1`). Their population, their
+  evaluations and the number of designs that a run submits are therefore at
+  most those of Prob-MOEA/D and change from run to run
+  (`submitted_solution_count` holds the number). On a problem whose surrogate
+  objectives are nearly degenerate, such as RE24, only one or two designs can
+  be left.
 
-The other methods are checked for exactly 10,000 surrogate evaluations. Raw result rows record both counters.
+Raw result rows record the generations and the evaluations of every run.
+
+In Prob-RVEA and Prob-MOEA/D the vectors are adapted to the objective ranges of
+the population before every tenth generation, as their paper states. The
+published code does so for Prob-MOEA/D only: the call is commented out in its
+Prob-RVEA class, and the runner restores it (`reference_vector_adaptation_v1`).
+A TGPR-MO search has ten iterations of equal length, as the official driver has
+(ten of 100 generations there), and the vectors are adapted before each
+(`ten_iterations_v1`). With the defaults every method adapts ten times. As in
+the official code, no method skips an adaptation when an objective is constant
+in the population (`unguarded_adaptation_v1`): the vectors then lose the
+direction of that objective until the next adaptation.
+
 All pymoo-based primary optimizers and DDMOEA-GAN use polynomial mutation with
 individual probability `1.0`, per-variable probability `1 / n_var`, and
 `eta=20`. This explicit split is required by pymoo 0.6; its `prob` argument is
@@ -501,8 +514,10 @@ fitted when the offline rows repeat a design, as on VLMOP1 at N = 100.
   `official_reference_vectors_v1`) clip children to the bounds after the
   polynomial mutation only, and use the official reference vectors described
   above. In Prob-RVEA the time ratio of the angle penalty is the share of the
-  budget evaluated so far, as in the official driver
-  (`official_time_penalty_v1`).
+  generations completed, which the official class uses when it has no
+  evaluation budget and which is the formula of the paper
+  (`official_time_penalty_v1`). In Prob-MOEA/D theta grows with the share of
+  the evaluations done, as in the official class.
 - **Prob-MOEA/D** (also `official_probability_selection_v1`) runs the class of
   the official driver, `ProbMOEAD` with `ProbMOEAD_select`: an offspring replaces a
   neighbor when more than half of the 1,000 x 1,000 sample pairs score the
@@ -514,14 +529,24 @@ fitted when the offline rows repeat a design, as on VLMOP1 at N = 100.
   vector is signed and theta grows with all evaluations, the initial population
   included, as in the official class. The selection needs 20 neighbors.
 - **TGPR-MO** (`official_leaf_minimum_v1`, `official_prediction_input_v1`,
-  `official_time_penalty_v1`) builds
+  `official_time_penalty_v1`, `official_reference_vectors_v1`,
+  `official_refresh_generation_v1`, `official_gp_building_loop_v1`,
+  `ten_iterations_v1`, `building_search_as_final_v1`) builds
   its trees with the official leaf minimum of `10 * n_var` rows. With fewer
   than `20 * n_var` offline rows the tree does not split, and the surrogate is
   one GP fitted on every row. As in the official code, a design is predicted
   where it lies; it is no longer clipped to the range of the training rows.
-  The factor `n_obj * t**2` of the angle penalty uses the share `t` of the
-  offspring generations completed before the selection and is capped at 1, as
-  in the official code.
+  The factor `n_obj * t**2` of the angle penalty is capped at 1, as in the
+  official code; `t` is the share of the generations completed. The leaf GPs
+  are placed by the loop of the official code: at most `N / (10 * n_var)`
+  rounds of 50 generations, one more generation after every round, and an early
+  end only after the fifth round, when the last two rounds found no leaf
+  without a GP. That search starts from seeded designs, so the surrogate of a
+  seed is reproducible. It has the settings of the final search
+  (`building_search_as_final_v1`): the same lattice, the repair of the problem
+  and, on a discrete problem, the discrete operators, with uniformly drawn
+  valid designs as its random initial population. The fitting of a leaf GP
+  stays the project's.
 
 `protocol_version` is part of every resume/result key, so unversioned results
 and results from the older uncertainty protocol are rerun instead of mixed.
@@ -538,7 +563,7 @@ one-hidden-layer architecture and uses a `D`-dimensional noise vector. An
 optional `ddmoea_gan` section of `config_official_pool.yaml` sets the switches
 of the small-data adaptations. The file has no such section, so the runs use
 the defaults `poly_ridge: false`, `rbf_width: paper`, `rbf_center_cap: none`,
-`accumulate_synthetic: false` and `score_norm: data_minmax`:
+`accumulate_synthetic: true`, `score_norm: data_minmax` and `critic_form: auto`:
 
 - `poly_ridge: false` restores the paper's second-order ordinary least squares;
   the enabled RidgeCV variant searches `1e-3` through `1e2`, avoiding an
@@ -547,8 +572,14 @@ the defaults `poly_ridge: false`, `rbf_width: paper`, `rbf_center_cap: none`,
   width from the fitted centers;
 - `rbf_center_cap: none` restores `D` centers, while `half_train` caps them at
   half of the current RBFN training set;
-- `accumulate_synthetic: false` uses the bagging interpretation of Algorithm 1;
-  `true` reproduces its literal cumulative `Ds` update;
+- `accumulate_synthetic: true` follows Algorithm 1, whose set `Ds` of synthetic
+  rows grows from one surrogate to the next; `false` gives every surrogate its
+  own rows only;
+- `critic_form: auto` uses the paper's Eq. (10), the ensemble mean times
+  `1 - alpha * score`, on problems without negative objective values, and the
+  shifted form described below on the others (`bikp50`, `bikp100`,
+  `mo-portfolio`, `omnitest`, `re33`, `re37`, `regex`, `vlmop3`, `zinc`);
+  `paper` and `shifted` force one;
 - `score_norm: sigmoid` restores the previous mapping, while `data_minmax`
   scales scores by the real offline data's 5th and 95th percentiles.
 
@@ -556,7 +587,11 @@ The paper's RBFN intercept is fitted explicitly. When the initial population
 repeats a design, which the offline rows of a discrete task can do, the
 repeated rows are retained by
 disabling pymoo duplicate elimination for that run; this preserves the exact
-`population_size * n_gen` surrogate-evaluation budget. For Eq. (10), the
+`population_size * n_gen` surrogate-evaluation budget. There is no official
+code; `paper_algorithm1_eq10_wgan_batches_v1` marks the version that follows
+Algorithm 1 and Eq. (10) and draws a real batch for every critic step, as
+WGAN-GP does. With negative objective values Eq. (10) as printed would make a
+more credible design worse. In the shifted form that such runs use, the
 affine origin is placed one observed objective span below the observed minimum.
 Applying the confidence multiplier in that positive coordinate system keeps
 higher confidence as a reward when objective minima are nonzero or negative,

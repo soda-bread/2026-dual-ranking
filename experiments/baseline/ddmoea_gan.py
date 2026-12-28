@@ -14,6 +14,15 @@ from sklearn.linear_model import LinearRegression, RidgeCV
 from sklearn.preprocessing import PolynomialFeatures
 
 
+# Problems with a negative objective value somewhere in their official pool.
+# The sign belongs to the problem, so one problem uses one form of Eq. (10) at
+# every sample size and seed; a small RE37 subset often has no negative row.
+NEGATIVE_OBJECTIVE_PROBLEMS = frozenset({
+    "bikp50", "bikp100", "mo-portfolio", "omnitest", "re33", "re37", "regex",
+    "vlmop3", "zinc",
+})
+
+
 class RBFN:
     def __init__(
         self,
@@ -256,10 +265,10 @@ def train_wgan_gp(
         print("Training WGAN-GP...")
 
     for epoch in range(n_epochs):
-        idx = np.random.randint(0, n_samples, batch_size)
-        real_batch = joint_t[idx]
-
         for _ in range(n_critic):
+            # As in WGAN-GP, every critic step draws its own real batch.
+            idx = np.random.randint(0, n_samples, batch_size)
+            real_batch = joint_t[idx]
             z = torch.randn(batch_size, n_var, device=device)
             fake_batch = generator(z)
 
@@ -333,7 +342,7 @@ def construct_surrogate_pool_with_gan(
     rbf_width="paper",
     rbf_center_cap="none",
     lambda_rbfn=1e-6,
-    accumulate_synthetic=False,
+    accumulate_synthetic=True,
     return_diagnostics=False,
     verbose=True,
     *,
@@ -531,6 +540,7 @@ def critical_fitness(
     alpha_critic=0.1,
     score_norm="data_minmax",
     score_reference=None,
+    critic_form="auto",
 ):
     y_mean = surrogate_predict_with_ensemble(x, surrogate_pools)
     confidence = discriminator_confidence_score(
@@ -545,12 +555,41 @@ def critical_fitness(
         score_norm=score_norm,
         score_reference=score_reference,
     )
+    if resolve_critic_form(critic_form, f_min) == "paper":
+        return paper_critical_fitness(y_mean, confidence, alpha_critic=alpha_critic)
     return confidence_adjusted_fitness(
         y_mean,
         confidence,
         f_min,
         f_max,
         alpha_critic=alpha_critic,
+    )
+
+
+def resolve_critic_form(critic_form, f_min, problem_name=None):
+    """Which form of Eq. (10) a run uses: ``paper`` or ``shifted``.
+
+    ``auto`` takes the paper's equation when the problem has no negative
+    objective value: it is not in ``NEGATIVE_OBJECTIVE_PROBLEMS`` and, for a
+    problem not covered by that list, no offline value is negative.  With negative values that equation makes a more credible design
+    worse, against its purpose, and the shifted form is used for every
+    objective of the run.
+    """
+
+    if critic_form == "auto":
+        if problem_name in NEGATIVE_OBJECTIVE_PROBLEMS:
+            return "shifted"
+        return "paper" if np.all(np.asarray(f_min, dtype=float) >= 0.0) else "shifted"
+    if critic_form not in {"paper", "shifted"}:
+        raise ValueError("critic_form must be one of {'auto', 'paper', 'shifted'}.")
+    return critic_form
+
+
+def paper_critical_fitness(y_mean, confidence, alpha_critic=0.1):
+    """Eq. (10) of the paper: the ensemble mean times ``1 - alpha * score``."""
+
+    return np.asarray(y_mean, dtype=float) * (
+        1.0 - float(alpha_critic) * np.asarray(confidence, dtype=float)
     )
 
 
@@ -600,6 +639,8 @@ class DDMOEAGANProblem(Problem):
         alpha_critic=0.1,
         score_norm="data_minmax",
         score_reference=None,
+        critic_form="auto",
+        problem_name=None,
     ):
         super().__init__(
             n_var=n_var,
@@ -619,6 +660,7 @@ class DDMOEAGANProblem(Problem):
         self.alpha_critic = alpha_critic
         self.score_norm = score_norm
         self.score_reference = score_reference
+        self.critic_form = resolve_critic_form(critic_form, f_min, problem_name)
 
     def _evaluate(self, X, out, *args, **kwargs):
         out["F"] = critical_fitness(
@@ -633,4 +675,5 @@ class DDMOEAGANProblem(Problem):
             alpha_critic=self.alpha_critic,
             score_norm=self.score_norm,
             score_reference=self.score_reference,
+            critic_form=self.critic_form,
         )

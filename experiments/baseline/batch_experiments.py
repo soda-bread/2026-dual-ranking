@@ -17,8 +17,6 @@ import pandas as pd
 from pymoo.algorithms.moo.nsga2 import NSGA2
 from pymoo.operators.crossover.sbx import SBX
 from pymoo.optimize import minimize
-from pymoo.util.nds.non_dominated_sorting import NonDominatedSorting
-from pymoo.util.ref_dirs import get_reference_directions
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -40,135 +38,119 @@ if (REPO_ROOT / ".venv").is_dir():
 
 POPULATION_SIZE = 100
 DDMOEA_GAN_N_GEN = 100
-_REFERENCE_DIRECTION_CACHE = {}
 
 
-def _desdeo_termination_kwargs(n_gen):
-    """Match pymoo's generation count: the initial population is generation 1."""
+def _offspring_generations(n_gen):
+    """Generations after the initial population, which is generation 1."""
 
     n_gen = int(n_gen)
     if n_gen < 1:
         raise ValueError("n_gen must be positive.")
+    return n_gen - 1
+
+
+def _rvea_termination_kwargs(n_gen):
+    """Prob-RVEA and TGPR-MO run ``n_gen`` generations, like the other methods.
+
+    Without an evaluation budget the official class takes the time ratio of
+    its angle penalty from the generations: completed offspring generations
+    over ``total_gen_count``, which is their number in the whole run.
+    """
+
     return {
         "n_iterations": 1,
-        "n_gen_per_iter": n_gen - 1,
+        "n_gen_per_iter": max(1, _offspring_generations(n_gen)),
         "total_function_evaluations": 0,
     }
+
+
+def _moead_termination_kwargs(n_gen, vector_count):
+    """Prob-MOEA/D runs ``n_gen`` generations of one design per vector.
+
+    Its official class lets theta grow with the share of the evaluations
+    done, so it is given the evaluations of the whole run.
+    """
+
+    return {
+        "n_iterations": 1,
+        "n_gen_per_iter": max(1, _offspring_generations(n_gen)),
+        "total_function_evaluations": int(n_gen) * int(vector_count),
+    }
+
+
+def _prob_iteration_lengths(generations):
+    """Iterations of ten generations, as in the drivers of Prob-RVEA and Prob-MOEA/D.
+
+    ``iterate`` adapts the reference vectors first.  The last iteration is
+    shorter when ``generations`` is not a multiple of ten.
+    """
+
+    full, rest = divmod(int(generations), OFFICIAL_ADAPTATION_INTERVAL)
+    return [OFFICIAL_ADAPTATION_INTERVAL] * full + ([rest] if rest else [])
+
+
+def _tgpr_iteration_lengths(generations):
+    """Generations of each of the ten iterations of a TGPR-MO search.
+
+    The official driver runs ten iterations of 100 generations, and ``iterate``
+    adapts the reference vectors before each.  A shorter search keeps the ten
+    adaptations: its iterations are as equal as ``generations`` allows.  A
+    search of fewer than ten generations has one iteration per generation.
+    """
+
+    generations = int(generations)
+    if generations < 1:
+        return []
+    count = min(TGPR_ITERATIONS, generations)
+    base, longer = divmod(generations, count)
+    return [base + (index < longer) for index in range(count)]
+
+
+def _run_search(evolver, iteration_lengths):
+    """Run the iterations; each adapts the reference vectors, then evolves."""
+
+    for length in iteration_lengths:
+        evolver.n_gen_per_iter = int(length)
+        evolver.iterate()
 
 
 # Drivers of Prob-RVEA and Prob-MOEA/D (``gen_per_iter_set`` in Main_Execute.py):
 # the reference vectors are adapted before every tenth generation.
 OFFICIAL_ADAPTATION_INTERVAL = 10
+# Driver of TGPR-MO (``max_iters`` in Main_Execute_Tests.py): ten iterations,
+# so the reference vectors are adapted ten times in a search.
+TGPR_ITERATIONS = 10
 # Simplex-lattice divisions of the official BaseDecompositionEA, from two
 # objectives on; more than ten objectives use the last value.
 OFFICIAL_LATTICE_RESOLUTIONS = (49, 13, 7, 5, 4, 3, 3, 3, 3)
+# Two objectives use 99 divisions instead: 100 reference vectors, the population
+# of the other methods at the default ``pop_size``.  A lattice of three
+# objectives cannot have 100 vectors, so they keep the official 105.
+TWO_OBJECTIVE_LATTICE_RESOLUTION = 99
 
 
-def _official_reference_vector_count(n_objectives):
-    """Reference vectors of the official code: 50 for two objectives, 105 for three."""
+def _lattice_resolution(n_objectives):
+    """Divisions of the simplex lattice of the reference vectors."""
 
     n_objectives = int(n_objectives)
     if n_objectives < 2:
         raise ValueError("Reference vectors need at least two objectives.")
+    if n_objectives == 2:
+        return TWO_OBJECTIVE_LATTICE_RESOLUTION
     index = min(n_objectives - 2, len(OFFICIAL_LATTICE_RESOLUTIONS) - 1)
-    resolution = OFFICIAL_LATTICE_RESOLUTIONS[index]
-    return math.comb(resolution + n_objectives - 1, n_objectives - 1)
+    return OFFICIAL_LATTICE_RESOLUTIONS[index]
 
 
-def _prob_rvea_offspring_count(benchmark_problem, live_population_size):
-    """Offspring that one Prob-RVEA generation evaluates.
+def _reference_vector_count(n_objectives):
+    """Reference vectors of a search: 100 for two objectives, 105 for three."""
 
-    The official SBX mates pairs and completes an odd population with its
-    first parent, so 105 parents give 106 children.  The operators of the
-    discrete problems return one child per parent.
-    """
-
-    count = int(live_population_size)
-    if getattr(benchmark_problem, "name", None) in DISCRETE_BENCHMARK_PROBLEMS:
-        return count
-    return count + count % 2
-
-
-def _generations_within_budget(
-    n_gen, pop_size, live_population_size, offspring_count=None
-):
-    """Last generation that spent at most ``n_gen * pop_size`` evaluations.
-
-    The live population of Prob-RVEA and Prob-MOEA/D has one design per
-    reference vector, not ``pop_size``.  Generation 1 is the initial
-    population.
-    """
-
-    live = int(live_population_size)
-    offspring = live if offspring_count is None else int(offspring_count)
-    budget = int(n_gen) * int(pop_size)
-    return 1 + max(0, (budget - live) // offspring)
-
-
-def _official_generation_count(
-    n_gen, pop_size, live_population_size, offspring_count=None
-):
-    """Generations under the stopping rule of the official code.
-
-    ``BaseEA.check_FE_count`` starts another generation while the evaluations
-    so far are at most the budget, so a run ends just above ``n_gen * pop_size``.
-    """
-
-    live = int(live_population_size)
-    if live > int(n_gen) * int(pop_size):
-        return 1
-    return 1 + _generations_within_budget(
-        n_gen, pop_size, live, offspring_count
+    n_objectives = int(n_objectives)
+    return math.comb(
+        _lattice_resolution(n_objectives) + n_objectives - 1, n_objectives - 1
     )
 
 
-def _history_generation_map(
-    generations, n_gen, pop_size, live_population_size, offspring_count=None
-):
-    """Own generation to record for every generation of the shared history.
-
-    The own generation is the last one that spent no more evaluations than the
-    other methods spent by the shared generation.  Generation 1 stays the
-    initial population and ``n_gen`` the final one.
-    """
-
-    last = _official_generation_count(
-        n_gen, pop_size, live_population_size, offspring_count
-    )
-    mapping = {}
-    for generation in generations or ():
-        generation = int(generation)
-        if generation == int(n_gen):
-            own = last
-        elif generation == 1:
-            own = 1
-        else:
-            own = min(
-                last,
-                _generations_within_budget(
-                    generation, pop_size, live_population_size, offspring_count
-                ),
-            )
-        mapping[generation] = own
-    return mapping
-
-
-def _run_with_official_adaptation(evolver, offspring_generations):
-    """Iterations of ten generations, as in the official drivers.
-
-    ``iterate`` adapts the reference vectors to the objective ranges of the
-    live population before it runs its generations.  The last iteration is
-    shortened when the budget leaves fewer than ten.
-    """
-
-    remaining = int(offspring_generations)
-    while remaining > 0:
-        evolver.n_gen_per_iter = min(OFFICIAL_ADAPTATION_INTERVAL, remaining)
-        evolver.iterate()
-        remaining -= evolver.n_gen_per_iter
-
-
-def _require_official_reference_vectors(evolver, expected_count):
+def _require_reference_vectors(evolver, expected_count):
     """The evolver holds the simplex lattice that the population was sized for."""
 
     count = int(evolver.reference_vectors.number_of_vectors)
@@ -190,173 +172,23 @@ def _desdeo_run_counters(evolver):
     }
 
 
-def _crowding_distance(objectives):
-    """Deterministic NSGA-II crowding distance for one Pareto front."""
+def _install_prob_rvea_adaptation(evolver):
+    """Adapt the reference vectors of Prob-RVEA at the start of an iteration.
 
-    objectives = np.asarray(objectives, dtype=float)
-    n_points = len(objectives)
-    if n_points <= 2:
-        return np.full(n_points, np.inf)
-    distance = np.zeros(n_points, dtype=float)
-    for objective_index in range(objectives.shape[1]):
-        order = np.argsort(objectives[:, objective_index], kind="mergesort")
-        distance[order[[0, -1]]] = np.inf
-        span = (
-            objectives[order[-1], objective_index]
-            - objectives[order[0], objective_index]
-        )
-        if not np.isfinite(span) or span <= 0.0:
-            continue
-        distance[order[1:-1]] += (
-            objectives[order[2:], objective_index]
-            - objectives[order[:-2], objective_index]
-        ) / span
-    return distance
-
-
-def _rank_and_crowding_indices(objectives, target_size):
-    """Select a fixed number by Pareto rank, then deterministic crowding."""
-
-    objectives = np.asarray(objectives, dtype=float)
-    target_size = int(target_size)
-    if target_size < 1 or target_size > len(objectives):
-        raise ValueError("target_size must be within the candidate count.")
-    selected = []
-    for front in NonDominatedSorting().do(objectives):
-        front = np.asarray(front, dtype=int)
-        remaining = target_size - len(selected)
-        if len(front) <= remaining:
-            selected.extend(front.tolist())
-        else:
-            crowding = _crowding_distance(objectives[front])
-            order = np.lexsort((front, -crowding))
-            selected.extend(front[order[:remaining]].tolist())
-            break
-        if len(selected) == target_size:
-            break
-    return np.asarray(selected, dtype=int)
-
-
-def _selection_safe_objectives(objectives):
-    """Make deterministic fallback selection robust to invalid predictions."""
-
-    objectives = np.asarray(objectives, dtype=float)
-    if objectives.ndim != 2:
-        raise ValueError("Selection objectives must be a two-dimensional array.")
-    finite_rows = np.all(np.isfinite(objectives), axis=1)
-    if np.all(finite_rows):
-        return objectives
-    finite_values = objectives[finite_rows]
-    replacement = (
-        np.max(finite_values, axis=0) + 1.0
-        if len(finite_values)
-        else np.ones(objectives.shape[1], dtype=float)
-    )
-    safe = objectives.copy()
-    safe[~finite_rows] = replacement
-    return safe
-
-
-def _install_exact_reference_vectors(evolver, n_objectives, population_size):
-    """Install exactly one deterministic reference vector per live individual."""
-
-    population_size = int(population_size)
-    cache_key = (int(n_objectives), population_size)
-    if cache_key not in _REFERENCE_DIRECTION_CACHE:
-        _REFERENCE_DIRECTION_CACHE[cache_key] = np.asarray(
-            get_reference_directions(
-                "energy",
-                cache_key[0],
-                population_size,
-                seed=1,
-            ),
-            dtype=float,
-        )
-    directions = _REFERENCE_DIRECTION_CACHE[cache_key].copy()
-    if directions.shape != (population_size, int(n_objectives)):
-        raise ValueError(
-            f"Expected {population_size} reference vectors with "
-            f"{n_objectives} objectives; got {directions.shape}."
-        )
-
-    vectors = evolver.reference_vectors
-    vectors.values = directions.copy()
-    vectors.values_planar = directions.copy()
-    vectors.normalize()
-    vectors.initial_values = vectors.values.copy()
-    vectors.initial_values_planar = vectors.values_planar.copy()
-    vectors.neighbouring_angles()
-
-
-def _install_degenerate_range_guard(evolver):
-    """Skip an adaptation of Prob-MOEA/D when an objective has no range.
-
-    The official adaptation multiplies the reference vectors by the objective
-    ranges of the live population.  A constant objective (RE24 can have one in
-    its initial population) turns an endpoint direction into a zero vector and
-    makes the PBI selection fail.  The vectors then keep their values until
-    the next adaptation; every other adaptation is the official one.
+    The paper of Prob-RVEA and Prob-MOEA/D adapts the vectors after every tenth
+    generation in both methods.  The published ``RVEA.manage_preferences``
+    has that call commented out, so its Prob-RVEA keeps the initial vectors.
+    This restores the call; Prob-MOEA/D inherits it from the base class.
     """
 
-    vectors = evolver.reference_vectors
-    official_adapt = vectors.adapt
+    published = evolver.manage_preferences
 
-    def adapt(self, fitness):
-        ranges = np.ptp(np.asarray(fitness, dtype=float), axis=0)
-        if np.any(~np.isfinite(ranges) | (ranges <= np.finfo(float).eps)):
-            print(
-                "Prob-MOEA/D: keeping the reference vectors because an "
-                f"objective range is degenerate: {ranges.tolist()}"
-            )
-            return
-        official_adapt(fitness)
+    def manage_preferences(self, preference=None):
+        self.reference_vectors.adapt(self.population.fitness)
+        # Recomputes the neighbouring angles for the adapted vectors.
+        return published(preference)
 
-    vectors.adapt = types.MethodType(adapt, vectors)
-
-
-def _install_population_size_preserving_selection(evolver, population_size):
-    """Preserve APD selections and deterministically fill empty vectors."""
-
-    operator = evolver.selection_operator
-    if getattr(operator, "_experiment_fixed_population_selection", False):
-        return
-    target_size = int(population_size)
-    original_do = operator.do
-
-    def fixed_do(self, pop, vectors):
-        raw = np.asarray(original_do(pop, vectors), dtype=int).reshape(-1)
-        selected = []
-        seen = set()
-        for index in raw:
-            index = int(index)
-            if 0 <= index < len(pop.individuals) and index not in seen:
-                seen.add(index)
-                selected.append(index)
-
-        objectives = _selection_safe_objectives(pop.fitness)
-        if len(selected) > target_size:
-            local = _rank_and_crowding_indices(
-                objectives[np.asarray(selected, dtype=int)],
-                target_size,
-            )
-            selected = np.asarray(selected, dtype=int)[local].tolist()
-        elif len(selected) < target_size:
-            remaining = np.asarray(
-                [i for i in range(len(objectives)) if i not in seen],
-                dtype=int,
-            )
-            needed = target_size - len(selected)
-            if len(remaining) < needed:
-                raise ValueError(
-                    f"APD population has only {len(selected) + len(remaining)} "
-                    f"candidates; {target_size} are required."
-                )
-            local = _rank_and_crowding_indices(objectives[remaining], needed)
-            selected.extend(remaining[local].tolist())
-        return np.asarray(selected, dtype=int)
-
-    operator.do = types.MethodType(fixed_do, operator)
-    operator._experiment_fixed_population_selection = True
+    evolver.manage_preferences = types.MethodType(manage_preferences, evolver)
 
 
 def _repair_values_for_problem(benchmark_problem, values):
@@ -426,49 +258,29 @@ def _install_discrete_desdeo_variation(population, problem, seed, *, neighborhoo
         population.recombination = types.SimpleNamespace(do=recombine)
 
 
-def _validate_official_desdeo_budget(
-    evolver, n_gen, population_size, offspring_count=None
-):
-    """Fail loudly if a baseline silently violates the shared protocol."""
+def _check_search(evolver, n_gen, vector_count):
+    """Fail loudly if a search did not run its generations or lost its population."""
 
     counters = _desdeo_run_counters(evolver)
-    expected_generations = int(n_gen)
-    if offspring_count is None:
-        offspring_count = population_size
-    expected_evaluations = int(population_size) + (
-        expected_generations - 1
-    ) * int(offspring_count)
-    live_count = int(len(evolver.population.individuals))
-    if counters["optimizer_generation_count"] != expected_generations:
+    if counters["optimizer_generation_count"] != int(n_gen):
         raise RuntimeError(
-            f"Expected {expected_generations} generations; got "
+            f"Expected {int(n_gen)} generations; got "
             f"{counters['optimizer_generation_count']}."
         )
-    if counters["surrogate_evaluation_count"] != expected_evaluations:
+    live_count = int(len(evolver.population.individuals))
+    if not 1 <= live_count <= int(vector_count):
         raise RuntimeError(
-            f"Expected {expected_evaluations} surrogate evaluations; got "
-            f"{counters['surrogate_evaluation_count']}."
-        )
-    if live_count != int(population_size):
-        raise RuntimeError(
-            f"Expected final live population {population_size}; got {live_count}."
+            f"Expected 1 to {int(vector_count)} live designs; got {live_count}."
         )
     return counters
 
 
-def _fixed_desdeo_output(evolver, surrogate_problem, target_size):
-    """Return the strict final live population used by official-pool runs."""
+def _final_desdeo_population(evolver, surrogate_problem):
+    """The final live population with the surrogate means at its designs."""
 
-    target_size = int(target_size)
-    solution = np.asarray(evolver.population.individuals, dtype=float)
-    if solution.ndim == 1:
-        solution = solution.reshape(1, -1)
-    if len(solution) != target_size:
-        raise ValueError(
-            f"Expected {target_size} final DESDEO candidates; got {len(solution)}."
-        )
-    objectives = _predict_desdeo_surrogate(surrogate_problem, solution)
-    return solution, objectives
+    solution = np.atleast_2d(np.asarray(evolver.population.individuals, dtype=float))
+    return solution, _predict_desdeo_surrogate(surrogate_problem, solution)
+
 
 def set_optimization_seed(seed):
     seed = int(seed)
@@ -675,12 +487,52 @@ def _install_prob_moead_official_selection():
     selection_module._batch_selection_installed = True
 
 
+def _tgpr_building_search(benchmark_problem, model_seed):
+    """Settings that make the search which places the leaf GPs like the final one.
+
+    The official code runs the same RVEA twice: once to find the leaves that
+    get a GP, once on the finished surrogate.  Here the second search has the
+    lattice of ``_lattice_resolution``, the repair of the problem and, on a
+    discrete problem, the discrete operators, so the first gets them too.  Its
+    initial population stays random, as in the official code: Latin hypercube
+    rows on a continuous problem, uniformly drawn valid designs on a discrete
+    one, whose operators need valid designs.
+
+    Returns the keyword arguments of the evolver and a function that prepares it.
+    """
+
+    rvea_kwargs = {"lattice_resolution": _lattice_resolution(benchmark_problem.n_obj)}
+    if getattr(benchmark_problem, "name", None) in DISCRETE_BENCHMARK_PROBLEMS:
+        from src.discrete_benchmark import sample_discrete_decisions
+
+        count = _reference_vector_count(benchmark_problem.n_obj)
+        designs = sample_discrete_decisions(
+            benchmark_problem, count, np.random.default_rng(int(model_seed))
+        )
+        rvea_kwargs["population_size"] = count
+        rvea_kwargs["population_params"] = {
+            "design": "InitSamples",
+            "init_pop": np.asarray(designs, dtype=float),
+        }
+
+    def prepare_evolver(evolver):
+        _install_problem_decision_repair(
+            evolver.population, benchmark_problem, repair_population_add=True
+        )
+        _install_discrete_desdeo_variation(
+            evolver.population, benchmark_problem, model_seed
+        )
+
+    return rvea_kwargs, prepare_evolver
+
+
 def _build_tgpr_rvea(
     RVEA,
     surrogate_problem,
     initial_population,
     *,
     population_size,
+    lattice_resolution,
     total_function_evaluations,
     n_iterations,
     n_gen_per_iter,
@@ -695,6 +547,7 @@ def _build_tgpr_rvea(
             "design": "InitSamples",
             "init_pop": init_pop,
         },
+        lattice_resolution=int(lattice_resolution),
         n_iterations=int(n_iterations),
         n_gen_per_iter=int(n_gen_per_iter),
         total_function_evaluations=int(total_function_evaluations),
@@ -959,24 +812,10 @@ def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds, *, me
         problem_name=problem_name,
     )
     n_gen = int(config.get("n_gen", 100))
-    pop_size = int(config.get("pop_size", POPULATION_SIZE))
-    # One design per official reference vector, as in the official code.
-    population_size = _official_reference_vector_count(benchmark_problem.n_obj)
-    offspring_count = _prob_rvea_offspring_count(benchmark_problem, population_size)
-    own_generations = _official_generation_count(
-        n_gen, pop_size, population_size, offspring_count
-    )
-    termination_kwargs = _desdeo_termination_kwargs(own_generations)
-    # With a budget the official class takes the time ratio of its angle
-    # penalty from the evaluations done so far.
-    termination_kwargs["total_function_evaluations"] = n_gen * pop_size
-    history_map = _history_generation_map(
-        config.get("history_generations"),
-        n_gen,
-        pop_size,
-        population_size,
-        offspring_count,
-    )
+    # The initial population has one design per reference vector.  A vector
+    # without a design stays empty later, as in the official code.
+    population_size = _reference_vector_count(benchmark_problem.n_obj)
+    termination_kwargs = _rvea_termination_kwargs(n_gen)
     model_seed = int(config.get("model_seed", config["train_seed"]))
     set_optimization_seed(model_seed)
     surrogate_problem = _build_kriging_surrogate(
@@ -1019,33 +858,27 @@ def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds, *, me
                     "design": "InitSamples",
                     "init_pop": seed_initial_population.copy(),
                 },
+                lattice_resolution=_lattice_resolution(benchmark_problem.n_obj),
                 **termination_kwargs,
             )
-            _require_official_reference_vectors(evolver, population_size)
-            _install_population_size_preserving_selection(
-                evolver,
-                population_size,
-            )
+            _require_reference_vectors(evolver, population_size)
+            _install_prob_rvea_adaptation(evolver)
             _install_problem_decision_repair(
                 evolver.population,
                 benchmark_problem,
                 repair_population_add=True,
             )
             _install_discrete_desdeo_variation(evolver.population, benchmark_problem, seed)
-            recorded = _record_desdeo_generations(evolver, history_map.values())
-            _run_with_official_adaptation(evolver, own_generations - 1)
-            elapsed = time.time() - start_time
-            run_counters = _validate_official_desdeo_budget(
-                evolver,
-                own_generations,
-                population_size,
-                offspring_count,
+            snapshots = _record_desdeo_generations(
+                evolver, config.get("history_generations")
             )
-            snapshots = {
-                generation: recorded[own] for generation, own in history_map.items()
-            }
-            final_solution, final_obj = _fixed_desdeo_output(
-                evolver, surrogate_problem, population_size
+            _run_search(
+                evolver, _prob_iteration_lengths(_offspring_generations(n_gen))
+            )
+            elapsed = time.time() - start_time
+            run_counters = _check_search(evolver, n_gen, population_size)
+            final_solution, final_obj = _final_desdeo_population(
+                evolver, surrogate_problem
             )
             result = _evaluate_solution(
                 benchmark_problem,
@@ -1054,17 +887,17 @@ def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds, *, me
                 hv,
                 obj_min,
                 obj_max,
-                final_output_size=population_size,
+                final_output_size=len(final_solution),
             )
             _add_generation_history(
                 result,
                 snapshots,
-                # As _fixed_desdeo_output: the surrogate means at the designs.
+                # As the final population: the surrogate means at the designs.
                 lambda snapshot: _evaluate_solution(
                     benchmark_problem,
                     snapshot["X"],
                     _predict_desdeo_surrogate(surrogate_problem, snapshot["X"]),
-                    hv, obj_min, obj_max, final_output_size=population_size,
+                    hv, obj_min, obj_max, final_output_size=len(snapshot["X"]),
                 ),
                 n_gen,
             )
@@ -1105,17 +938,9 @@ def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds, *, m
         problem_name=problem_name,
     )
     n_gen = int(config.get("n_gen", 100))
-    pop_size = int(config.get("pop_size", POPULATION_SIZE))
-    # One design per official reference vector, as in the official code.
-    population_size = _official_reference_vector_count(benchmark_problem.n_obj)
-    own_generations = _official_generation_count(n_gen, pop_size, population_size)
-    termination_kwargs = _desdeo_termination_kwargs(own_generations)
-    history_map = _history_generation_map(
-        config.get("history_generations"), n_gen, pop_size, population_size
-    )
-    # ProbMOEAD uses this value as the denominator of its adaptive theta
-    # schedule. Keep it positive while controlling generations explicitly.
-    termination_kwargs["total_function_evaluations"] = n_gen * pop_size
+    # One design per reference vector, as in the official code.
+    population_size = _reference_vector_count(benchmark_problem.n_obj)
+    termination_kwargs = _moead_termination_kwargs(n_gen, population_size)
     model_seed = int(config.get("model_seed", config["train_seed"]))
     set_optimization_seed(model_seed)
     surrogate_problem = _build_kriging_surrogate(
@@ -1159,16 +984,16 @@ def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds, *, m
                     "design": "InitSamples",
                     "init_pop": seed_initial_population.copy(),
                 },
+                lattice_resolution=_lattice_resolution(benchmark_problem.n_obj),
                 **termination_kwargs,
             )
-            _require_official_reference_vectors(evolver, population_size)
+            _require_reference_vectors(evolver, population_size)
             if evolver.neighborhoods.shape[1] != 20:
                 # The official selection reshapes its samples to 20 neighbors.
                 raise ValueError(
                     "The official Prob-MOEA/D selection needs 20 neighbors; "
                     f"got {evolver.neighborhoods.shape[1]}."
                 )
-            _install_degenerate_range_guard(evolver)
             _install_problem_decision_repair(
                 evolver.population,
                 benchmark_problem,
@@ -1179,17 +1004,14 @@ def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds, *, m
             )
             # Theta follows the official class: theta_max times the share
             # of all evaluations done, the initial population included.
-            recorded = _record_desdeo_generations(evolver, history_map.values())
-            _run_with_official_adaptation(evolver, own_generations - 1)
-            elapsed = time.time() - start_time
-            run_counters = _validate_official_desdeo_budget(
-                evolver,
-                own_generations,
-                population_size,
+            snapshots = _record_desdeo_generations(
+                evolver, config.get("history_generations")
             )
-            snapshots = {
-                generation: recorded[own] for generation, own in history_map.items()
-            }
+            _run_search(
+                evolver, _prob_iteration_lengths(_offspring_generations(n_gen))
+            )
+            elapsed = time.time() - start_time
+            run_counters = _check_search(evolver, n_gen, population_size)
             result = _evaluate_solution(
                 benchmark_problem,
                 evolver.population.individuals,
@@ -1253,6 +1075,9 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds, *, metr
     )
     model_seed = int(config.get("model_seed", config["train_seed"]))
     set_optimization_seed(model_seed)
+    building_kwargs, prepare_building_evolver = _tgpr_building_search(
+        benchmark_problem, model_seed
+    )
     surrogate_problem, _, _ = run_treed_GP(
         x_data,
         y_data,
@@ -1260,9 +1085,14 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds, *, metr
         benchmark_problem.xu,
         robust_small_data=True,
         random_state=model_seed,
+        rvea_kwargs=building_kwargs,
+        prepare_evolver=prepare_building_evolver,
     )
-    population_size = int(config.get("pop_size", POPULATION_SIZE))
-    termination_kwargs = _desdeo_termination_kwargs(config.get("n_gen", 100))
+    n_gen = int(config.get("n_gen", 100))
+    # The initial population has one design per reference vector.  A vector
+    # without a design stays empty later, as in the official code.
+    population_size = _reference_vector_count(benchmark_problem.n_obj)
+    termination_kwargs = _rvea_termination_kwargs(n_gen)
     offline_test_mse = _compute_offline_test_mse(
         benchmark_problem,
         config,
@@ -1291,17 +1121,10 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds, *, metr
                 surrogate_problem,
                 seed_initial_population,
                 population_size=population_size,
+                lattice_resolution=_lattice_resolution(benchmark_problem.n_obj),
                 **termination_kwargs,
             )
-            _install_exact_reference_vectors(
-                evolver,
-                benchmark_problem.n_obj,
-                population_size,
-            )
-            _install_population_size_preserving_selection(
-                evolver,
-                population_size,
-            )
+            _require_reference_vectors(evolver, population_size)
             _install_problem_decision_repair(
                 evolver.population,
                 benchmark_problem,
@@ -1311,16 +1134,13 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds, *, metr
             snapshots = _record_desdeo_generations(
                 evolver, config.get("history_generations")
             )
-            while evolver.continue_evolution():
-                evolver.iterate()
-            elapsed = time.time() - start_time
-            run_counters = _validate_official_desdeo_budget(
-                evolver,
-                config.get("n_gen", 100),
-                population_size,
+            _run_search(
+                evolver, _tgpr_iteration_lengths(_offspring_generations(n_gen))
             )
-            final_solution, final_obj = _fixed_desdeo_output(
-                evolver, surrogate_problem, population_size
+            elapsed = time.time() - start_time
+            run_counters = _check_search(evolver, n_gen, population_size)
+            final_solution, final_obj = _final_desdeo_population(
+                evolver, surrogate_problem
             )
             result = _evaluate_solution(
                 benchmark_problem,
@@ -1329,19 +1149,19 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds, *, metr
                 hv,
                 obj_min,
                 obj_max,
-                final_output_size=population_size,
+                final_output_size=len(final_solution),
             )
             _add_generation_history(
                 result,
                 snapshots,
-                # As _fixed_desdeo_output: the surrogate means at the designs.
+                # As the final population: the surrogate means at the designs.
                 lambda snapshot: _evaluate_solution(
                     benchmark_problem,
                     snapshot["X"],
                     _predict_desdeo_surrogate(surrogate_problem, snapshot["X"]),
-                    hv, obj_min, obj_max, final_output_size=population_size,
+                    hv, obj_min, obj_max, final_output_size=len(snapshot["X"]),
                 ),
-                config.get("n_gen", 100),
+                n_gen,
             )
             result.update(run_counters)
             result["offline_test_mse"] = float(offline_test_mse)
@@ -1444,7 +1264,7 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, m
         rbf_center_cap=str(method_config.get("rbf_center_cap", "none")),
         lambda_rbfn=1e-6,
         accumulate_synthetic=bool(
-            method_config.get("accumulate_synthetic", False)
+            method_config.get("accumulate_synthetic", True)
         ),
         project_synthetic=project_synthetic,
         verbose=False,
@@ -1465,6 +1285,8 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, m
         alpha_critic=0.1,
         score_norm=score_norm,
         score_reference=score_reference,
+        critic_form=str(method_config.get("critic_form", "auto")),
+        problem_name=str(problem_name).lower(),
     )
     offline_test_mse = _compute_offline_test_mse(
         benchmark_problem,

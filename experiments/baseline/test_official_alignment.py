@@ -218,6 +218,123 @@ class TgprOfficialLeafMinimumTests(unittest.TestCase):
             self.assertEqual(len(model.dict_gps), 1)
             self.assertEqual(int(model.total_point), n_rows)
 
+    def test_the_surrogate_of_a_seed_is_reproducible(self):
+        """The search that places the leaf GPs starts from seeded designs."""
+
+        for root in (batch.TGPR_VENDOR_ROOT, batch.PROB_VENDOR_ROOT):
+            batch._activate_vendor(root)
+            module = importlib.import_module("desdeo_emo.population.CreateIndividuals")
+            problem = SimpleNamespace(
+                n_of_variables=3,
+                get_variable_lower_bounds=lambda: np.zeros(3),
+                get_variable_upper_bounds=lambda: np.ones(3),
+            )
+            np.random.seed(7)
+            first = module.create_new_individuals("LHSDesign", problem, 20)
+            np.random.seed(7)
+            second = module.create_new_individuals("LHSDesign", problem, 20)
+            np.testing.assert_array_equal(first, second)
+        # Four variables and 200 rows: trees with several leaves.
+        x, y = self._data(200, 4)
+        models = []
+        for _ in range(2):
+            batch._activate_vendor(batch.TGPR_VENDOR_ROOT)
+            batch._install_gpy_numpy_compatibility()
+            framework = importlib.import_module("framework.treedGP_framework")
+            batch.set_optimization_seed(3)
+            with contextlib.redirect_stdout(io.StringIO()):
+                problem, _, _ = framework.run_treed_GP(
+                    x, y, np.zeros(4), np.ones(4), G_max=5,
+                    robust_small_data=True, random_state=3,
+                )
+            models.append([
+                sorted(objective._model.dict_gps) for objective in problem.objectives
+            ])
+        self.assertEqual(models[0], models[1])
+        self.assertGreater(max(len(leaves) for leaves in models[0]), 1)
+
+    def _building_evolver(self, n_rows, n_var, g_max):
+        """The evolver of the search that places the leaf GPs."""
+
+        x, y = self._data(n_rows, n_var)
+        evolvers = []
+
+        class RecordingRVEA(self.framework.RVEA):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                evolvers.append(self)
+
+        np.random.seed(1)
+        with (
+            patch.object(self.framework, "RVEA", RecordingRVEA),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.framework.run_treed_GP(
+                x, y, np.zeros(n_var), np.ones(n_var), G_max=g_max,
+                robust_small_data=True, random_state=1,
+            )
+        evolver, = evolvers
+        return evolver
+
+    def test_one_generation_follows_every_round_of_leaf_gps(self):
+        evolver = self._building_evolver(60, 2, 3)
+        rounds = evolver._iteration_counter
+        self.assertGreaterEqual(rounds, 1)
+        self.assertEqual(evolver._current_gen_count, rounds * (3 + 1))
+
+    def test_building_search_takes_the_settings_of_the_final_search(self):
+        x, y = self._data(60, 2)
+        seen = []
+
+        def prepare(evolver):
+            seen.append(evolver.reference_vectors.number_of_vectors)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.framework.run_treed_GP(
+                x, y, np.zeros(2), np.ones(2), G_max=2,
+                robust_small_data=True, random_state=1,
+                rvea_kwargs={"lattice_resolution": 99}, prepare_evolver=prepare,
+            )
+        self.assertEqual(seen, [100])
+        # Without the two arguments the search is the official one.
+        self.assertEqual(
+            self._building_evolver(60, 2, 2).reference_vectors.number_of_vectors, 50
+        )
+
+    def test_building_search_of_a_discrete_problem(self):
+        from src.opt_problem import build_problem
+
+        continuous = SimpleNamespace(name="zdt1", n_obj=2)
+        kwargs, _ = batch._tgpr_building_search(continuous, 1)
+        self.assertEqual(kwargs, {"lattice_resolution": 99})
+        self.assertEqual(
+            batch._tgpr_building_search(SimpleNamespace(name="dtlz2", n_obj=3), 1)[0],
+            {"lattice_resolution": 13},
+        )
+        problem = build_problem(problem_name="bikp50")
+        kwargs, prepare = batch._tgpr_building_search(problem, 1)
+        designs = kwargs["population_params"]["init_pop"]
+        self.assertEqual(kwargs["population_size"], 100)
+        self.assertEqual(designs.shape, (100, problem.n_var))
+        # Valid designs of the problem, which its operators need.
+        np.testing.assert_array_equal(designs, np.round(designs))
+        self.assertTrue(np.all((designs >= problem.xl) & (designs <= problem.xu)))
+        population = SimpleNamespace(recombination=None, add=lambda *a, **k: None)
+        prepare(SimpleNamespace(population=population))
+        self.assertIsNotNone(population.recombination)
+
+    def test_leaf_gps_are_placed_by_the_official_loop(self):
+        # At most N / (10 * n_var) rounds, a number that is not rounded.
+        evolver = self._building_evolver(50, 2, 2)
+        self.assertEqual(evolver.n_iterations, 2.5)
+        self.assertEqual(evolver._iteration_counter, 3)
+        # The rounds end early only after the fifth, when the last two found
+        # no leaf without a GP.
+        evolver = self._building_evolver(160, 2, 2)
+        self.assertEqual(evolver.n_iterations, 8.0)
+        self.assertGreaterEqual(evolver._iteration_counter, 6)
+        self.assertLessEqual(evolver._iteration_counter, 8)
+
     def test_query_outside_the_training_rows_is_not_clipped(self):
         batch._install_tgpr_numeric_compatibility()
         model = self._trees(60, 3)[0]
@@ -274,24 +391,28 @@ class BaselineProtocolVersionTests(unittest.TestCase):
         expected = {
             "Prob-RVEA": (
                 "official_mutation_input_v1+official_reference_vectors_v1"
-                "+official_time_penalty_v1"
+                "+official_time_penalty_v1+reference_vector_adaptation_v1"
+                "+official_variable_population_v1+unguarded_adaptation_v1"
+                "+lattice_100_two_objectives_v1+n_gen_generations_v1"
             ),
             "Prob-MOEA/D": (
                 "official_probability_selection_v1+official_mutation_input_v1"
-                "+official_reference_vectors_v1"
+                "+official_reference_vectors_v1+unguarded_adaptation_v1"
+                "+lattice_100_two_objectives_v1+n_gen_generations_v1"
             ),
             "TGPR-MO": (
                 "official_leaf_minimum_v1+official_prediction_input_v1"
-                "+official_time_penalty_v1"
+                "+official_time_penalty_v1+official_reference_vectors_v1"
+                "+official_refresh_generation_v1+official_variable_population_v1"
+                "+official_gp_building_loop_v1+ten_iterations_v1"
+                "+lattice_100_two_objectives_v1+n_gen_generations_v1"
+                "+building_search_as_final_v1"
             ),
+            "DDMOEA-GAN": "paper_algorithm1_eq10_wgan_batches_v1",
         }
         for method, revision in expected.items():
             version = current_protocol_version("official_pool", method, "zdt1")
             self.assertIn(f"+{revision}", version)
-        # Unchanged algorithms keep the resume key of their saved rows.
-        untouched = current_protocol_version("official_pool", "DDMOEA-GAN", "zdt1")
-        for revision in expected.values():
-            self.assertNotIn(revision, untouched)
 
     def test_the_removed_lhs_mode_has_no_protocol(self):
         with self.assertRaises(ValueError):

@@ -47,18 +47,17 @@ def run_treed_GP(
     framework=False,
     robust_small_data=False,
     random_state=None,
+    rvea_kwargs=None,
+    prepare_evolver=None,
 ):
+    # ``rvea_kwargs`` and ``prepare_evolver`` let the caller give the search that
+    # places the leaf GPs the settings of the search that follows.  Without
+    # them the search is the one of the official code.
     nvars = np.shape(x_data)[1]
     nobjs = np.shape(y_data)[1]
     nsamples = np.shape(x_data)[0]
     if framework is False:
-        if robust_small_data:
-            I_max = max(1, int(np.ceil(nsamples / (10 * nvars))))
-        else:
-            I_max= nsamples/(10*nvars)
-    if robust_small_data:
-        I_max = max(1, int(I_max))
-        G_max = max(1, int(G_max))
+        I_max= nsamples/(10*nvars)
 
     start = time.time()
     print("Building trees...")
@@ -78,37 +77,27 @@ def run_treed_GP(
     total_points_per_model = np.zeros(nobjs)
     total_points_per_model_sequence = None
     delta_total_point = 1
-    evolver_opt_tree = RVEA(surrogate_problem, use_surrogates=True, n_iterations=I_max, n_gen_per_iter=G_max)
+    evolver_opt_tree = RVEA(surrogate_problem, use_surrogates=True, n_iterations=I_max, n_gen_per_iter=G_max, **(rvea_kwargs or {}))
+    if prepare_evolver is not None:
+        prepare_evolver(evolver_opt_tree)
     while evolver_opt_tree.continue_evolution() and delta_total_point > 0:
         evolver_opt_tree.iterate()    
         population_opt_tree = evolver_opt_tree.population
         X_solutions = population_opt_tree.individuals
         # Add a GP in every tree
-        added_gps = 0
         for i in range(nobjs):
-            added = surrogate_problem.objectives[i]._model.addGPs(X_solutions)
-            if robust_small_data:
-                added_gps += int(bool(added))
-            else:
-                total_points_all += surrogate_problem.objectives[i]._model.total_point_gps
+            surrogate_problem.objectives[i]._model.addGPs(X_solutions)
+            total_points_all += surrogate_problem.objectives[i]._model.total_point_gps
             total_points_per_model[i] = surrogate_problem.objectives[i]._model.total_point
-        if robust_small_data:
-            total_points_all = int(np.sum(total_points_per_model))
         total_points_all_sequence = np.append(total_points_all_sequence,total_points_all)
         if total_points_per_model_sequence is None:
             total_points_per_model_sequence = total_points_per_model.copy()
         else:
             total_points_per_model_sequence = np.vstack((total_points_per_model_sequence, total_points_per_model))
         # Check whether building has converged
-        if robust_small_data:
-            delta_total_point = added_gps
-        elif evolver_opt_tree._iteration_counter > 5:
+        if evolver_opt_tree._iteration_counter > 5:
             delta_total_point = total_points_all - total_points_all_sequence[evolver_opt_tree._iteration_counter-3]    
-        if robust_small_data:
-            if added_gps > 0 and evolver_opt_tree.continue_evolution():
-                evolver_opt_tree._refresh_population(reevaluate_only=True)
-        else:
-            evolver_opt_tree._refresh_population()
+        evolver_opt_tree._refresh_population()
 
     end = time.time()
     print("Building finished...")

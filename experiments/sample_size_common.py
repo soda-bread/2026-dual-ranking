@@ -71,24 +71,44 @@ PRIMARY_RUN_PROTOCOL_VERSION = "primary_candidate_metrics_v1"
 BASELINE_METHOD_PROTOCOL_VERSIONS = {
     # Children are clipped to the bounds after the mutation only; the official
     # simplex lattice, one design per vector, adapted every ten generations;
-    # the angle penalty grows with the evaluations done.
+    # the angle penalty grows with the generations done; vectors without a
+    # design stay empty, so the population changes its size.  All three DESDEO
+    # methods: 100 vectors for two objectives, and ``n_gen`` generations.
     "prob_rvea": (
         "official_mutation_input_v1+official_reference_vectors_v1"
-        "+official_time_penalty_v1"
+        "+official_time_penalty_v1+reference_vector_adaptation_v1"
+        "+official_variable_population_v1+unguarded_adaptation_v1"
+        "+lattice_100_two_objectives_v1+n_gen_generations_v1"
     ),
     # Class and selection of the official driver: replace with probability > 0.5.
-    # Mutation and reference vectors as for Prob-RVEA.
+    # Mutation and reference vectors as for Prob-RVEA.  Neither method skips
+    # an adaptation when an objective is constant in the population.
     "prob_moead": (
         "official_probability_selection_v1+official_mutation_input_v1"
-        "+official_reference_vectors_v1"
+        "+official_reference_vectors_v1+unguarded_adaptation_v1"
+        "+lattice_100_two_objectives_v1+n_gen_generations_v1"
     ),
     # Official leaf minimum of the tree, 10 * n_var; queries are predicted where
     # they lie instead of clipped to the range of the training rows; the factor
-    # of the angle penalty is the official one, capped at 1.
+    # of the angle penalty is the official one, capped at 1.  Official simplex
+    # lattice, one design per vector; the population evolves one generation
+    # after every round of leaf GPs.  Vectors without a design stay empty.  The
+    # loop that places the leaf GPs is the official one and starts from seeded
+    # designs.  A search has the ten iterations of the official driver.  The
+    # search that places the leaf GPs has the lattice, the repair and the
+    # discrete operators of the final search.
     "tgpr_mo": (
         "official_leaf_minimum_v1+official_prediction_input_v1"
-        "+official_time_penalty_v1"
+        "+official_time_penalty_v1+official_reference_vectors_v1"
+        "+official_refresh_generation_v1+official_variable_population_v1"
+        "+official_gp_building_loop_v1+ten_iterations_v1"
+        "+lattice_100_two_objectives_v1+n_gen_generations_v1"
+        "+building_search_as_final_v1"
     ),
+    # No official code: Algorithm 1 accumulates the synthetic rows, every critic
+    # step draws a real batch, and Eq. (10) is the printed one except on problems
+    # with negative objective values.
+    "ddmoea_gan": "paper_algorithm1_eq10_wgan_batches_v1",
 }
 EBU_CATEGORIES = {"ebu_dr"}
 PRIMARY_CATEGORIES = {"normal", "dr"} | EBU_CATEGORIES
