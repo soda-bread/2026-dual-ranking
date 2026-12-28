@@ -1,4 +1,4 @@
-"""Reference vectors, budget and adaptation of Prob-RVEA and Prob-MOEA/D."""
+"""Reference vectors, budget, adaptation and time penalty of the DESDEO baselines."""
 
 from __future__ import annotations
 
@@ -7,11 +7,13 @@ import importlib
 import io
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
 from experiments.baseline import batch_experiments as batch
 from src.generation_history import history_generations
+from src.opt_problem import build_problem
 
 
 class OfficialReferenceVectorTests(unittest.TestCase):
@@ -70,6 +72,85 @@ class OfficialReferenceVectorTests(unittest.TestCase):
         for generation, own in three.items():
             if 1 < generation < 100:
                 self.assertLessEqual(own * 105, generation * 100)
+
+
+class OfficialTimePenaltyTests(unittest.TestCase):
+    def test_prob_rvea_time_ratio_is_the_share_of_evaluations(self):
+        problem = build_problem(problem_name="zdt1")
+        x = np.random.default_rng(1).random((60, problem.n_var))
+        y = problem.evaluate(x, return_values_of=["F"])
+        ratios = []
+
+        def record_ratio(evolver, _count):
+            operator = evolver.selection_operator
+            official = operator.time_penalty_function
+
+            def recorded():
+                value = official()
+                if value not in ratios:
+                    ratios.append(value)
+                return value
+
+            operator.time_penalty_function = recorded
+
+        config = {
+            "dataset_source": "official_pool", "train_seed": 1,
+            "n_gen": 2, "pop_size": 100,
+        }
+        with (
+            patch.object(batch, "generate_offline_dataset", lambda *a, **k: (x, y)),
+            patch.object(batch, "generate_offline_test_dataset", lambda *a, **k: (x, y)),
+            patch.object(
+                batch, "initial_population_from_offline_dataset",
+                lambda x_data, population_size, seed: x_data[:population_size],
+            ),
+            patch.object(batch, "_require_official_reference_vectors", record_ratio),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            result, = batch._run_prob_rvea_problem("zdt1", problem, config, [1])
+        self.assertNotIn("error_message", result)
+        # 50 designs in a budget of 200: selections after 50, 100, 150 and 200.
+        self.assertEqual(ratios, [0.25, 0.5, 0.75, 1.0])
+        self.assertEqual(result["surrogate_evaluation_count"], 250)
+
+
+    def test_tgpr_mo_penalty_factor_is_capped_at_one(self):
+        problem = build_problem(problem_name="zdt1")
+        x = np.random.default_rng(1).random((60, problem.n_var))
+        y = problem.evaluate(x, return_values_of=["F"])
+        factors = []
+        build = batch._build_tgpr_rvea
+
+        def recording_build(*args, **kwargs):
+            evolver = build(*args, **kwargs)
+            operator = evolver.selection_operator
+            official = operator._partial_penalty_factor
+
+            def recorded():
+                factors.append(official())
+                return factors[-1]
+
+            operator._partial_penalty_factor = recorded
+            return evolver
+
+        config = {
+            "dataset_source": "official_pool", "train_seed": 1,
+            "n_gen": 5, "pop_size": 20,
+        }
+        with (
+            patch.object(batch, "generate_offline_dataset", lambda *a, **k: (x, y)),
+            patch.object(batch, "generate_offline_test_dataset", lambda *a, **k: (x, y)),
+            patch.object(
+                batch, "initial_population_from_offline_dataset",
+                lambda x_data, population_size, seed: x_data[:population_size],
+            ),
+            patch.object(batch, "_build_tgpr_rvea", recording_build),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            result, = batch._run_tgpr_mo_problem("zdt1", problem, config, [1])
+        self.assertNotIn("error_message", result)
+        # 2 * t**2 for t = 0, 1/4, 2/4 and 3/4; the last value would be 1.125.
+        self.assertEqual(factors, [0.0, 0.125, 0.5, 1])
 
 
 class OfficialAdaptationTests(unittest.TestCase):

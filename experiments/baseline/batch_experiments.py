@@ -359,48 +359,6 @@ def _install_population_size_preserving_selection(evolver, population_size):
     operator._experiment_fixed_population_selection = True
 
 
-def _install_complete_generation_time_penalty(
-    evolver,
-    *,
-    restore_rvea_objective_factor=False,
-):
-    """Evaluate APD at generations 1..T instead of 0..T-1.
-
-    DESDEO invokes selection before incrementing ``_current_gen_count``.  The
-    official-pool protocol therefore needs the upcoming generation in the
-    RVEA time ratio.  Some TGPR vendor code also clips the *whole* ``M*t^alpha``
-    factor to one; only ``t`` should be clipped according to the RVEA formula.
-    """
-
-    total_generations = int(getattr(evolver, "total_gen_count", 0))
-    if total_generations <= 0:
-        return
-
-    def generation_time():
-        return float(
-            np.clip(
-                (int(getattr(evolver, "_current_gen_count", 0)) + 1)
-                / total_generations,
-                0.0,
-                1.0,
-            )
-        )
-
-    evolver.time_penalty_function = generation_time
-    operator = evolver.selection_operator
-    operator.time_penalty_function = generation_time
-
-    if restore_rvea_objective_factor:
-        def partial_penalty_factor(self):
-            time_ratio = float(np.clip(self.time_penalty_function(), 0.0, 1.0))
-            return (time_ratio ** self.alpha) * self.n_of_objectives
-
-        operator._partial_penalty_factor = types.MethodType(
-            partial_penalty_factor,
-            operator,
-        )
-
-
 def _repair_values_for_problem(benchmark_problem, values):
     """Apply finite box repair plus any official problem-specific repair."""
 
@@ -1009,6 +967,9 @@ def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds, *, me
         n_gen, pop_size, population_size, offspring_count
     )
     termination_kwargs = _desdeo_termination_kwargs(own_generations)
+    # With a budget the official class takes the time ratio of its angle
+    # penalty from the evaluations done so far.
+    termination_kwargs["total_function_evaluations"] = n_gen * pop_size
     history_map = _history_generation_map(
         config.get("history_generations"),
         n_gen,
@@ -1065,7 +1026,6 @@ def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds, *, me
                 evolver,
                 population_size,
             )
-            _install_complete_generation_time_penalty(evolver)
             _install_problem_decision_repair(
                 evolver.population,
                 benchmark_problem,
@@ -1341,10 +1301,6 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds, *, metr
             _install_population_size_preserving_selection(
                 evolver,
                 population_size,
-            )
-            _install_complete_generation_time_penalty(
-                evolver,
-                restore_rvea_objective_factor=True,
             )
             _install_problem_decision_repair(
                 evolver.population,

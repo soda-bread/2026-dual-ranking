@@ -498,7 +498,9 @@ fitted when the offline rows repeat a design, as on VLMOP1 at N = 100.
 - **Prob-RVEA** and Prob-MOEA/D (`official_mutation_input_v1`,
   `official_reference_vectors_v1`) clip children to the bounds after the
   polynomial mutation only, and use the official reference vectors described
-  above.
+  above. In Prob-RVEA the time ratio of the angle penalty is the share of the
+  budget evaluated so far, as in the official driver
+  (`official_time_penalty_v1`).
 - **Prob-MOEA/D** (also `official_probability_selection_v1`) runs the class of
   the official driver, `ProbMOEAD` with `ProbMOEAD_select`: an offspring replaces a
   neighbor when more than half of the 1,000 x 1,000 sample pairs score the
@@ -509,11 +511,15 @@ fitted when the offline rows repeat a design, as on VLMOP1 at N = 100.
   sorting, which gives the same count. The PBI distance along the reference
   vector is signed and theta grows with all evaluations, the initial population
   included, as in the official class. The selection needs 20 neighbors.
-- **TGPR-MO** (`official_leaf_minimum_v1+official_prediction_input_v1`) builds
+- **TGPR-MO** (`official_leaf_minimum_v1`, `official_prediction_input_v1`,
+  `official_time_penalty_v1`) builds
   its trees with the official leaf minimum of `10 * n_var` rows. With fewer
   than `20 * n_var` offline rows the tree does not split, and the surrogate is
   one GP fitted on every row. As in the official code, a design is predicted
   where it lies; it is no longer clipped to the range of the training rows.
+  The factor `n_obj * t**2` of the angle penalty uses the share `t` of the
+  offspring generations completed before the selection and is capped at 1, as
+  in the official code.
 
 `protocol_version` is part of every resume/result key, so unversioned results
 and results from the older uncertainty protocol are rerun instead of mixed.

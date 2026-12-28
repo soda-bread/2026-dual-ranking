@@ -70,8 +70,12 @@ PRIMARY_RUN_PROTOCOL_VERSION = "primary_candidate_metrics_v1"
 # Revision of one baseline's own algorithm.  A new value retires its saved rows.
 BASELINE_METHOD_PROTOCOL_VERSIONS = {
     # Children are clipped to the bounds after the mutation only; the official
-    # simplex lattice, one design per vector, adapted every ten generations.
-    "prob_rvea": "official_mutation_input_v1+official_reference_vectors_v1",
+    # simplex lattice, one design per vector, adapted every ten generations;
+    # the angle penalty grows with the evaluations done.
+    "prob_rvea": (
+        "official_mutation_input_v1+official_reference_vectors_v1"
+        "+official_time_penalty_v1"
+    ),
     # Class and selection of the official driver: replace with probability > 0.5.
     # Mutation and reference vectors as for Prob-RVEA.
     "prob_moead": (
@@ -79,8 +83,12 @@ BASELINE_METHOD_PROTOCOL_VERSIONS = {
         "+official_reference_vectors_v1"
     ),
     # Official leaf minimum of the tree, 10 * n_var; queries are predicted where
-    # they lie instead of clipped to the range of the training rows.
-    "tgpr_mo": "official_leaf_minimum_v1+official_prediction_input_v1",
+    # they lie instead of clipped to the range of the training rows; the factor
+    # of the angle penalty is the official one, capped at 1.
+    "tgpr_mo": (
+        "official_leaf_minimum_v1+official_prediction_input_v1"
+        "+official_time_penalty_v1"
+    ),
 }
 EBU_CATEGORIES = {"ebu_dr"}
 PRIMARY_CATEGORIES = {"normal", "dr"} | EBU_CATEGORIES

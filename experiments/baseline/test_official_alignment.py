@@ -274,12 +274,16 @@ class BaselineProtocolVersionTests(unittest.TestCase):
         expected = {
             "Prob-RVEA": (
                 "official_mutation_input_v1+official_reference_vectors_v1"
+                "+official_time_penalty_v1"
             ),
             "Prob-MOEA/D": (
                 "official_probability_selection_v1+official_mutation_input_v1"
                 "+official_reference_vectors_v1"
             ),
-            "TGPR-MO": "official_leaf_minimum_v1+official_prediction_input_v1",
+            "TGPR-MO": (
+                "official_leaf_minimum_v1+official_prediction_input_v1"
+                "+official_time_penalty_v1"
+            ),
         }
         for method, revision in expected.items():
             version = current_protocol_version("official_pool", method, "zdt1")
