@@ -104,13 +104,8 @@ experiments/config_official_pool.yaml
 The training-size study uses sample sizes `50, 100, 200, 400, 1000`,
 offline-data seeds `1..10`, and optimization seeds `1..10`.
 
-The earlier protocol generates the offline data at runtime instead: it samples
-the designs by Latin hypercube sampling and evaluates them with the problem
-(`src/data.py`). `experiments/config.yaml` selects it when
-`experiments/run_all.py` is called directly, and its results go to
-`output/lhs/`. It covers the methods of that runner on the continuous
-problems; the Off-MOO and generative baselines, D(best) and the discrete
-problems need the official pools.
+The official pools are the only data source. Every runner reads this
+configuration by default.
 
 ### True Evaluation
 
@@ -250,8 +245,8 @@ retraining the QR surrogate. Each outer QR process exits after one offline-data
 cell so native-library memory is fully reclaimed. Manual QR worker flags remain
 available as expert overrides.
 
-An independent Off-MOO-Bench training-pool small-data mode is configured in
-`experiments/config_official_pool.yaml`. It leaves the default LHS mode unchanged,
+The Off-MOO-Bench training-pool small-data setting is configured in
+`experiments/config_official_pool.yaml`. It
 uses nested random prefixes for sample sizes 50/100/200/400/1000, and caches
 the shared subset indices under `experiments/data_subsets/`. Here N is the selected
 offline-dataset cardinality, while the optimizer population size is separately
@@ -266,32 +261,31 @@ the problem bounds and seeded by the optimization seed. Those rows are real
 numbers, so a discrete problem is filled with uniformly drawn valid designs
 instead. The neural baselines search the logits of the MO-NAS and sequence
 tasks; they start from the same designs, written as logits. The default
-official-pool optimization seeds are 1..10, matching the
-default LHS mode and remaining independently controlled from offline/model
-seeds 1..10.
+optimization seeds are 1..10 and are controlled independently of the
+offline/model seeds 1..10.
 
 The official-pool configuration uses a common generation budget across
 NSGA-II, Prob-RVEA, Prob-MOEA/D, TGPR-MO, and DDMOEA-GAN: generation 1 is the
 initial population and the optimizer then executes `n_gen - 1` offspring
 generations. Actual surrogate-evaluation counts are recorded separately because
 Prob-RVEA and TGPR-MO deterministically fill empty APD reference-vector slots to
-keep a live population of 100. Prob-MOEA/D likewise uses exactly 100 reference
-directions and matching neighborhoods. Every official-pool run is checked for
-100 generations, population size 100, and 10,000 surrogate evaluations.
+keep a live population of fixed size. Every run of NSGA-II, TGPR-MO and
+DDMOEA-GAN is checked for 100 generations, population size 100, and 10,000
+surrogate evaluations. Prob-RVEA and Prob-MOEA/D use the reference vectors of
+their official code, one design per vector: 50 designs for two objectives and
+105 for three. They stop by the official rule, just above 10,000 evaluations
+(201 and about 95 generations; 10,050 to 10,080 evaluations).
 Versioned result keys prevent resume from reusing results produced
 under an older official-pool termination protocol; configured generation and
 population budgets are included in the same identity.
-The legacy LHS DESDEO termination remains unchanged at 10,000 counted surrogate
-evaluations.
 
 For `RE22`-`RE25`, the second objective in the offline-moo implementation is the sum of constraint violations, not a separate physical performance objective.
 
 ## Running Benchmark Experiments
 
-The experiments run from the two entries in `experiments/`. Under the
-official-pool protocol the problems, seeds, sample sizes, population size and
-generations of every method are set in one file,
-`experiments/config_official_pool.yaml`.
+The experiments run from the two entries in `experiments/`. The problems,
+seeds, sample sizes, population size and generations of every method are set
+in one file, `experiments/config_official_pool.yaml`.
 `experiments/DL_MOBO_baseline/config.yaml` and
 `experiments/generative_baseline/config.yaml` hold the settings of the
 Off-MOO and the generative baselines themselves and nothing else; a shared
@@ -351,20 +345,18 @@ The XGBoost, Weighted Ensemble, and TabPFN surrogate implementations remain in
 `src/models.py`, but they are hidden experimental code. They are excluded from
 both unified experiment entries and cannot be enabled there with `--methods`.
 
-Run only the main registry's default LHS plan from the repository root:
+Run only the main registry's default plan from the repository root:
 
 ```bash
 python experiments/run_all.py --dry-run
 python experiments/run_all.py --resume
 ```
 
-Use `experiments/config_official_pool.yaml` for the official-pool protocol.
-
 Raw results and worker logs are written under the configured output directory:
 
 ```text
-output/lhs/results/results_*.csv
-output/lhs/logs/*.log
+output/results/results_*.csv
+output/logs/*.log
 ```
 
 ## Notes

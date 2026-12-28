@@ -63,19 +63,21 @@ def current_hv_mask(frame):
     )
 
 
-@lru_cache(maxsize=2)
-def _default_method_settings(dataset_source):
+@lru_cache(maxsize=1)
+def _default_method_settings():
     from experiments.sample_size_common import load_config_file
 
-    filename = "config_official_pool.yaml" if dataset_source == "official_pool" else "config.yaml"
-    return load_config_file(EXPERIMENTS_DIR / filename)
+    return load_config_file(EXPERIMENTS_DIR / "config_official_pool.yaml")
 
 
 def _expected_protocol_version(method, dataset_source, problem, method_settings=None):
-    """Return the repository's current protocol for a known method."""
+    """Return the repository's current protocol for a known method.
+
+    The official pool is the only data source, so a row of another source
+    (the removed LHS mode) never has the expected protocol.
+    """
 
     method = str(method)
-    dataset_source = str(dataset_source)
     from experiments.method_registry import ALL_METHOD_SPECS, D_BEST_METHOD
 
     if method == D_BEST_METHOD:
@@ -84,11 +86,11 @@ def _expected_protocol_version(method, dataset_source, problem, method_settings=
         return PROTOCOL_VERSION
 
     if method in ALL_METHOD_SPECS:
-        from experiments.sample_size_common import current_protocol_version
+        from experiments.sample_size_common import DATASET_SOURCE, current_protocol_version
 
         if method_settings is None:
-            method_settings = _default_method_settings(dataset_source)
-        return current_protocol_version(dataset_source, method, problem, method_settings=method_settings)
+            method_settings = _default_method_settings()
+        return current_protocol_version(DATASET_SOURCE, method, problem, method_settings=method_settings)
 
     from experiments.DL_MOBO_baseline import (
         BASELINE_NAMES as DL_BASELINES,
@@ -146,6 +148,7 @@ def read_result_frame(path, method_settings=None):
         frame["configured_n_gen"] = 100
     for column in ("configured_n_gen", "configured_pop_size"):
         frame[column] = pd.to_numeric(frame[column], errors="coerce").fillna(100)
+    # A row without a source is an LHS row of the removed runtime-sampling mode.
     if "dataset_source" not in frame.columns:
         frame["dataset_source"] = "lhs"
     else:

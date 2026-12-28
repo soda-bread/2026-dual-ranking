@@ -13,7 +13,6 @@ import numpy as np
 import torch
 import yaml
 from sklearn.metrics import roc_auc_score
-from pymoo.operators.sampling.lhs import LHS
 
 
 HERE = Path(__file__).resolve().parent
@@ -37,7 +36,6 @@ from experiments.baseline.ddmoea_gan import (  # noqa: E402
     train_wgan_gp,
 )
 from src.official_pool import load_official_subset  # noqa: E402
-from src.opt_problem import build_problem  # noqa: E402
 
 
 PAPER_LITERAL = {
@@ -49,6 +47,17 @@ PAPER_LITERAL = {
     "accumulate_synthetic": True,
     # The paper specifies [0, 1] but not the normalization operation.
     "score_norm": "sigmoid",
+}
+
+# The small-data adaptations that the paper-literal variant is compared with.
+# A ``ddmoea_gan`` block of the configuration file replaces single entries.
+SMALL_DATA = {
+    "gan_hidden_layers": 1,
+    "poly_ridge": True,
+    "rbf_width": "mean_distance",
+    "rbf_center_cap": "half_train",
+    "accumulate_synthetic": False,
+    "score_norm": "data_minmax",
 }
 
 FIELDS = (
@@ -81,15 +90,11 @@ def parse_args(argv=None):
     parser.add_argument("--problems", default="zdt1,re21")
     parser.add_argument("--training-size", type=int, default=100)
     parser.add_argument("--offline-seed", type=int, default=1)
-    parser.add_argument("--test-seed", type=int, default=10001)
-    parser.add_argument(
-        "--dataset-source", choices=("lhs", "official_pool"), default=None
-    )
     parser.add_argument("--gan-epochs", type=int, default=2000)
     parser.add_argument("--neural-epochs", type=int, default=200)
     parser.add_argument("--device", default="auto")
     parser.add_argument(
-        "--config", type=Path, default=EXPERIMENTS_DIR / "config.yaml"
+        "--config", type=Path, default=EXPERIMENTS_DIR / "config_official_pool.yaml"
     )
     parser.add_argument(
         "--subset-cache-dir",
@@ -121,25 +126,13 @@ def normalized_joint(x, y):
 
 
 def load_diagnostic_data(problem_name, args):
-    if args.dataset_source == "official_pool":
-        return load_official_subset(
-            cache_root=args.subset_cache_dir,
-            problem_name=problem_name,
-            sample_size=args.training_size,
-            offline_seed=args.offline_seed,
-            all_sample_sizes=(args.training_size,),
-        )
-    problem = build_problem(problem_name=problem_name)
-    x_train = LHS()(problem, args.training_size, seed=args.offline_seed).get("X")
-    y_train = problem.evaluate(x_train, return_values_of=["F"])
-    x_test = LHS()(problem, args.training_size, seed=args.test_seed).get("X")
-    y_test = problem.evaluate(x_test, return_values_of=["F"])
-    return {
-        "X_train": np.asarray(x_train),
-        "y_train": np.asarray(y_train),
-        "X_test": np.asarray(x_test),
-        "y_test": np.asarray(y_test),
-    }
+    return load_official_subset(
+        cache_root=args.subset_cache_dir,
+        problem_name=problem_name,
+        sample_size=args.training_size,
+        offline_seed=args.offline_seed,
+        all_sample_sizes=(args.training_size,),
+    )
 
 
 def critic_diagnostics(generator, discriminator, device, joint_init, seed):
@@ -253,20 +246,14 @@ def main(argv=None):
     args = parse_args(argv)
     with args.config.open("r", encoding="utf-8") as handle:
         root_config = yaml.safe_load(handle) or {}
-    if args.dataset_source is None:
-        args.dataset_source = str(
-            (root_config.get("sample_size_ablation") or {}).get(
-                "dataset_source", "lhs"
-            )
-        )
-    small_data = dict(root_config.get("ddmoea_gan") or {})
+    small_data = {**SMALL_DATA, **(root_config.get("ddmoea_gan") or {})}
     ensure_import_paths()
     neural_device = resolve_device(args.device)
     rows = []
 
     for problem in args.problems:
         data = load_diagnostic_data(problem, args)
-        data["dataset_source"] = args.dataset_source
+        data["dataset_source"] = "official_pool"
         joint_init = normalized_joint(data["X_train"], data["y_train"])
         set_seed(args.offline_seed)
         generator, discriminator, gan_device = train_wgan_gp(

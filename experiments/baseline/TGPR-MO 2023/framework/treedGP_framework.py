@@ -23,12 +23,9 @@ def build_surrogates(
     data = pd.DataFrame(np.hstack((x_data,y_data)), columns=x_names+y_names)
     bounds = pd.DataFrame(np.vstack((x_low,x_high)), columns=x_names, index=row_names)
     problem = DataProblem(data=data, variable_names=x_names, objective_names=y_names,bounds=bounds)
-    # The original 10*nvars setting cannot split the tree for the N=100
-    # small-data protocol.
-    # Cap it at half the available fitting rows so at least one statistically
-    # meaningful split remains possible, while preserving the original value
-    # whenever the dataset is large enough.
-    min_samples_leaf = max(2, min(10 * nvars, len(x_data) // 2))
+    # The official leaf minimum.  With fewer than 20*nvars rows the tree
+    # cannot split, so it is one leaf and its GP is fitted on every row.
+    min_samples_leaf = 10 * nvars
     problem.train(
         treedGP,
         model_parameters={

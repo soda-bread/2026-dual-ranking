@@ -1,11 +1,11 @@
-# Independent small-data mode backed by the untouched Off-MOO-Bench pools.
-# The legacy config.yaml remains the default and continues to use LHS data.
+# Configuration of the experiments.  The offline rows are drawn from the
+# untouched Off-MOO-Bench pools, the only data source.
 #
-# In this mode the problems below and, under sample_size_ablation, the sample
-# sizes, the seeds, the budget (n_gen and pop_size) and the output folders
-# are the settings of every method: the primary methods, the classical
-# baselines, D(best), the DL/MOBO baselines and the generative baselines all
-# read them from this file.  The files DL_MOBO_baseline/config.yaml and
+# The problems below and, under sample_size_ablation, the sample sizes, the
+# seeds, the budget (n_gen and pop_size) and the output folders are the
+# settings of every method: the primary methods, the classical baselines,
+# D(best), the DL/MOBO baselines and the generative baselines all read them
+# from this file.  The files DL_MOBO_baseline/config.yaml and
 # generative_baseline/config.yaml hold the settings of their methods only.
 problem_names:
   - zdt1
@@ -58,6 +58,13 @@ ebu_dr:
   c_rule: dispersion
   view: concat
   uninformative: sigma
+
+# TabPFN credentials must be provided through TABPFN_PRIMARY_API_KEY and the
+# optional TABPFN_FALLBACK_API_KEY / TABPFN_FALLBACK_API_KEY_2 environment
+# variables. Never store live credentials in this file.
+tabpfn_primary_api_key: ""
+tabpfn_fallback_api_key: ""
+tabpfn_fallback_api_key_2: ""
 
 sample_size_ablation:
   dataset_source: official_pool

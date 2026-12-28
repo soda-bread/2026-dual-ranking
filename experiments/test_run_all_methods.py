@@ -292,15 +292,21 @@ class UnifiedDispatcherTest(unittest.TestCase):
                 for command in commands.values():
                     self.assertEqual(command[command.index("--problems") + 1], args.problems)
 
-        # A selection is forwarded as given, and the LHS protocol keeps each runner's default.
+        # A selection is forwarded as given.
         chosen = run_all_methods.parse_args(
             ["--methods", "GPR-RBF + NSGA-II", "--problems", "ZDT1,BiTSP20", "--dry-run"]
         )
         self.assertEqual(chosen.problems, "zdt1,bitsp20")
-        lhs = run_all_methods.parse_args(
-            ["--methods", "GPR-RBF + NSGA-II", "--dataset-source", "lhs", "--dry-run"]
+        # The official pool is the only data source: the LHS mode was removed.
+        named = run_all_methods.parse_args(
+            ["--methods", "GPR-RBF + NSGA-II", "--dataset-source", "official_pool", "--dry-run"]
         )
-        self.assertIsNone(lhs.problems)
+        self.assertEqual(named.problems.split(","), suite)
+        self.assertEqual(named.main_config.name, "config_official_pool.yaml")
+        with self.assertRaises(SystemExit):
+            run_all_methods.parse_args(
+                ["--methods", "GPR-RBF + NSGA-II", "--dataset-source", "lhs", "--dry-run"]
+            )
 
     def test_problem_names_are_read_from_block_and_inline_lists(self):
         with tempfile.TemporaryDirectory() as directory:

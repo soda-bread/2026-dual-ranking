@@ -1,26 +1,21 @@
-"""Batch runners for Exp5-8 using the uploaded baseline method implementations."""
+"""Runners of the four uncertainty-aware baselines on official-pool data."""
 
 from __future__ import annotations
 
 import importlib.util
-import concurrent.futures
-import gc
-import multiprocessing as mp
+import math
 import os
 import random
 import sys
 import time
 import types
 from datetime import datetime
-from math import comb
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import yaml
 from pymoo.algorithms.moo.nsga2 import NSGA2
 from pymoo.operators.crossover.sbx import SBX
-from pymoo.operators.sampling.lhs import LHS
 from pymoo.optimize import minimize
 from pymoo.util.nds.non_dominated_sorting import NonDominatedSorting
 from pymoo.util.ref_dirs import get_reference_directions
@@ -38,32 +33,149 @@ from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS  # noqa: E402
 BASELINE_ROOT = REPO_ROOT / "experiments" / "baseline"
 PROB_VENDOR_ROOT = BASELINE_ROOT / "Prob-RVEA and Prob-MOEA-D 2022"
 TGPR_VENDOR_ROOT = BASELINE_ROOT / "TGPR-MO 2023"
-DEFAULT_CONFIG_PATH = REPO_ROOT / "experiments" / "config.yaml"
 PROJECT_MPL_CACHE = REPO_ROOT / ".venv" / "cache" / "matplotlib"
 if (REPO_ROOT / ".venv").is_dir():
     PROJECT_MPL_CACHE.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("MPLCONFIGDIR", str(PROJECT_MPL_CACHE))
 
-TOTAL_FUNCTION_EVALUATIONS = 10_000
 POPULATION_SIZE = 100
-LEGACY_PROB_MOEAD_POPULATION_SIZE = 50
 DDMOEA_GAN_N_GEN = 100
 _REFERENCE_DIRECTION_CACHE = {}
 
 
-def _desdeo_termination_kwargs(n_gen, official_pool_mode):
-    """Keep legacy FE termination or match pymoo's generation semantics."""
+def _desdeo_termination_kwargs(n_gen):
+    """Match pymoo's generation count: the initial population is generation 1."""
 
     n_gen = int(n_gen)
     if n_gen < 1:
         raise ValueError("n_gen must be positive.")
-    if official_pool_mode:
-        return {
-            "n_iterations": 1,
-            "n_gen_per_iter": n_gen - 1,
-            "total_function_evaluations": 0,
-        }
-    return {"total_function_evaluations": TOTAL_FUNCTION_EVALUATIONS}
+    return {
+        "n_iterations": 1,
+        "n_gen_per_iter": n_gen - 1,
+        "total_function_evaluations": 0,
+    }
+
+
+# Drivers of Prob-RVEA and Prob-MOEA/D (``gen_per_iter_set`` in Main_Execute.py):
+# the reference vectors are adapted before every tenth generation.
+OFFICIAL_ADAPTATION_INTERVAL = 10
+# Simplex-lattice divisions of the official BaseDecompositionEA, from two
+# objectives on; more than ten objectives use the last value.
+OFFICIAL_LATTICE_RESOLUTIONS = (49, 13, 7, 5, 4, 3, 3, 3, 3)
+
+
+def _official_reference_vector_count(n_objectives):
+    """Reference vectors of the official code: 50 for two objectives, 105 for three."""
+
+    n_objectives = int(n_objectives)
+    if n_objectives < 2:
+        raise ValueError("Reference vectors need at least two objectives.")
+    index = min(n_objectives - 2, len(OFFICIAL_LATTICE_RESOLUTIONS) - 1)
+    resolution = OFFICIAL_LATTICE_RESOLUTIONS[index]
+    return math.comb(resolution + n_objectives - 1, n_objectives - 1)
+
+
+def _prob_rvea_offspring_count(benchmark_problem, live_population_size):
+    """Offspring that one Prob-RVEA generation evaluates.
+
+    The official SBX mates pairs and completes an odd population with its
+    first parent, so 105 parents give 106 children.  The operators of the
+    discrete problems return one child per parent.
+    """
+
+    count = int(live_population_size)
+    if getattr(benchmark_problem, "name", None) in DISCRETE_BENCHMARK_PROBLEMS:
+        return count
+    return count + count % 2
+
+
+def _generations_within_budget(
+    n_gen, pop_size, live_population_size, offspring_count=None
+):
+    """Last generation that spent at most ``n_gen * pop_size`` evaluations.
+
+    The live population of Prob-RVEA and Prob-MOEA/D has one design per
+    reference vector, not ``pop_size``.  Generation 1 is the initial
+    population.
+    """
+
+    live = int(live_population_size)
+    offspring = live if offspring_count is None else int(offspring_count)
+    budget = int(n_gen) * int(pop_size)
+    return 1 + max(0, (budget - live) // offspring)
+
+
+def _official_generation_count(
+    n_gen, pop_size, live_population_size, offspring_count=None
+):
+    """Generations under the stopping rule of the official code.
+
+    ``BaseEA.check_FE_count`` starts another generation while the evaluations
+    so far are at most the budget, so a run ends just above ``n_gen * pop_size``.
+    """
+
+    live = int(live_population_size)
+    if live > int(n_gen) * int(pop_size):
+        return 1
+    return 1 + _generations_within_budget(
+        n_gen, pop_size, live, offspring_count
+    )
+
+
+def _history_generation_map(
+    generations, n_gen, pop_size, live_population_size, offspring_count=None
+):
+    """Own generation to record for every generation of the shared history.
+
+    The own generation is the last one that spent no more evaluations than the
+    other methods spent by the shared generation.  Generation 1 stays the
+    initial population and ``n_gen`` the final one.
+    """
+
+    last = _official_generation_count(
+        n_gen, pop_size, live_population_size, offspring_count
+    )
+    mapping = {}
+    for generation in generations or ():
+        generation = int(generation)
+        if generation == int(n_gen):
+            own = last
+        elif generation == 1:
+            own = 1
+        else:
+            own = min(
+                last,
+                _generations_within_budget(
+                    generation, pop_size, live_population_size, offspring_count
+                ),
+            )
+        mapping[generation] = own
+    return mapping
+
+
+def _run_with_official_adaptation(evolver, offspring_generations):
+    """Iterations of ten generations, as in the official drivers.
+
+    ``iterate`` adapts the reference vectors to the objective ranges of the
+    live population before it runs its generations.  The last iteration is
+    shortened when the budget leaves fewer than ten.
+    """
+
+    remaining = int(offspring_generations)
+    while remaining > 0:
+        evolver.n_gen_per_iter = min(OFFICIAL_ADAPTATION_INTERVAL, remaining)
+        evolver.iterate()
+        remaining -= evolver.n_gen_per_iter
+
+
+def _require_official_reference_vectors(evolver, expected_count):
+    """The evolver holds the simplex lattice that the population was sized for."""
+
+    count = int(evolver.reference_vectors.number_of_vectors)
+    if count != int(expected_count):
+        raise RuntimeError(
+            f"Expected {expected_count} reference vectors; the evolver has {count}."
+        )
 
 
 def _desdeo_run_counters(evolver):
@@ -175,58 +287,31 @@ def _install_exact_reference_vectors(evolver, n_objectives, population_size):
     vectors.initial_values_planar = vectors.values_planar.copy()
     vectors.neighbouring_angles()
 
-    # MOEA/D stores an index-based neighborhood matrix during construction.
-    # Rebuild it after replacing the default 50/105-vector simplex lattice.
-    if hasattr(evolver, "neighborhoods"):
-        n_neighbors = min(int(evolver.n_neighbors), population_size)
-        distances = np.linalg.norm(
-            vectors.values[:, None, :] - vectors.values[None, :, :],
-            axis=2,
-        )
-        evolver.n_neighbors = n_neighbors
-        evolver.neighborhoods = np.argsort(
-            distances,
-            axis=1,
-            kind="mergesort",
-        )[:, :n_neighbors]
 
+def _install_degenerate_range_guard(evolver):
+    """Skip an adaptation of Prob-MOEA/D when an objective has no range.
 
-def _apply_re24_prob_moead_reference_vector_fallback(evolver, problem_name):
-    """Keep RE24 reference vectors valid when one objective is degenerate.
-
-    DESDEO adapts its reference vectors to the initial objective ranges before
-    the first iteration.  RE24 can have an exactly constant second surrogate
-    objective, which turns the endpoint direction into a zero vector and makes
-    the PBI selection fail.  This compatibility fallback is deliberately
-    restricted to RE24 and only activates after observing a degenerate or
-    non-finite initial objective range.
+    The official adaptation multiplies the reference vectors by the objective
+    ranges of the live population.  A constant objective (RE24 can have one in
+    its initial population) turns an endpoint direction into a zero vector and
+    makes the PBI selection fail.  The vectors then keep their values until
+    the next adaptation; every other adaptation is the official one.
     """
 
-    canonical_name = str(problem_name).strip().lower().replace("_", "-")
-    if canonical_name != "re24":
-        return False
+    vectors = evolver.reference_vectors
+    official_adapt = vectors.adapt
 
-    fitness = np.asarray(evolver.population.fitness, dtype=float)
-    if fitness.ndim != 2 or fitness.shape[0] == 0:
-        return False
+    def adapt(self, fitness):
+        ranges = np.ptp(np.asarray(fitness, dtype=float), axis=0)
+        if np.any(~np.isfinite(ranges) | (ranges <= np.finfo(float).eps)):
+            print(
+                "Prob-MOEA/D: keeping the reference vectors because an "
+                f"objective range is degenerate: {ranges.tolist()}"
+            )
+            return
+        official_adapt(fitness)
 
-    objective_ranges = np.ptp(fitness, axis=0)
-    invalid_ranges = (~np.isfinite(objective_ranges)) | (
-        objective_ranges <= np.finfo(float).eps
-    )
-    if not np.any(invalid_ranges):
-        return False
-
-    # BaseDecompositionEA.manage_preferences() skips range adaptation when
-    # reference vectors are marked as focused.  No focusing is otherwise used
-    # in this non-interactive experiment, so this preserves the exact energy
-    # directions installed above without changing selection or PBI itself.
-    evolver._ref_vectors_are_focused = True
-    print(
-        "Prob-MOEA/D RE24: preserving fixed reference vectors because "
-        f"initial objective ranges are degenerate: {objective_ranges.tolist()}"
-    )
-    return True
+    vectors.adapt = types.MethodType(adapt, vectors)
 
 
 def _install_population_size_preserving_selection(evolver, population_size):
@@ -383,12 +468,18 @@ def _install_discrete_desdeo_variation(population, problem, seed, *, neighborhoo
         population.recombination = types.SimpleNamespace(do=recombine)
 
 
-def _validate_official_desdeo_budget(evolver, n_gen, population_size):
+def _validate_official_desdeo_budget(
+    evolver, n_gen, population_size, offspring_count=None
+):
     """Fail loudly if a baseline silently violates the shared protocol."""
 
     counters = _desdeo_run_counters(evolver)
     expected_generations = int(n_gen)
-    expected_evaluations = expected_generations * int(population_size)
+    if offspring_count is None:
+        offspring_count = population_size
+    expected_evaluations = int(population_size) + (
+        expected_generations - 1
+    ) * int(offspring_count)
     live_count = int(len(evolver.population.individuals))
     if counters["optimizer_generation_count"] != expected_generations:
         raise RuntimeError(
@@ -462,58 +553,23 @@ def _activate_vendor(vendor_root):
             del sys.modules[module_name]
 
 
-def load_config(config_path=None):
-    resolved_path = Path(config_path or DEFAULT_CONFIG_PATH).resolve()
-    with open(resolved_path, "r", encoding="utf-8") as config_file:
-        config = yaml.safe_load(config_file)
-    print(f"Loaded baseline experiment config: {resolved_path}")
-    return config
-
-
-def build_benchmark_problem(problem_name, config):
-    from src.opt_problem import build_problem
-
-    return build_problem(problem_name=problem_name)
-
-
-def configured_sample_size(problem, config, problem_name=None):
-    sample_size = config.get("sample_size")
-    if sample_size is not None:
-        return int(sample_size)
-
-    problem_key = str(problem_name or getattr(problem, "name", "")).strip().lower().replace("_", "-")
-    sample_sizes_by_problem = {
-        str(name).strip().lower().replace("_", "-"): (
-            int(size[0]) if isinstance(size, (list, tuple)) else int(size)
-        )
-        for name, size in config.get("sample_sizes_by_problem", {}).items()
-    }
-    return sample_sizes_by_problem.get(
-        problem_key,
-        max(11 * int(problem.n_var) - 1, POPULATION_SIZE),
+def _dataset_hook_not_installed(name):
+    raise RuntimeError(
+        f"{name} has no data of its own: the experiment runner installs the "
+        "offline rows of the official pool before it calls a baseline."
     )
 
 
 def generate_offline_dataset(problem, config, problem_name=None):
-    sample_size = configured_sample_size(problem, config, problem_name=problem_name)
-    train_seed = int(config["train_seed"])
-    np.random.seed(train_seed)
-    x_data = LHS()(problem, sample_size, seed=train_seed).get("X")
-    y_data = problem.evaluate(x_data, return_values_of=["F"])
-    print(
-        f"Offline dataset: LHS | sample_size={sample_size} | "
-        f"train_seed={train_seed}"
-    )
-    return x_data, y_data
+    """Offline training rows.  The experiment runner installs the loader."""
+
+    _dataset_hook_not_installed("generate_offline_dataset")
 
 
 def generate_offline_test_dataset(problem, config, problem_name=None):
-    sample_size = configured_sample_size(problem, config, problem_name=problem_name)
-    test_seed = int(config["test_seed"])
-    np.random.seed(test_seed)
-    x_test = LHS()(problem, sample_size, seed=test_seed).get("X")
-    y_test = problem.evaluate(x_test, return_values_of=["F"])
-    return x_test, y_test
+    """Offline test rows.  The experiment runner installs the loader."""
+
+    _dataset_hook_not_installed("generate_offline_test_dataset")
 
 
 def initial_population_from_offline_dataset(
@@ -521,23 +577,9 @@ def initial_population_from_offline_dataset(
     population_size=POPULATION_SIZE,
     seed=None,
 ):
-    x_data = np.asarray(x_data)
-    population_size = int(population_size)
-    if seed is None:
-        if x_data.shape[0] < population_size:
-            raise ValueError(
-                f"Offline dataset contains {x_data.shape[0]} points, but "
-                f"{population_size} initial solutions are required."
-            )
-        return x_data[:population_size].copy()
+    """Initial population.  The experiment runner installs the official one."""
 
-    rng = np.random.default_rng(int(seed))
-    if len(x_data) >= population_size:
-        indices = rng.permutation(len(x_data))[:population_size]
-    else:
-        prefix = rng.permutation(len(x_data))
-        indices = np.resize(prefix, population_size)
-    return x_data[indices].copy()
+    _dataset_hook_not_installed("initial_population_from_offline_dataset")
 
 
 def _repair_decision_vectors(decision_vectors, lower_bounds, upper_bounds):
@@ -547,32 +589,6 @@ def _repair_decision_vectors(decision_vectors, lower_bounds, upper_bounds):
     midpoint = (lower_bounds + upper_bounds) / 2
     decision_vectors = np.where(np.isfinite(decision_vectors), decision_vectors, midpoint)
     return np.minimum(np.maximum(decision_vectors, lower_bounds), upper_bounds)
-
-
-def _repair_decision_vectors_for_evaluation(
-    decision_vectors,
-    lower_bounds,
-    upper_bounds,
-    relative_epsilon=1e-9,
-):
-    decision_vectors = np.asarray(decision_vectors, dtype=float)
-    lower_bounds = np.asarray(lower_bounds, dtype=float)
-    upper_bounds = np.asarray(upper_bounds, dtype=float)
-    span = upper_bounds - lower_bounds
-    epsilon = np.where(np.isfinite(span) & (span > 0.0), span * relative_epsilon, 0.0)
-    safe_lower = lower_bounds + epsilon
-    safe_upper = upper_bounds - epsilon
-    return _repair_decision_vectors(decision_vectors, safe_lower, safe_upper)
-
-
-def _repair_and_predict_final_population(surrogate_problem, individuals):
-    solution = _repair_decision_vectors_for_evaluation(
-        individuals,
-        surrogate_problem.get_variable_lower_bounds(),
-        surrogate_problem.get_variable_upper_bounds(),
-    )
-    obj = _predict_desdeo_surrogate(surrogate_problem, solution)
-    return solution, obj
 
 
 def _install_prob_population_numeric_compatibility():
@@ -625,13 +641,15 @@ def _install_tgpr_numeric_compatibility():
         original_predict = surrogate_class.predict
 
         def predict(self, x):
+            # As in the official code, a query is predicted where it lies, also
+            # outside the range of the training rows.  Only a non-finite
+            # coordinate is replaced.
             x = np.asarray(x, dtype=float)
             training_x = np.asarray(self.X, dtype=float)
-            training_min = np.nanmin(training_x, axis=0)
-            training_max = np.nanmax(training_x, axis=0)
-            training_midpoint = (training_min + training_max) / 2
+            training_midpoint = (
+                np.nanmin(training_x, axis=0) + np.nanmax(training_x, axis=0)
+            ) / 2
             x = np.where(np.isfinite(x), x, training_midpoint)
-            x = np.minimum(np.maximum(x, training_min), training_max)
             model_x = (
                 self._transform_inputs(x)
                 if hasattr(self, "_transform_inputs")
@@ -656,41 +674,60 @@ def _install_tgpr_numeric_compatibility():
         surrogate_class._offline_finite_repair_installed = True
 
 
-def _install_prob_moead_numeric_compatibility(population):
-    def repair(self, individual):
-        return _repair_decision_vectors(
-            individual,
-            self.problem.get_variable_lower_bounds(),
-            self.problem.get_variable_upper_bounds(),
-        )
+def _install_prob_moead_official_selection():
+    """Let the official ``ProbMOEAD_select`` run in a batch, statement for statement.
 
-    population.repair = types.MethodType(repair, population)
+    The official file is used unedited.  Its selection replaces a neighbor
+    when more than half of the sample pairs score the neighbor's PBI above the
+    offspring's.  Three things around that rule are replaced, none of which
+    changes a selection: the density figure that the file draws for every
+    offspring, the density fit whose result the rule never reads, and the
+    ``n_samples**2`` pair table, whose count a sort gives exactly.  The line
+    that the file prints for every offspring is silenced.
 
+    Call this after the Prob vendor tree is active, without activating it
+    again: the surrogate problem belongs to the modules imported then.
+    """
 
-def _tgpr_default_population_size(surrogate_problem):
-    n_objectives = int(surrogate_problem.n_of_objectives)
-    lattice_res_options = [49, 13, 7, 5, 4, 3, 3, 3, 3]
-    if n_objectives < 11:
-        lattice_resolution = lattice_res_options[n_objectives - 2]
-    else:
-        lattice_resolution = 3
-    return comb(lattice_resolution + n_objectives - 1, n_objectives - 1)
+    selection_module = importlib.import_module("desdeo_emo.selection.ProbMOEAD_select")
+    if getattr(selection_module, "_batch_selection_installed", False):
+        return
+    probability_wrong = importlib.import_module(
+        "desdeo_emo.othertools.ProbabilityWrong"
+    ).Probability_wrong
+
+    class BatchProbabilityWrong(probability_wrong):
+        def compute_pdf(self, samples=None, bw=None):
+            return None
+
+        def plt_density(self, samples):
+            return None
+
+        def compute_probability_wrong_MC(self, samples_A, samples_B):
+            samples_A = np.asarray(samples_A, dtype=float)
+            samples_B = np.asarray(samples_B, dtype=float)
+            if np.isnan(samples_A).any() or np.isnan(samples_B).any():
+                return super().compute_probability_wrong_MC(samples_A, samples_B)
+            # Pairs with A > B: for every A, the B values strictly below it.
+            pairs = np.searchsorted(np.sort(samples_B), samples_A, side="left").sum()
+            return pairs / (self.n_samples ** 2)
+
+    selection_module.Probability_wrong = BatchProbabilityWrong
+    selection_module.print = lambda *args, **kwargs: None
+    selection_module._batch_selection_installed = True
 
 
 def _build_tgpr_rvea(
     RVEA,
     surrogate_problem,
     initial_population,
-    population_size=None,
-    total_function_evaluations=TOTAL_FUNCTION_EVALUATIONS,
-    n_iterations=10,
-    n_gen_per_iter=100,
+    *,
+    population_size,
+    total_function_evaluations,
+    n_iterations,
+    n_gen_per_iter,
 ):
-    population_size = (
-        _tgpr_default_population_size(surrogate_problem)
-        if population_size is None
-        else int(population_size)
-    )
+    population_size = int(population_size)
     init_pop = np.asarray(initial_population, dtype=float)[:population_size].copy()
     return RVEA(
         surrogate_problem,
@@ -711,9 +748,16 @@ def _build_kriging_surrogate(
     x_data,
     y_data,
     *,
-    official_pool_mode=False,
-    model_seed=None,
+    model_seed,
 ):
+    """Train the Kriging surrogates of Prob-RVEA and Prob-MOEA/D.
+
+    The model normalizes inputs and outputs, fits one length scale per
+    variable and uses ``alpha=1e-8``.  The Kriging of the official code (one
+    length scale, no normalization, ``alpha=0``) is not used: it cannot be
+    fitted when the offline rows repeat a design.
+    """
+
     _activate_vendor(PROB_VENDOR_ROOT)
     from desdeo_problem.Problem import DataProblem
     from desdeo_problem.surrogatemodels.SurrogateKriging import SurrogateKriging
@@ -734,17 +778,14 @@ def _build_kriging_surrogate(
         objective_names=y_names,
         bounds=bounds,
     )
-    model_parameters = None
-    if official_pool_mode:
-        model_parameters = {
+    surrogate_problem.train(
+        SurrogateKriging,
+        model_parameters={
             "normalize_inputs": True,
             "normalize_y": True,
             "alpha": 1e-8,
             "random_state": int(model_seed),
-        }
-    surrogate_problem.train(
-        SurrogateKriging,
-        model_parameters=model_parameters,
+        },
     )
     return surrogate_problem
 
@@ -942,130 +983,45 @@ def print_seed_result(result, seed, elapsed, problem_name, method_name):
 
 
 
-def _aggregate_seed_results(run_results):
-    sanitized_details = []
-    for item in run_results:
-        sanitized_details.append(
-            {
-                "seed": item.get("seed"),
-                "time": item.get("time"),
-                "offline_test_mse": item.get("offline_test_mse"),
-                "mse_test": item.get("mse_test", item.get("offline_test_mse")),
-                "mse_sur_real": item.get("mse_sur_real", item.get("sur_real_mse")),
-                "sur_real_mse": item.get("mse_sur_real", item.get("sur_real_mse")),
-                "hv_real": item.get("hv_real"),
-                "hv_percentiles": item.get("hv_percentiles"),
-                "hv_bounds_check": item.get("hv_bounds_check"),
-                "solution_count": item.get("solution_count"),
-                "no_feasible_solution": item.get("no_feasible_solution", False),
-                "no_feasible_reason": item.get("no_feasible_reason"),
-                "optimizer_generation_count": item.get(
-                    "optimizer_generation_count"
-                ),
-                "surrogate_evaluation_count": item.get(
-                    "surrogate_evaluation_count"
-                ),
-            }
+def _require_official_pool(config):
+    """The baselines run on the offline rows of the official pool only."""
+
+    source = config.get("dataset_source")
+    if source != "official_pool":
+        raise ValueError(
+            f"dataset_source must be 'official_pool'; got {source!r}."
         )
-    return {
-        "hv_real_list": [item.get("hv_real", float("nan")) for item in run_results],
-        "mse_test_list": [item.get("offline_test_mse", float("nan")) for item in run_results],
-        "mse_sur_real_list": [item.get("mse_sur_real", item.get("sur_real_mse", float("nan"))) for item in run_results],
-        "sur_real_mse_list": [item.get("mse_sur_real", item.get("sur_real_mse", float("nan"))) for item in run_results],
-        "run_details": sanitized_details,
-    }
-
-
-def _run_suite_problem(task):
-    problem_name, method_name, run_problem, config, seeds = task
-    print(f"\nPreparing {problem_name} for {method_name}")
-    benchmark_problem = build_benchmark_problem(problem_name, config)
-    run_results = run_problem(problem_name, benchmark_problem, config, seeds)
-    problem_results = {method_name: _aggregate_seed_results(run_results)}
-    del run_results, benchmark_problem
-    gc.collect()
-    return problem_name, problem_results
-
-
-def _run_suite(method_name, run_problem, config_path=None, max_workers=None):
-    try:
-        from result_recording import append_result_csv
-    except ImportError:
-        experiments_dir = REPO_ROOT / "experiments"
-        if str(experiments_dir) not in sys.path:
-            sys.path.insert(0, str(experiments_dir))
-        from result_recording import append_result_csv
-
-    config = load_config(config_path)
-    output_dir = Path(config_path or DEFAULT_CONFIG_PATH).resolve().parent
-    seeds = range(int(config["seed_start"]), int(config["seed_end"]))
-    all_results = {}
-    problem_tasks = [
-        (problem_name, method_name, run_problem, config, seeds)
-        for problem_name in config["problem_names"]
-    ]
-    worker_count = int(max_workers or 1)
-    worker_count = max(1, min(worker_count, len(problem_tasks)))
-
-    def record_problem_result(problem_name, problem_results):
-        all_results[problem_name] = problem_results
-        append_result_csv(
-            method_name=method_name,
-            optimizer_names=[method_name],
-            problem_names=[problem_name],
-            all_results={problem_name: all_results[problem_name]},
-            result_csv_path=output_dir / "results" / "results_real_world.csv",
-        )
-        del all_results[problem_name]
-        del problem_results
-        gc.collect()
-
-    if worker_count > 1:
-        print(f"Running {method_name} problems with {worker_count} worker processes")
-        mp_context = mp.get_context("fork")
-        with concurrent.futures.ProcessPoolExecutor(
-            max_workers=worker_count,
-            mp_context=mp_context,
-        ) as executor:
-            future_to_problem = {
-                executor.submit(_run_suite_problem, task): task[0]
-                for task in problem_tasks
-            }
-            for future in concurrent.futures.as_completed(future_to_problem):
-                record_problem_result(*future.result())
-    else:
-        for task in problem_tasks:
-            record_problem_result(*_run_suite_problem(task))
-
-    all_results.clear()
-    gc.collect()
-    return all_results
 
 
 def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds, *, metrics=None):
+    _require_official_pool(config)
     x_data, y_data = generate_offline_dataset(
         benchmark_problem,
         config,
         problem_name=problem_name,
     )
-    official_pool_mode = config.get("dataset_source") == "official_pool"
-    population_size = int(config.get("pop_size", POPULATION_SIZE)) if official_pool_mode else POPULATION_SIZE
-    termination_kwargs = _desdeo_termination_kwargs(
-        config.get("n_gen", 100), official_pool_mode
+    n_gen = int(config.get("n_gen", 100))
+    pop_size = int(config.get("pop_size", POPULATION_SIZE))
+    # One design per official reference vector, as in the official code.
+    population_size = _official_reference_vector_count(benchmark_problem.n_obj)
+    offspring_count = _prob_rvea_offspring_count(benchmark_problem, population_size)
+    own_generations = _official_generation_count(
+        n_gen, pop_size, population_size, offspring_count
     )
-    initial_population = (
-        None
-        if official_pool_mode
-        else initial_population_from_offline_dataset(x_data, population_size)
+    termination_kwargs = _desdeo_termination_kwargs(own_generations)
+    history_map = _history_generation_map(
+        config.get("history_generations"),
+        n_gen,
+        pop_size,
+        population_size,
+        offspring_count,
     )
     model_seed = int(config.get("model_seed", config["train_seed"]))
-    if official_pool_mode:
-        set_optimization_seed(model_seed)
+    set_optimization_seed(model_seed)
     surrogate_problem = _build_kriging_surrogate(
         benchmark_problem,
         x_data,
         y_data,
-        official_pool_mode=official_pool_mode,
         model_seed=model_seed,
     )
     offline_test_mse = _compute_offline_test_mse(
@@ -1090,12 +1046,8 @@ def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds, *, me
         seed_started = time.time()
         try:
             set_optimization_seed(seed)
-            seed_initial_population = (
-                initial_population_from_offline_dataset(
-                    x_data, population_size=population_size, seed=seed
-                )
-                if official_pool_mode
-                else initial_population
+            seed_initial_population = initial_population_from_offline_dataset(
+                x_data, population_size=population_size, seed=seed
             )
             start_time = time.time()
             evolver = ProbRVEA_v3(
@@ -1108,50 +1060,33 @@ def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds, *, me
                 },
                 **termination_kwargs,
             )
-            if official_pool_mode:
-                _install_exact_reference_vectors(
-                    evolver,
-                    benchmark_problem.n_obj,
-                    population_size,
-                )
-                _install_population_size_preserving_selection(
-                    evolver,
-                    population_size,
-                )
-                _install_complete_generation_time_penalty(evolver)
-                _install_problem_decision_repair(
-                    evolver.population,
-                    benchmark_problem,
-                    repair_population_add=True,
-                )
-                _install_discrete_desdeo_variation(evolver.population, benchmark_problem, seed)
-            snapshots = _record_desdeo_generations(
-                evolver, config.get("history_generations") if official_pool_mode else None
+            _require_official_reference_vectors(evolver, population_size)
+            _install_population_size_preserving_selection(
+                evolver,
+                population_size,
             )
-            while evolver.continue_evolution():
-                evolver.iterate()
+            _install_complete_generation_time_penalty(evolver)
+            _install_problem_decision_repair(
+                evolver.population,
+                benchmark_problem,
+                repair_population_add=True,
+            )
+            _install_discrete_desdeo_variation(evolver.population, benchmark_problem, seed)
+            recorded = _record_desdeo_generations(evolver, history_map.values())
+            _run_with_official_adaptation(evolver, own_generations - 1)
             elapsed = time.time() - start_time
-            run_counters = (
-                _validate_official_desdeo_budget(
-                    evolver,
-                    config.get("n_gen", 100),
-                    population_size,
-                )
-                if official_pool_mode
-                else _desdeo_run_counters(evolver)
+            run_counters = _validate_official_desdeo_budget(
+                evolver,
+                own_generations,
+                population_size,
+                offspring_count,
             )
-            if official_pool_mode:
-                final_solution, final_obj = _fixed_desdeo_output(
-                    evolver, surrogate_problem, population_size
-                )
-            elif use_truss2d_repair:
-                final_solution, final_obj = _repair_and_predict_final_population(
-                    surrogate_problem,
-                    evolver.population.individuals,
-                )
-            else:
-                final_solution = evolver.population.individuals
-                final_obj = evolver.population.objectives
+            snapshots = {
+                generation: recorded[own] for generation, own in history_map.items()
+            }
+            final_solution, final_obj = _fixed_desdeo_output(
+                evolver, surrogate_problem, population_size
+            )
             result = _evaluate_solution(
                 benchmark_problem,
                 final_solution,
@@ -1159,7 +1094,7 @@ def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds, *, me
                 hv,
                 obj_min,
                 obj_max,
-                final_output_size=population_size if official_pool_mode else None,
+                final_output_size=population_size,
             )
             _add_generation_history(
                 result,
@@ -1171,7 +1106,7 @@ def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds, *, me
                     _predict_desdeo_surrogate(surrogate_problem, snapshot["X"]),
                     hv, obj_min, obj_max, final_output_size=population_size,
                 ),
-                config.get("n_gen", 100),
+                n_gen,
             )
             result.update(run_counters)
             result["offline_test_mse"] = float(offline_test_mse)
@@ -1203,42 +1138,30 @@ def _run_prob_rvea_problem(problem_name, benchmark_problem, config, seeds, *, me
 
 
 def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds, *, metrics=None):
+    _require_official_pool(config)
     x_data, y_data = generate_offline_dataset(
         benchmark_problem,
         config,
         problem_name=problem_name,
     )
-    official_pool_mode = config.get("dataset_source") == "official_pool"
-    population_size = (
-        int(config.get("pop_size", POPULATION_SIZE))
-        if official_pool_mode
-        else LEGACY_PROB_MOEAD_POPULATION_SIZE
+    n_gen = int(config.get("n_gen", 100))
+    pop_size = int(config.get("pop_size", POPULATION_SIZE))
+    # One design per official reference vector, as in the official code.
+    population_size = _official_reference_vector_count(benchmark_problem.n_obj)
+    own_generations = _official_generation_count(n_gen, pop_size, population_size)
+    termination_kwargs = _desdeo_termination_kwargs(own_generations)
+    history_map = _history_generation_map(
+        config.get("history_generations"), n_gen, pop_size, population_size
     )
-    termination_kwargs = _desdeo_termination_kwargs(
-        config.get("n_gen", 100), official_pool_mode
-    )
-    if official_pool_mode:
-        # ProbMOEAD uses this value as the denominator of its adaptive theta
-        # schedule. Keep it positive while controlling generations explicitly.
-        termination_kwargs["total_function_evaluations"] = (
-            int(config.get("n_gen", 100)) * population_size
-        )
-    initial_population = (
-        None
-        if official_pool_mode
-        else initial_population_from_offline_dataset(
-            x_data,
-            population_size=population_size,
-        )
-    )
+    # ProbMOEAD uses this value as the denominator of its adaptive theta
+    # schedule. Keep it positive while controlling generations explicitly.
+    termination_kwargs["total_function_evaluations"] = n_gen * pop_size
     model_seed = int(config.get("model_seed", config["train_seed"]))
-    if official_pool_mode:
-        set_optimization_seed(model_seed)
+    set_optimization_seed(model_seed)
     surrogate_problem = _build_kriging_surrogate(
         benchmark_problem,
         x_data,
         y_data,
-        official_pool_mode=official_pool_mode,
         model_seed=model_seed,
     )
     offline_test_mse = _compute_offline_test_mse(
@@ -1247,7 +1170,11 @@ def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds, *, m
         lambda x_test: _predict_desdeo_surrogate(surrogate_problem, x_test),
         problem_name=problem_name,
     )
-    from desdeo_emo.EAs.ProbMOEAD import ProbMOEAD_v3
+    # The class of the official driver ("Prob-MOEA/D (PBI)"): a neighbor is
+    # replaced when the offspring is better with probability above 0.5.
+    from desdeo_emo.EAs.ProbMOEAD import ProbMOEAD
+
+    _install_prob_moead_official_selection()
 
     hv, obj_min, obj_max = metrics or _metric_context(
         problem_name,
@@ -1260,15 +1187,11 @@ def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds, *, m
         seed_started = time.time()
         try:
             set_optimization_seed(seed)
-            seed_initial_population = (
-                initial_population_from_offline_dataset(
-                    x_data, population_size=population_size, seed=seed
-                )
-                if official_pool_mode
-                else initial_population
+            seed_initial_population = initial_population_from_offline_dataset(
+                x_data, population_size=population_size, seed=seed
             )
             start_time = time.time()
-            evolver = ProbMOEAD_v3(
+            evolver = ProbMOEAD(
                 surrogate_problem,
                 use_surrogates=True,
                 population_size=population_size,
@@ -1278,53 +1201,35 @@ def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds, *, m
                 },
                 **termination_kwargs,
             )
-            if official_pool_mode:
-                _install_exact_reference_vectors(
-                    evolver,
-                    benchmark_problem.n_obj,
-                    population_size,
+            _require_official_reference_vectors(evolver, population_size)
+            if evolver.neighborhoods.shape[1] != 20:
+                # The official selection reshapes its samples to 20 neighbors.
+                raise ValueError(
+                    "The official Prob-MOEA/D selection needs 20 neighbors; "
+                    f"got {evolver.neighborhoods.shape[1]}."
                 )
-                _apply_re24_prob_moead_reference_vector_fallback(
-                    evolver,
-                    problem_name,
-                )
-                _install_problem_decision_repair(
-                    evolver.population,
-                    benchmark_problem,
-                    repair_population_add=False,
-                )
-                _install_discrete_desdeo_variation(
-                    evolver.population, benchmark_problem, seed, neighborhood=True,
-                )
-                # The initial population is generation 1, not part of the
-                # adaptive PBI-theta schedule.  Advance theta over offspring
-                # evaluations only, reaching theta_max on the final one.
-                evolver._theta_evaluation_offset = population_size
-                evolver._theta_evaluation_budget = (
-                    (int(config.get("n_gen", 100)) - 1) * population_size
-                )
-                evolver.selection_operator.use_absolute_pbi_projection = True
-                snapshots = _record_desdeo_generations(
-                    evolver, config.get("history_generations")
-                )
-                # Exactly one iteration containing n_gen - 1 offspring
-                # generations; the initial population is generation 1.
-                evolver.iterate()
-            else:
-                snapshots = {}
-                _install_prob_moead_numeric_compatibility(evolver.population)
-                while evolver.continue_evolution():
-                    evolver.iterate()
-            elapsed = time.time() - start_time
-            run_counters = (
-                _validate_official_desdeo_budget(
-                    evolver,
-                    config.get("n_gen", 100),
-                    population_size,
-                )
-                if official_pool_mode
-                else _desdeo_run_counters(evolver)
+            _install_degenerate_range_guard(evolver)
+            _install_problem_decision_repair(
+                evolver.population,
+                benchmark_problem,
+                repair_population_add=False,
             )
+            _install_discrete_desdeo_variation(
+                evolver.population, benchmark_problem, seed, neighborhood=True,
+            )
+            # Theta follows the official class: theta_max times the share
+            # of all evaluations done, the initial population included.
+            recorded = _record_desdeo_generations(evolver, history_map.values())
+            _run_with_official_adaptation(evolver, own_generations - 1)
+            elapsed = time.time() - start_time
+            run_counters = _validate_official_desdeo_budget(
+                evolver,
+                own_generations,
+                population_size,
+            )
+            snapshots = {
+                generation: recorded[own] for generation, own in history_map.items()
+            }
             result = _evaluate_solution(
                 benchmark_problem,
                 evolver.population.individuals,
@@ -1332,7 +1237,7 @@ def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds, *, m
                 hv,
                 obj_min,
                 obj_max,
-                final_output_size=population_size if official_pool_mode else None,
+                final_output_size=population_size,
             )
             _add_generation_history(
                 result,
@@ -1342,7 +1247,7 @@ def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds, *, m
                     benchmark_problem, snapshot["X"], snapshot["F"],
                     hv, obj_min, obj_max, final_output_size=population_size,
                 ),
-                config.get("n_gen", 100),
+                n_gen,
             )
             result.update(run_counters)
             result["offline_test_mse"] = float(offline_test_mse)
@@ -1374,6 +1279,7 @@ def _run_prob_moead_problem(problem_name, benchmark_problem, config, seeds, *, m
 
 
 def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds, *, metrics=None):
+    _require_official_pool(config)
     _activate_vendor(TGPR_VENDOR_ROOT)
     _install_gpy_numpy_compatibility()
     _install_tgpr_numeric_compatibility()
@@ -1385,31 +1291,18 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds, *, metr
         config,
         problem_name=problem_name,
     )
-    official_pool_mode = config.get("dataset_source") == "official_pool"
     model_seed = int(config.get("model_seed", config["train_seed"]))
-    if official_pool_mode:
-        set_optimization_seed(model_seed)
+    set_optimization_seed(model_seed)
     surrogate_problem, _, _ = run_treed_GP(
         x_data,
         y_data,
         benchmark_problem.xl,
         benchmark_problem.xu,
-        robust_small_data=official_pool_mode,
-        random_state=model_seed if official_pool_mode else None,
+        robust_small_data=True,
+        random_state=model_seed,
     )
-    population_size = (
-        int(config.get("pop_size", POPULATION_SIZE))
-        if official_pool_mode
-        else _tgpr_default_population_size(surrogate_problem)
-    )
-    termination_kwargs = _desdeo_termination_kwargs(
-        config.get("n_gen", 100), official_pool_mode
-    )
-    initial_population = (
-        None
-        if official_pool_mode
-        else initial_population_from_offline_dataset(x_data)
-    )
+    population_size = int(config.get("pop_size", POPULATION_SIZE))
+    termination_kwargs = _desdeo_termination_kwargs(config.get("n_gen", 100))
     offline_test_mse = _compute_offline_test_mse(
         benchmark_problem,
         config,
@@ -1427,65 +1320,52 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds, *, metr
         seed_started = time.time()
         try:
             set_optimization_seed(seed)
-            seed_initial_population = (
-                initial_population_from_offline_dataset(
-                    x_data,
-                    population_size=population_size,
-                    seed=seed,
-                )
-                if official_pool_mode
-                else initial_population
+            seed_initial_population = initial_population_from_offline_dataset(
+                x_data,
+                population_size=population_size,
+                seed=seed,
             )
             start_time = time.time()
             evolver = _build_tgpr_rvea(
                 RVEA,
                 surrogate_problem,
                 seed_initial_population,
-                population_size=population_size if official_pool_mode else None,
+                population_size=population_size,
                 **termination_kwargs,
             )
-            if official_pool_mode:
-                _install_exact_reference_vectors(
-                    evolver,
-                    benchmark_problem.n_obj,
-                    population_size,
-                )
-                _install_population_size_preserving_selection(
-                    evolver,
-                    population_size,
-                )
-                _install_complete_generation_time_penalty(
-                    evolver,
-                    restore_rvea_objective_factor=True,
-                )
-                _install_problem_decision_repair(
-                    evolver.population,
-                    benchmark_problem,
-                    repair_population_add=True,
-                )
-                _install_discrete_desdeo_variation(evolver.population, benchmark_problem, seed)
+            _install_exact_reference_vectors(
+                evolver,
+                benchmark_problem.n_obj,
+                population_size,
+            )
+            _install_population_size_preserving_selection(
+                evolver,
+                population_size,
+            )
+            _install_complete_generation_time_penalty(
+                evolver,
+                restore_rvea_objective_factor=True,
+            )
+            _install_problem_decision_repair(
+                evolver.population,
+                benchmark_problem,
+                repair_population_add=True,
+            )
+            _install_discrete_desdeo_variation(evolver.population, benchmark_problem, seed)
             snapshots = _record_desdeo_generations(
-                evolver, config.get("history_generations") if official_pool_mode else None
+                evolver, config.get("history_generations")
             )
             while evolver.continue_evolution():
                 evolver.iterate()
             elapsed = time.time() - start_time
-            run_counters = (
-                _validate_official_desdeo_budget(
-                    evolver,
-                    config.get("n_gen", 100),
-                    population_size,
-                )
-                if official_pool_mode
-                else _desdeo_run_counters(evolver)
+            run_counters = _validate_official_desdeo_budget(
+                evolver,
+                config.get("n_gen", 100),
+                population_size,
             )
-            if official_pool_mode:
-                final_solution, final_obj = _fixed_desdeo_output(
-                    evolver, surrogate_problem, population_size
-                )
-            else:
-                final_solution = evolver.population.individuals
-                final_obj = evolver.population.objectives
+            final_solution, final_obj = _fixed_desdeo_output(
+                evolver, surrogate_problem, population_size
+            )
             result = _evaluate_solution(
                 benchmark_problem,
                 final_solution,
@@ -1493,7 +1373,7 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds, *, metr
                 hv,
                 obj_min,
                 obj_max,
-                final_output_size=population_size if official_pool_mode else None,
+                final_output_size=population_size,
             )
             _add_generation_history(
                 result,
@@ -1537,6 +1417,7 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds, *, metr
 
 
 def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, metrics=None):
+    _require_official_pool(config)
     from experiments.baseline.ddmoea_gan import (
         DDMOEAGANProblem,
         construct_surrogate_pool_with_gan,
@@ -1551,7 +1432,6 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, m
         config,
         problem_name=problem_name,
     )
-    official_pool_mode = config.get("dataset_source") == "official_pool"
     discrete = problem_name in DISCRETE_BENCHMARK_PROBLEMS
     project_synthetic = None
     if discrete:
@@ -1560,13 +1440,8 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, m
         from src.discrete_benchmark import project_discrete_decisions
 
         project_synthetic = partial(project_discrete_decisions, benchmark_problem)
-    population_size = int(config.get("pop_size", POPULATION_SIZE)) if official_pool_mode else POPULATION_SIZE
-    n_generations = int(config.get("n_gen", DDMOEA_GAN_N_GEN)) if official_pool_mode else DDMOEA_GAN_N_GEN
-    initial_population = (
-        None
-        if official_pool_mode
-        else initial_population_from_offline_dataset(x_init, population_size)
-    )
+    population_size = int(config.get("pop_size", POPULATION_SIZE))
+    n_generations = int(config.get("n_gen", DDMOEA_GAN_N_GEN))
     x_min = x_init.min(axis=0)
     x_max = x_init.max(axis=0)
     f_min = f_init.min(axis=0)
@@ -1652,12 +1527,8 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, m
         seed_started = time.time()
         try:
             set_optimization_seed(seed)
-            seed_initial_population = (
-                initial_population_from_offline_dataset(
-                    x_init, population_size=population_size, seed=seed
-                )
-                if official_pool_mode
-                else initial_population
+            seed_initial_population = initial_population_from_offline_dataset(
+                x_init, population_size=population_size, seed=seed
             )
             # An initial population can repeat a design.  pymoo 0.6 removes
             # those rows when duplicate elimination is enabled, leaving an
@@ -1669,11 +1540,7 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, m
             start_time = time.time()
             from src.offline_moo_adapter import get_offline_moo_repair
 
-            ddmoea_repair = (
-                get_offline_moo_repair(benchmark_problem)
-                if official_pool_mode
-                else None
-            )
+            ddmoea_repair = get_offline_moo_repair(benchmark_problem)
             algorithm_kwargs = dict(
                 pop_size=population_size,
                 sampling=seed_initial_population.copy(),
@@ -1691,7 +1558,7 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, m
                 algorithm_kwargs["eliminate_duplicates"] = False
             algorithm = NSGA2(**algorithm_kwargs)
             recorder = None
-            if official_pool_mode and config.get("history_generations"):
+            if config.get("history_generations"):
                 from src.generation_history import PopulationSnapshots
 
                 # Copies the populations of the recorded generations only.
@@ -1706,23 +1573,20 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, m
                 **({} if recorder is None else {"callback": recorder}),
             )
             elapsed = time.time() - start_time
-            final_opt = (
-                result_minimize.pop if official_pool_mode else result_minimize.opt
-            )
-            final_x = final_opt.get("X")
+            # The final live population, not only its non-dominated part.
+            final_x = result_minimize.pop.get("X")
             actual_evaluations = int(result_minimize.algorithm.evaluator.n_eval)
-            if official_pool_mode:
-                expected_evaluations = population_size * n_generations
-                if actual_evaluations != expected_evaluations:
-                    raise RuntimeError(
-                        f"Expected {expected_evaluations} surrogate evaluations; "
-                        f"got {actual_evaluations}."
-                    )
-                if len(final_x) != population_size:
-                    raise RuntimeError(
-                        f"Expected final live population {population_size}; "
-                        f"got {len(final_x)}."
-                    )
+            expected_evaluations = population_size * n_generations
+            if actual_evaluations != expected_evaluations:
+                raise RuntimeError(
+                    f"Expected {expected_evaluations} surrogate evaluations; "
+                    f"got {actual_evaluations}."
+                )
+            if len(final_x) != population_size:
+                raise RuntimeError(
+                    f"Expected final live population {population_size}; "
+                    f"got {len(final_x)}."
+                )
             # DDMOEAGANProblem.F is the critic-adjusted selection fitness.  It
             # must remain internal to optimization and is not a surrogate
             # objective prediction.  Recompute the ensemble mean at the fixed
@@ -1737,7 +1601,7 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, m
                 hv,
                 obj_min,
                 obj_max,
-                final_output_size=population_size if official_pool_mode else None,
+                final_output_size=population_size,
             )
             _add_generation_history(
                 result,
@@ -1779,28 +1643,3 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, m
             run_results.append(result)
             print(f"Seed {seed} failed: {type(error).__name__}: {error}")
     return run_results
-
-
-def run_prob_rvea_suite(config_path=None):
-    return _run_suite("Prob-RVEA", _run_prob_rvea_problem, config_path=config_path)
-
-
-def run_prob_moead_suite(config_path=None, max_workers=None):
-    return _run_suite(
-        "Prob-MOEA/D",
-        _run_prob_moead_problem,
-        config_path=config_path,
-        max_workers=max_workers,
-    )
-
-
-def run_tgpr_mo_suite(config_path=None):
-    return _run_suite("TGPR-MO", _run_tgpr_mo_problem, config_path=config_path)
-
-
-def run_ddmoea_gan_suite(config_path=None):
-    return _run_suite(
-        "DDMOEA-GAN",
-        _run_ddmoea_gan_problem,
-        config_path=config_path,
-    )

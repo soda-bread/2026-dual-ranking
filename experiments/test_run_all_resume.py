@@ -47,7 +47,7 @@ def _fake_qr_method_run(
     seeds,
     n_gen,
     pop_size,
-    dataset_source="lhs",
+    dataset_source="official_pool",
     survival_bundle=None,
 ):
     del (
@@ -565,10 +565,12 @@ class MixedProblemPlanTests(unittest.TestCase):
                 )
                 self.assertEqual(selected.methods, [method])
 
-    def test_lhs_plan_writes_to_its_own_folder_without_optional_methods(self):
+    def test_default_plan_uses_the_official_pool_without_optional_methods(self):
         args = run_all.parse_args(["--dry-run"])
-        self.assertEqual(args.dataset_source, "lhs")
-        self.assertEqual(args.output_dir.resolve(), run_all.REPO_ROOT / "output" / "lhs")
+        self.assertEqual(args.dataset_source, "official_pool")
+        self.assertEqual(args.config.name, "config_official_pool.yaml")
+        self.assertEqual(args.output_dir.resolve(), run_all.REPO_ROOT / "output")
+        self.assertEqual(args.train_sizes, [50, 100, 200, 400, 1000])
         self.assertFalse(set(args.methods) & set(run_all.OPTIONAL_PRIMARY_METHODS))
         self.assertFalse([method for method in args.methods if "EBU" in method or "BNN" in method])
         self.assertIn("GPR-RBF + NSGA-II + DR", args.methods)
@@ -580,6 +582,31 @@ class MixedProblemPlanTests(unittest.TestCase):
         self.assertIn("QR + NSGA-II + EBU-DR", other.methods)
         self.assertFalse([method for method in other.methods if "BNN" in method])
         self.assertEqual(len(other.methods), 18)
+
+    def test_the_removed_lhs_mode_is_rejected(self):
+        with self.assertRaises(SystemExit):
+            run_all.parse_args(["--dry-run", "--dataset-source", "lhs"])
+        # A configuration that still names it is refused as well.
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(run_all, "configure_method_settings"),
+        ):
+            config = Path(directory) / "old.yaml"
+            config.write_text(
+                "sample_size_ablation:\n  dataset_source: lhs\n", encoding="utf-8"
+            )
+            with self.assertRaises(SystemExit):
+                run_all.parse_args(["--dry-run", "--config", str(config)])
+        with self.assertRaises(ValueError):
+            sample_size_common.load_or_create_dataset(
+                Path("unused"), "zdt1", 50, 1, dataset_source="lhs"
+            )
+        # A saved LHS row is never a current row.
+        row = dict(
+            dataset_source="lhs", method="GPR-RBF + NSGA-II", problem="zdt1",
+            protocol_version="lhs_full_offline_native_quantile_v7",
+        )
+        self.assertFalse(sample_size_common._is_current_protocol_row(row))
 
 
 class SharedSurrogateSchedulingTests(unittest.TestCase):
@@ -756,7 +783,7 @@ class SharedSurrogateSchedulingTests(unittest.TestCase):
             seeds,
             n_gen,
             pop_size,
-            dataset_source="lhs",
+            dataset_source="official_pool",
         ):
             del (
                 prepared_arg,

@@ -44,7 +44,7 @@ suppress_known_optional_dependency_warnings()
 os.environ.setdefault("MPLBACKEND", "Agg")
 
 from experiments.sample_size_common import (
-    LHS_SEEDS, METHOD_REGISTRY, OPT_SEEDS, PROBLEMS, TRAIN_SIZES, TEST_SIZE,
+    DATASET_SOURCE, METHOD_REGISTRY, PROBLEMS,
     PRIMARY_CATEGORIES, QR_MAX_OPTIMIZATION_WORKERS,
     append_rows, cleanup_model_storage, configure_method_settings, configure_qr_cpu_budget,
     has_required_candidate_archive, load_config_file, organize_cache_files,
@@ -185,21 +185,23 @@ def parse_args(argv=None, *, other_moea=False, discrete_benchmark=False):
     else:
         description = __doc__
     parser = argparse.ArgumentParser(description=description)
-    config_name = "config_official_pool.yaml" if experiment else "config.yaml"
-    parser.add_argument("--config", type=Path, default=Path(__file__).resolve().with_name(config_name))
+    parser.add_argument(
+        "--config", type=Path,
+        default=Path(__file__).resolve().with_name("config_official_pool.yaml"),
+    )
     parser.add_argument("--problems", help="comma-separated problem names")
     parser.add_argument("--methods", help="comma-separated registry method names")
     parser.add_argument("--train-sizes")
-    parser.add_argument("--lhs-seeds")
     parser.add_argument(
         "--offline-seeds",
-        help="alias for --lhs-seeds; controls official-pool subset/model seeds",
+        help="seeds of the offline subset and of the surrogate",
     )
+    parser.add_argument("--lhs-seeds", help="old name of --offline-seeds")
     parser.add_argument("--opt-seeds")
     parser.add_argument(
         "--dataset-source",
-        choices=("lhs", "official_pool"),
-        help="data source (default: config; legacy default is lhs)",
+        choices=(DATASET_SOURCE,),
+        help="kept for old commands: the official pool is the only data source",
     )
     parser.add_argument("--subset-cache-dir", type=Path)
     parser.add_argument("--output-dir", type=Path)
@@ -256,8 +258,13 @@ def parse_args(argv=None, *, other_moea=False, discrete_benchmark=False):
     config = root_config.get("sample_size_ablation", {})
     args.dataset_source = (
         args.dataset_source
-        or str(config.get("dataset_source", root_config.get("dataset_source", "lhs")))
+        or str(config.get("dataset_source", root_config.get("dataset_source", DATASET_SOURCE)))
     ).strip().lower()
+    if args.dataset_source != DATASET_SOURCE:
+        parser.error(
+            f"dataset_source must be '{DATASET_SOURCE}' (got '{args.dataset_source}' "
+            f"from {args.config}); the LHS mode was removed"
+        )
     requested_problems = comma_values(args.problems)
     if discrete_benchmark:
         requested_problems = [canonical_problem_name(name) for name in (requested_problems or ())]
@@ -266,7 +273,7 @@ def parse_args(argv=None, *, other_moea=False, discrete_benchmark=False):
     else:
         default_problems = root_config.get("problem_names", PROBLEMS)
         available_problems = PROBLEMS
-        if args.dataset_source == "official_pool" and not other_moea:
+        if not other_moea:
             available_problems = (*PROBLEMS, *DISCRETE_BENCHMARK_PROBLEMS)
             if requested_problems:
                 requested_problems = [canonical_problem_name(name) for name in requested_problems]
@@ -291,27 +298,20 @@ def parse_args(argv=None, *, other_moea=False, discrete_benchmark=False):
     args.methods = requested_methods or [
         method for method in available_methods if method not in disabled_methods
     ]
-    if args.dataset_source == "official_pool":
-        configured_train_sizes = config.get(
-            "offline_sample_sizes",
-            OFFICIAL_SAMPLE_SIZES,
-        )
-        configured_offline_seeds = config.get(
-            "offline_seeds",
-            OFFICIAL_OFFLINE_SEEDS,
-        )
-        configured_opt_seeds = config.get(
-            "optimization_seeds",
-            OFFICIAL_OPTIMIZATION_SEEDS,
-        )
-    else:
-        configured_train_sizes = config.get("train_sizes", TRAIN_SIZES)
-        configured_offline_seeds = config.get("lhs_seeds", LHS_SEEDS)
-        configured_opt_seeds = config.get("opt_seeds", OPT_SEEDS)
+    configured_train_sizes = config.get(
+        "offline_sample_sizes",
+        OFFICIAL_SAMPLE_SIZES,
+    )
+    configured_offline_seeds = config.get(
+        "offline_seeds",
+        OFFICIAL_OFFLINE_SEEDS,
+    )
+    configured_opt_seeds = config.get(
+        "optimization_seeds",
+        OFFICIAL_OPTIMIZATION_SEEDS,
+    )
     default_train_sizes = [100] if other_moea else list(configured_train_sizes)
     args.train_sizes = comma_values(args.train_sizes, int) or default_train_sizes
-    if experiment and args.dataset_source != "official_pool":
-        parser.error(f"{experiment} requires --dataset-source official_pool")
     if other_moea and args.train_sizes != [100]:
         parser.error("other_MOEA only supports N=100")
     cli_offline_seeds = args.offline_seeds or args.lhs_seeds
@@ -346,8 +346,6 @@ def parse_args(argv=None, *, other_moea=False, discrete_benchmark=False):
     if unknown_methods:
         parser.error(f"unknown methods: {unknown_methods}")
     if set(args.problems).intersection(DISCRETE_BENCHMARK_PROBLEMS):
-        if args.dataset_source != "official_pool":
-            parser.error("discrete problems require --dataset-source official_pool")
         # A run over continuous and discrete problems keeps every method and
         # schedules each one on the problems it supports.
         unsupported = sorted(
@@ -368,8 +366,6 @@ def parse_args(argv=None, *, other_moea=False, discrete_benchmark=False):
         parser.error("--n-gen must be at least 1")
     if args.pop_size < 2:
         parser.error("--pop-size must be at least 2")
-    if args.dataset_source not in {"lhs", "official_pool"}:
-        parser.error("dataset_source must be 'lhs' or 'official_pool'")
     return args
 
 
@@ -812,11 +808,7 @@ def main(argv=None, *, other_moea=False, discrete_benchmark=False):
         "train_sizes": args.train_sizes, "offline_seeds": args.lhs_seeds,
         "opt_seeds": args.opt_seeds,
         "paired_resume": args.paired_resume,
-        "test_size": (
-            "official_test_pool"
-            if args.dataset_source == "official_pool"
-            else TEST_SIZE
-        ),
+        "test_size": "official_test_pool",
         "n_gen": args.n_gen,
         "pop_size": args.pop_size, "total_tasks": total,
         "max_workers": args.max_workers,

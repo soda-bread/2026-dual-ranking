@@ -65,8 +65,11 @@ XGBoost, Weighted Ensemble L2, and TabPFN remain in the low-level model
 registry but are intentionally absent from the unified entries and cannot be
 selected through them.
 
-`config.yaml` is the canonical LHS configuration. Edit it to change problem
-lists, seeds, population size, or sample sizes. XGBoost, Weighted Ensemble,
+`config_official_pool.yaml` is the configuration of the experiments. Edit it
+to change problem lists, seeds, population size, generations or sample sizes
+of every method: the DL/MOBO and the generative baselines read these settings
+from it too (`shared_settings.py`), and their own `config.yaml` files hold the
+settings of their methods only. XGBoost, Weighted Ensemble,
 and TabPFN remain only as hidden low-level implementations.
 
 The configured paper suite is ZDT1/2/3/4/6, OmniTest, VLMOP1-3, DTLZ1-7,
@@ -84,14 +87,14 @@ the run commands.
 
 ## Training-size sensitivity experiment
 
-Defaults are stored in `config.yaml` under `sample_size_ablation`. The runner uses
+Defaults are stored in `config_official_pool.yaml` under `sample_size_ablation`. The runner uses
 the complete method registry in `sample_size_common.py`; CLI flags override
 only the requested run.
 
 The default design is:
 
 - training sizes: `50, 100, 200, 400, 1000`;
-- offline-data/LHS seeds: `1..10`;
+- offline-data seeds: `1..10`;
 - optimization seeds: `1..10`.
 - XGBoost, Weighted Ensemble L2, and TabPFN are excluded from both unified
   experiment entries.
@@ -264,7 +267,7 @@ At startup, `exp*_results.csv` files of an older run that lie directly in the
 output directory are copied into `results/` without duplicating successful runs.
 The resume plan skips only experiment keys that already have a successful CSV
 row. Failed rows are automatically retried by `--resume`, matching the DL/MOBO
-and generative runners. Dataset NPZ files are reused; models needed by
+and generative runners. The cached offline subsets are reused; models needed by
 incomplete groups are retrained.
 A successful unique key is `(problem, method, training_size, lhs_seed, opt_seed)`.
 The legacy `--retry-failed` flag remains accepted for command-line
@@ -401,11 +404,13 @@ available as expert overrides of the automatic memory-safe plan.
 
 ## Official Off-MOO training-pool mode
 
-`config_official_pool.yaml` enables the independent small-data mode. The
-default `config.yaml` uses the existing LHS protocol. When calling `run_all.py`
-directly, the official-pool config writes to `output/`, the directory of the
-two entries, and the LHS config to `output/lhs/`, so that results of the two
-protocols stay apart.
+`config_official_pool.yaml` configures the small-data setting on the official
+pools, the only data source. `run_all.py`, called directly, reads it by
+default and writes to `output/`, the directory of the two entries. The earlier
+mode that sampled the offline data by Latin hypercube sampling at runtime was
+removed: `--dataset-source` accepts `official_pool` only, and rows of that
+mode in an old result file are never resumed and are reported as stale by the
+summary.
 
 ```bash
 python experiments/run_all.py \
@@ -451,19 +456,65 @@ In official-pool mode, NSGA-II, Prob-RVEA, Prob-MOEA/D, TGPR-MO, and
 DDMOEA-GAN all use the configured `n_gen` with the same convention: the initial
 population is generation 1, followed by `n_gen - 1` offspring generations.
 Prob-RVEA and TGPR-MO keep APD-selected solutions and deterministically fill
-empty reference-vector slots by Pareto rank and crowding so the live population
-remains exactly `pop_size`. Prob-MOEA/D uses exactly `pop_size` deterministic
-reference directions and a rebuilt matching neighborhood matrix. With the
-default `n_gen=100` and `pop_size=100`, every method is checked for exactly
-10,000 surrogate evaluations. Raw result rows record both counters. Legacy LHS mode
-retains the original 10,000-FE termination for the DESDEO baselines.
+empty reference-vector slots by Pareto rank and crowding, so the size of the
+live population stays fixed.
+
+Prob-RVEA and Prob-MOEA/D use the reference vectors of their official code: a
+simplex lattice with 50 vectors for two objectives and 105 for three, one
+design per vector. Their live population, and therefore the number of designs
+they submit, is 50 or 105 instead of `pop_size`. The budget is
+`n_gen * pop_size` evaluations with the official stopping rule: another
+generation starts while the evaluations so far are at most the budget, so a run
+ends just above it. With the defaults that is 201 generations and 10,050
+evaluations for two objectives. For three objectives it is 96 generations and
+10,080 evaluations, or 95 and 10,069 for Prob-RVEA on continuous problems,
+because the official crossover makes 106 children from 105 parents.
+
+As in the official drivers, the vectors are adapted to the objective ranges of
+the population before every tenth generation. Prob-MOEA/D skips an adaptation
+when an objective is constant in the population, because its selection then
+fails.
+Generation `g` of their `generation_metrics` is the population after at most
+`g * pop_size` evaluations, and the last one is the final population.
+
+The other methods are checked for exactly 10,000 surrogate evaluations. Raw result rows record both counters.
 All pymoo-based primary optimizers and DDMOEA-GAN use polynomial mutation with
 individual probability `1.0`, per-variable probability `1 / n_var`, and
 `eta=20`. This explicit split is required by pymoo 0.6; its `prob` argument is
 the individual-level probability, while `prob_var` is the variable-level
 probability. A method-specific protocol suffix prevents resume from reusing
 rows produced by the earlier, weaker `prob=1 / n_var` interpretation. TGPR-MO,
-Prob-RVEA, and Prob-MOEA/D are unaffected and retain their existing resume keys.
+Prob-RVEA, and Prob-MOEA/D do not use this mutation suffix.
+
+These settings of those baselines follow their official code
+(`github.com/industrial-optimization-group`, `offline_data_driven_moea@0b3d9ff`
+and `TreedGP_MOEA@bed51d9`). Each method has its own protocol suffix, so rows saved
+before the change are rerun by `--resume`. The Kriging of Prob-RVEA and
+Prob-MOEA/D does not follow the official code: it normalizes inputs and
+outputs, fits one length scale per variable and uses `alpha=1e-8`. The
+official model (one length scale, no normalization, `alpha=0`) cannot be
+fitted when the offline rows repeat a design, as on VLMOP1 at N = 100.
+
+- **Prob-RVEA** and Prob-MOEA/D (`official_mutation_input_v1`,
+  `official_reference_vectors_v1`) clip children to the bounds after the
+  polynomial mutation only, and use the official reference vectors described
+  above.
+- **Prob-MOEA/D** (also `official_probability_selection_v1`) runs the class of
+  the official driver, `ProbMOEAD` with `ProbMOEAD_select`: an offspring replaces a
+  neighbor when more than half of the 1,000 x 1,000 sample pairs score the
+  neighbor's PBI above the offspring's. The official selection file is used
+  unedited (`test_official_alignment.py` checks its hash). The runner leaves
+  out the figure and the line the file writes for every offspring and the
+  density fit whose result the rule does not read, and counts the pairs by
+  sorting, which gives the same count. The PBI distance along the reference
+  vector is signed and theta grows with all evaluations, the initial population
+  included, as in the official class. The selection needs 20 neighbors.
+- **TGPR-MO** (`official_leaf_minimum_v1+official_prediction_input_v1`) builds
+  its trees with the official leaf minimum of `10 * n_var` rows. With fewer
+  than `20 * n_var` offline rows the tree does not split, and the surrogate is
+  one GP fitted on every row. As in the official code, a design is predicted
+  where it lies; it is no longer clipped to the range of the training rows.
+
 `protocol_version` is part of every resume/result key, so unversioned results
 and results from the older uncertainty protocol are rerun instead of mixed.
 Configured `n_gen` and `pop_size` are also part of that identity, so CLI budget
@@ -475,8 +526,11 @@ critic-adjusted fitness internally, but final MSE and HV are evaluated from
 the surrogate ensemble predictions at the final candidates, not from that
 internal selection score. Two- and three-objective tasks use the corresponding
 dynamic generator/discriminator dimensions. The GAN follows the paper's
-one-hidden-layer architecture and uses a `D`-dimensional noise vector. The
-`ddmoea_gan` section of `config.yaml` exposes the small-data adaptations:
+one-hidden-layer architecture and uses a `D`-dimensional noise vector. An
+optional `ddmoea_gan` section of `config_official_pool.yaml` sets the switches
+of the small-data adaptations. The file has no such section, so the runs use
+the defaults `poly_ridge: false`, `rbf_width: paper`, `rbf_center_cap: none`,
+`accumulate_synthetic: false` and `score_norm: data_minmax`:
 
 - `poly_ridge: false` restores the paper's second-order ordinary least squares;
   the enabled RidgeCV variant searches `1e-3` through `1e2`, avoiding an
@@ -507,7 +561,8 @@ Run the appendix diagnostic with the paper's full epoch counts:
 python experiments/baseline/diagnose_ddmoea_gan.py
 ```
 
-For a fast pipeline check, add `--gan-epochs 2 --neural-epochs 2`. The CSV
+For a fast pipeline check, add `--gan-epochs 2 --neural-epochs 2`. The script
+holds the small-data settings that it compares with the paper's. The CSV
 reports paper-literal versus small-data RBF activation, polynomial prediction
 ranges, critic separation, and `MSEpre`, together with the
 MultipleModels-Vallina `MSEpre` reference.

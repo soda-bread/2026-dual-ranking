@@ -24,7 +24,7 @@ if (REPO_ROOT / ".venv").is_dir():
     PROJECT_MPL_CACHE.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("MPLCONFIGDIR", str(PROJECT_MPL_CACHE))
 
-TABPFN_CONFIG_PATH = REPO_ROOT / "experiments" / "config.yaml"
+TABPFN_CONFIG_PATH = REPO_ROOT / "experiments" / "config_official_pool.yaml"
 _TABPFN_CONFIG_TOKENS = None
 _TABPFN_CONFIG_NAMES = (
     "tabpfn_primary_api_key",
@@ -1018,86 +1018,3 @@ def bnn_pred_mean_quantiles(model_f1, model_f2, X_test, verbose=True):
         print("[BNN] q95\n", q95[:5])
 
     return mean_q, q80, q90, q95
-
-
-def _generate_experiment_data(problem, sample_size, train_seed, test_seed):
-    from pymoo.operators.sampling.lhs import LHS
-    from src.data import generate_data
-
-    return generate_data(
-        problem=problem,
-        sample_size=sample_size,
-        sampling=LHS(),
-        train_seed=train_seed,
-        test_size=100,
-        test_seed=test_seed,
-    )
-
-
-def train_gpr_models(
-    problem,
-    sample_size,
-    kernel="rbf",
-    train_seed=42,
-    test_seed=1,
-):
-    X_train, y_train, X_test, y_test = _generate_experiment_data(
-        problem, sample_size, train_seed, test_seed
-    )
-    model_class = GPR_RBF if str(kernel).lower() == "rbf" else GPR_Matern
-    models = []
-    for objective_index in range(y_train.shape[1]):
-        model = model_class()
-        model.fit(X_train, y_train[:, objective_index])
-        models.append(model)
-    return tuple(models), X_train, y_train, X_test, y_test
-
-
-def train_autogluon_qr_models(
-    problem,
-    sample_size,
-    train_seed=42,
-    test_seed=1,
-):
-    X_train, y_train, X_test, y_test = _generate_experiment_data(
-        problem, sample_size, train_seed, test_seed
-    )
-    models = tuple(
-        autogluon_qr_fit_predict(
-            X_train,
-            y_train[:, objective_index],
-            X_test,
-            random_state=train_seed,
-        )[1]
-        for objective_index in range(y_train.shape[1])
-    )
-    return models, X_train, y_train, X_test, y_test
-
-
-def train_bnn_models(
-    problem,
-    sample_size,
-    train_seed=42,
-    test_seed=1,
-    hidden=16,
-    lr=1e-3,
-    max_steps=50000,
-    fixed_sigma=1e-3,
-    prediction_samples=100,
-):
-    X_train, y_train, X_test, y_test = _generate_experiment_data(
-        problem, sample_size, train_seed, test_seed
-    )
-    models = []
-    for objective_index in range(y_train.shape[1]):
-        model = BNNRegressor(
-            hidden=hidden,
-            lr=lr,
-            max_steps=max_steps,
-            prediction_samples=prediction_samples,
-            fixed_sigma=fixed_sigma,
-            random_state=train_seed,
-        )
-        model.fit(X_train, y_train[:, objective_index])
-        models.append(model)
-    return tuple(models), X_train, y_train, X_test, y_test

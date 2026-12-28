@@ -227,9 +227,9 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--dataset-source",
-        choices=("official_pool", "lhs"),
+        choices=("official_pool",),
         default="official_pool",
-        help="shared data protocol; DL and generative methods require official_pool",
+        help="kept for old commands: the official pool is the only data source",
     )
     parser.add_argument("--main-config", type=Path)
     parser.add_argument(
@@ -333,12 +333,7 @@ def parse_args(argv=None):
         )
 
     if args.main_config is None:
-        filename = (
-            "config_official_pool.yaml"
-            if args.dataset_source == "official_pool"
-            else "config.yaml"
-        )
-        args.main_config = HERE / filename
+        args.main_config = HERE / "config_official_pool.yaml"
 
     for label, path in (
         ("main", args.main_config),
@@ -348,7 +343,7 @@ def parse_args(argv=None):
         if not path.is_file():
             parser.error(f"{label} configuration does not exist: {path}")
 
-    if args.problems is None and not args.discrete and args.dataset_source == "official_pool":
+    if args.problems is None and not args.discrete:
         # One run covers the continuous and the discrete problems.
         try:
             args.problems = ",".join(default_problems(args.main_config))
@@ -365,24 +360,13 @@ def parse_args(argv=None):
         problems = [canonical_problem_name(name) for name in (_csv(args.problems) or [])]
         discrete_problems = set(DISCRETE_BENCHMARK_PROBLEMS)
         if args.discrete:
-            if not uses_baselines or args.dataset_source != "official_pool":
-                parser.error("--discrete requires baseline methods and --dataset-source official_pool")
+            if not uses_baselines:
+                parser.error("--discrete requires baseline methods")
             problems = problems or list(DISCRETE_DEFAULT_PROBLEMS)
             unknown_problems = sorted(set(problems) - discrete_problems)
             if unknown_problems:
                 parser.error(f"--discrete does not include problems: {unknown_problems}")
-        if discrete_problems.intersection(problems) and args.dataset_source != "official_pool":
-            parser.error("discrete problems require --dataset-source official_pool")
         args.problems = ",".join(dict.fromkeys(problems)) or None
-
-    selected_non_main = set(args.methods) & {
-        *DL_MOBO_METHODS, *GENERATIVE_METHODS, D_BEST_METHOD,
-    }
-    if args.dataset_source != "official_pool" and selected_non_main:
-        parser.error(
-            "DL and generative methods and D(best) require --dataset-source official_pool; "
-            f"incompatible methods: {sorted(selected_non_main)}"
-        )
 
     if args.output_dir is None:
         # Primary methods and baselines share one folder: results/, candidates/, logs/.

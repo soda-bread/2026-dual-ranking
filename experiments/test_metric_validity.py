@@ -137,6 +137,8 @@ class SavedSuccessTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as directory,
             patch("src.experiment.run_experiment", return_value={"run_details": [detail]}),
+            # The mocked search takes no initial population from the empty data.
+            patch.object(sample_size_common, "offline_initial_population", return_value=None),
         ):
             rows, _ = sample_size_common._run_prepared_predictor_method(
                 prepared, Path(directory), "zdt1", 20, 1, spec, [1], 3, 4,
