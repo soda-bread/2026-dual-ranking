@@ -107,8 +107,8 @@ BASELINE_METHOD_PROTOCOL_VERSIONS = {
     ),
     # No official code: Algorithm 1 accumulates the synthetic rows, every critic
     # step draws a real batch, and Eq. (10) is the printed one except on problems
-    # with negative objective values.
-    "ddmoea_gan": "paper_algorithm1_eq10_wgan_batches_v1",
+    # with negative objective values.  Crossover probability 1/D, as the paper.
+    "ddmoea_gan": "paper_algorithm1_eq10_wgan_batches_v1+crossover_1overd_v1",
 }
 EBU_CATEGORIES = {"ebu_dr"}
 PRIMARY_CATEGORIES = {"normal", "dr"} | EBU_CATEGORIES

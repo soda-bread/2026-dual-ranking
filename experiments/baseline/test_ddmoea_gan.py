@@ -62,6 +62,39 @@ class SurrogateSwitchTests(unittest.TestCase):
         self.assertTrue(all(isinstance(model, RidgeCV) for model in ridge_regs))
         self.assertTrue(all(model.alpha_ >= 1e-3 for model in ridge_regs))
 
+    def test_crossover_and_mutation_probabilities_of_the_paper(self):
+        from experiments.baseline.batch_experiments import _ddmoea_gan_crossover
+        from src.evolution import polynomial_mutation
+
+        crossover = _ddmoea_gan_crossover(30)
+        self.assertAlmostEqual(crossover.prob.value, 1 / 30)
+        self.assertEqual(crossover.eta.value, 20)
+        mutation = polynomial_mutation(30, eta=20)
+        self.assertAlmostEqual(mutation.prob_var.value, 1 / 30)
+        self.assertEqual(mutation.eta.value, 20)
+        # One variable: every pair is crossed.
+        self.assertEqual(_ddmoea_gan_crossover(1).prob.value, 1.0)
+        with self.assertRaises(ValueError):
+            _ddmoea_gan_crossover(0)
+
+    def test_discrete_crossover_takes_the_probability_of_the_paper(self):
+        from experiments.baseline.batch_experiments import _ddmoea_gan_discrete_operators
+        from src.discrete_benchmark import discrete_nsga2_operators
+        from src.opt_problem import build_problem
+
+        for name in ("bitsp20", "bikp50", "c10mop1"):
+            problem = build_problem(problem_name=name)
+            benchmark = discrete_nsga2_operators(problem)
+            operators = _ddmoea_gan_discrete_operators(problem)
+            self.assertGreater(benchmark["crossover"].prob.value, 0.5)
+            self.assertAlmostEqual(operators["crossover"].prob.value, 1 / problem.n_var)
+            # Only the probability changes.
+            self.assertIs(type(operators["crossover"]), type(benchmark["crossover"]))
+            self.assertEqual(sorted(operators), sorted(benchmark))
+        # A sequence task has no crossover, and gets none.
+        problem = build_problem(problem_name="regex")
+        self.assertEqual(_ddmoea_gan_discrete_operators(problem)["crossover"].prob.value, 0.0)
+
     def test_paper_equation_is_used_unless_an_offline_objective_is_negative(self):
         self.assertEqual(resolve_critic_form("auto", np.array([0.0, 2.0])), "paper")
         self.assertEqual(resolve_critic_form("auto", np.array([0.0, -0.1])), "shifted")

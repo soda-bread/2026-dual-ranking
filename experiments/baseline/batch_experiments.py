@@ -1192,6 +1192,38 @@ def _run_tgpr_mo_problem(problem_name, benchmark_problem, config, seeds, *, metr
     return run_results
 
 
+def _ddmoea_gan_crossover(n_var):
+    """SBX of DDMOEA-GAN: a pair of parents is crossed with probability 1 / D.
+
+    Section IV-A of the paper sets "the crossover probability and mutation
+    probability" of its NSGA-II to 1/D and both distribution indexes to 20.
+    """
+
+    n_var = int(n_var)
+    if n_var < 1:
+        raise ValueError("n_var must be positive.")
+    return SBX(prob=1.0 / n_var, eta=20)
+
+
+def _ddmoea_gan_discrete_operators(benchmark_problem):
+    """Operators of a discrete problem, crossed with the probability of the paper.
+
+    The crossover of the benchmark (order crossover on the permutation tasks,
+    SBX on the MO-NAS tasks) crosses a pair of parents with probability 1 / D,
+    as ``_ddmoea_gan_crossover`` does on a continuous problem.  The sequence
+    tasks have no crossover: the benchmark's operators switch it off
+    (probability 0), and it stays off.
+    """
+
+    from src.discrete_benchmark import discrete_nsga2_operators
+
+    operators = discrete_nsga2_operators(benchmark_problem)
+    crossover = operators["crossover"]
+    if float(crossover.prob.value) > 0.0:
+        crossover.prob.set(1.0 / int(benchmark_problem.n_var))
+    return operators
+
+
 def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, metrics=None):
     _require_official_pool(config)
     from experiments.baseline.ddmoea_gan import (
@@ -1322,16 +1354,16 @@ def _run_ddmoea_gan_problem(problem_name, benchmark_problem, config, seeds, *, m
             algorithm_kwargs = dict(
                 pop_size=population_size,
                 sampling=seed_initial_population.copy(),
-                crossover=SBX(prob=1.0, eta=20),
+                crossover=_ddmoea_gan_crossover(benchmark_problem.n_var),
                 mutation=polynomial_mutation(benchmark_problem.n_var, eta=20),
                 eliminate_duplicates=not repeated_initial_rows,
             )
             if ddmoea_repair is not None:
                 algorithm_kwargs["repair"] = ddmoea_repair
             if discrete:
-                from src.discrete_benchmark import discrete_nsga2_operators, integer_decisions
+                from src.discrete_benchmark import integer_decisions
 
-                algorithm_kwargs.update(discrete_nsga2_operators(benchmark_problem))
+                algorithm_kwargs.update(_ddmoea_gan_discrete_operators(benchmark_problem))
                 algorithm_kwargs["sampling"] = integer_decisions(seed_initial_population)
                 algorithm_kwargs["eliminate_duplicates"] = False
             algorithm = NSGA2(**algorithm_kwargs)

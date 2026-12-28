@@ -408,7 +408,7 @@ class BaselineProtocolVersionTests(unittest.TestCase):
                 "+lattice_100_two_objectives_v1+n_gen_generations_v1"
                 "+building_search_as_final_v1"
             ),
-            "DDMOEA-GAN": "paper_algorithm1_eq10_wgan_batches_v1",
+            "DDMOEA-GAN": "paper_algorithm1_eq10_wgan_batches_v1+crossover_1overd_v1",
         }
         for method, revision in expected.items():
             version = current_protocol_version("official_pool", method, "zdt1")
