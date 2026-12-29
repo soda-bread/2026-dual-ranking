@@ -1,5 +1,12 @@
-# Independent small-data mode backed by the untouched Off-MOO-Bench pools.
-# The legacy config.yaml remains the default and continues to use LHS data.
+# Configuration of the experiments.  The offline rows are drawn from the
+# untouched Off-MOO-Bench pools, the only data source.
+#
+# The problems below and, under sample_size_ablation, the sample sizes, the
+# seeds, the budget (n_gen and pop_size) and the output folders are the
+# settings of every method: the primary methods, the classical baselines,
+# D(best), the DL/MOBO baselines and the generative baselines all read them
+# from this file.  The files DL_MOBO_baseline/config.yaml and
+# generative_baseline/config.yaml hold the settings of their methods only.
 problem_names:
   - zdt1
   - zdt2
@@ -34,10 +41,6 @@ problem_names:
   # loads large RDKit/Chemprop model assets in every worker. It remains
   # available explicitly through --problems molecule.
 
-# Optimizer settings.  pop_size=100 is independent of the offline sample sizes.
-n_gen: 100
-pop_size: 100
-
 dr_quantile: 0.90
 
 bnn:
@@ -56,6 +59,13 @@ ebu_dr:
   view: concat
   uninformative: sigma
 
+# TabPFN credentials must be provided through TABPFN_PRIMARY_API_KEY and the
+# optional TABPFN_FALLBACK_API_KEY / TABPFN_FALLBACK_API_KEY_2 environment
+# variables. Never store live credentials in this file.
+tabpfn_primary_api_key: ""
+tabpfn_fallback_api_key: ""
+tabpfn_fallback_api_key_2: ""
+
 sample_size_ablation:
   dataset_source: official_pool
   disabled_methods:
@@ -66,6 +76,9 @@ sample_size_ablation:
   offline_seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
   optimization_seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 
+  # Budget of every NSGA-II of the experiment.  pop_size is also the number
+  # of designs that a run submits (the output size of the generative
+  # baselines) and is independent of the offline sample sizes.
   n_gen: 100
   pop_size: 100
   max_workers: 1
@@ -81,5 +94,5 @@ sample_size_ablation:
   qr_memory_reserve_gb: 32
   qr_max_group_cap: 2
   qr_max_fit_cpus: 8
-  output_dir: ../output/standalone/official_pool
+  output_dir: ../output
   subset_cache_dir: data_subsets

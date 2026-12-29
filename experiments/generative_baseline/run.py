@@ -66,12 +66,10 @@ def _resolve_relative(value, config_path):
 def _smoke_config(config):
     config = copy.deepcopy(config)
     config["proxy"].update(
-        trainer="paretoflow_upstream",
-        hidden_sizes=[32, 32],
-        epochs=2,
-        batch_size=16,
-        validation_fraction=0.25,
-        min_validation_rows=2,
+        hidden_size=[32, 32],
+        proxies_epochs=2,
+        proxies_batch_size=16,
+        proxies_val_ratio=0.25,
     )
     config["pcd"].update(
         width=32,
@@ -90,17 +88,13 @@ def _smoke_config(config):
         batch_size=16,
     )
     config["paretoflow"].update(
-        hidden_size=32,
-        train_steps=4,
-        min_train_steps=2,
-        batch_size=16,
+        fm_hidden_size=32,
+        # Two epochs of the upstream step count (461 for most problems).
+        fm_epochs=2,
+        fm_patience=1,
+        fm_sampling_steps=4,
+        fm_O=2,
         validation_fraction=0.25,
-        min_validation_rows=2,
-        validation_interval=1,
-        validation_repeats=2,
-        patience=1,
-        sampling_steps=4,
-        offspring_count=2,
     )
     return config
 
@@ -108,12 +102,28 @@ def _smoke_config(config):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=HERE / "config.yaml")
+    parser.add_argument(
+        "--shared-config",
+        type=Path,
+        help=(
+            "file with the problems, sample sizes, seeds, budget and output "
+            "folders of every method (default: experiments/config_official_pool.yaml)"
+        ),
+    )
     parser.add_argument("--methods", help="comma-separated method names")
     parser.add_argument("--problems", help="comma-separated canonical problem names")
     parser.add_argument("--training-sizes", help="comma-separated official-pool N values")
     parser.add_argument("--offline-seeds", help="comma-separated subset/model seeds")
     parser.add_argument("--optimization-seeds", help="comma-separated generation seeds")
     parser.add_argument("--output-size", type=int)
+    parser.add_argument(
+        "--n-gen",
+        type=int,
+        help=(
+            "generations of the compared methods; a generative run has none, "
+            "the number places its rows in their comparison group"
+        ),
+    )
     parser.add_argument("--proxy-epochs", type=int)
     parser.add_argument("--max-workers", type=int)
     parser.add_argument("--device", default="auto", help="auto, cpu, cuda, or cuda:N")
@@ -132,7 +142,7 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
 
     config_path = args.config.resolve()
-    config = load_config(config_path)
+    config = load_config(config_path, args.shared_config)
     if args.smoke:
         config = _smoke_config(config)
     args.methods = _csv(args.methods) or list(config["methods"])
@@ -154,8 +164,11 @@ def parse_args(argv=None):
     )
     if args.smoke and not output_size_was_set:
         args.output_size = min(args.output_size, 8)
+    args.n_gen = int(
+        args.n_gen if args.n_gen is not None else config["optimizer"]["n_gen"]
+    )
     if args.proxy_epochs is not None:
-        config["proxy"]["epochs"] = int(args.proxy_epochs)
+        config["proxy"]["proxies_epochs"] = int(args.proxy_epochs)
     args.max_workers = int(
         args.max_workers
         if args.max_workers is not None
@@ -182,6 +195,8 @@ def parse_args(argv=None):
         parser.error("training sizes must be at least 2")
     if args.output_size < 2:
         parser.error("--output-size must be at least 2")
+    if args.n_gen < 1:
+        parser.error("--n-gen must be at least 1")
     if args.max_workers < 1:
         parser.error("--max-workers must be at least 1")
     for method in args.methods:
@@ -239,7 +254,8 @@ def main(argv=None):
         print(f"Protocol: {PROTOCOL_VERSION}")
         print(
             f"Plan: {len(plan)} model/data groups, {total} generation runs; "
-            f"output_size={args.output_size}; device={args.device}; "
+            f"output_size={args.output_size}; comparison n_gen={args.n_gen}; "
+            f"device={args.device}; "
             f"max_workers={args.max_workers}"
         )
         print(f"Output: {args.output_dir}")
@@ -282,6 +298,7 @@ def main(argv=None):
                 int(size),
                 int(offline_seed),
                 int(opt_seed),
+                int(args.n_gen),
                 int(args.output_size),
             )
             not in completed
@@ -305,6 +322,7 @@ def main(argv=None):
             "subset_cache_dir": args.subset_cache_dir,
             "output_dir": args.output_dir,
             "output_size": args.output_size,
+            "n_gen": args.n_gen,
             "method_config": config[METHOD_CONFIG_KEYS[method]],
             "proxy_config": config["proxy"],
             "device_name": args.device,

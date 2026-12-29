@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -17,6 +18,9 @@ from experiments.baseline.ddmoea_gan import (
     construct_surrogate_pool_with_gan,
     discriminator_confidence_score,
     initial_population_has_repeated_rows,
+    paper_critical_fitness,
+    resolve_critic_form,
+    train_wgan_gp,
 )
 
 
@@ -57,6 +61,68 @@ class SurrogateSwitchTests(unittest.TestCase):
         self.assertTrue(all(isinstance(model, LinearRegression) for model in paper_regs))
         self.assertTrue(all(isinstance(model, RidgeCV) for model in ridge_regs))
         self.assertTrue(all(model.alpha_ >= 1e-3 for model in ridge_regs))
+
+    def test_crossover_and_mutation_probabilities_of_the_paper(self):
+        from experiments.baseline.batch_experiments import _ddmoea_gan_crossover
+        from src.evolution import polynomial_mutation
+
+        crossover = _ddmoea_gan_crossover(30)
+        self.assertAlmostEqual(crossover.prob.value, 1 / 30)
+        self.assertEqual(crossover.eta.value, 20)
+        mutation = polynomial_mutation(30, eta=20)
+        self.assertAlmostEqual(mutation.prob_var.value, 1 / 30)
+        self.assertEqual(mutation.eta.value, 20)
+        # One variable: every pair is crossed.
+        self.assertEqual(_ddmoea_gan_crossover(1).prob.value, 1.0)
+        with self.assertRaises(ValueError):
+            _ddmoea_gan_crossover(0)
+
+    def test_discrete_crossover_takes_the_probability_of_the_paper(self):
+        from experiments.baseline.batch_experiments import _ddmoea_gan_discrete_operators
+        from src.discrete_benchmark import discrete_nsga2_operators
+        from src.opt_problem import build_problem
+
+        for name in ("bitsp20", "bikp50", "c10mop1"):
+            problem = build_problem(problem_name=name)
+            benchmark = discrete_nsga2_operators(problem)
+            operators = _ddmoea_gan_discrete_operators(problem)
+            self.assertGreater(benchmark["crossover"].prob.value, 0.5)
+            self.assertAlmostEqual(operators["crossover"].prob.value, 1 / problem.n_var)
+            # Only the probability changes.
+            self.assertIs(type(operators["crossover"]), type(benchmark["crossover"]))
+            self.assertEqual(sorted(operators), sorted(benchmark))
+        # A sequence task has no crossover, and gets none.
+        problem = build_problem(problem_name="regex")
+        self.assertEqual(_ddmoea_gan_discrete_operators(problem)["crossover"].prob.value, 0.0)
+
+    def test_paper_equation_is_used_unless_an_offline_objective_is_negative(self):
+        self.assertEqual(resolve_critic_form("auto", np.array([0.0, 2.0])), "paper")
+        self.assertEqual(resolve_critic_form("auto", np.array([0.0, -0.1])), "shifted")
+        self.assertEqual(resolve_critic_form("shifted", np.array([0.0, 2.0])), "shifted")
+        # One form per problem, also when the subset has no negative row.
+        self.assertEqual(resolve_critic_form("auto", np.array([0.1]), "re37"), "shifted")
+        self.assertEqual(resolve_critic_form("auto", np.array([0.1]), "zdt1"), "paper")
+        with self.assertRaises(ValueError):
+            resolve_critic_form("other", np.array([0.0]))
+        np.testing.assert_allclose(
+            paper_critical_fitness([[2.0, 10.0], [4.0, 0.0]], [[1.0], [0.5]], 0.1),
+            [[1.8, 9.0], [3.8, 0.0]],
+        )
+        # The printed equation would make a credible negative design worse.
+        self.assertGreater(paper_critical_fitness([[-2.0]], [[1.0]])[0, 0], -2.0)
+
+    def test_every_critic_step_draws_a_real_batch(self):
+        joint = np.random.default_rng(6).uniform(-1, 1, size=(20, 4))
+        draws = []
+        randint = np.random.randint
+
+        def recording_randint(*args, **kwargs):
+            draws.append(randint(*args, **kwargs))
+            return draws[-1]
+
+        with patch.object(np.random, "randint", recording_randint):
+            train_wgan_gp(joint, 4, 2, n_epochs=3, n_critic=5, batch_size=8, verbose=False)
+        self.assertEqual(len(draws), 15)
 
     def test_critical_fitness_rewards_confidence_with_nonzero_minimum(self):
         prediction = np.array([[0.2], [0.8]])

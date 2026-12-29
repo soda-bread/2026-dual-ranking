@@ -18,16 +18,22 @@ from typing import Any
 import numpy as np
 
 from experiments.generative_baseline import BASELINE_NAMES, PROTOCOL_VERSION
+from experiments.shared_settings import apply_shared_settings
 
+
+# Generations of the rows that were saved before the column existed: those of
+# the default budget, as the summary reads such rows.
+DEFAULT_COMPARISON_N_GEN = 100
 
 RESULT_FIELDS = (
     "problem", "method", "dataset_source", "protocol_version",
     "configuration_hash", "training_size", "offline_sample_size", "fit_size",
     "test_size", "offline_seed", "model_seed", "opt_seed",
-    "subset_indices_hash", "configured_output_size", "MSEpre", "MSEsur_real",
-    "HVreal", "IGDplus", "objective_min",
+    "subset_indices_hash", "configured_n_gen", "configured_output_size",
+    "MSEpre", "MSEsur_real",
+    "HVreal", "HVreal_75th", "HVreal_50th", "objective_min",
     "objective_max", "hv_reference_point_normalized",
-    "igdplus_reference_source", "submitted_solution_count",
+    "submitted_solution_count",
     "number_of_feasible_solutions", "runtime_training", "runtime_generation",
     "epochs_trained", "training_steps", "best_validation_loss",
     "candidate_file", "status", "error_message",
@@ -61,13 +67,22 @@ def matrix(values, name):
     return values
 
 
-def load_config(path: Path) -> dict[str, Any]:
+def load_config(path: Path, shared_path: Path | None = None) -> dict[str, Any]:
+    """Read the settings of the methods and add those of the experiment.
+
+    The problems, sample sizes, seeds, number of submitted designs and output
+    folders are shared by every method.  They come from ``shared_path``, by
+    default ``experiments/config_official_pool.yaml``, and may not be
+    repeated here.
+    """
+
     try:
         import yaml
     except ImportError as error:
         raise ImportError("PyYAML is required to read generative baseline config.") from error
     with Path(path).open("r", encoding="utf-8") as handle:
         config = yaml.safe_load(handle) or {}
+    apply_shared_settings(config, Path(path), shared_path)
     missing = [key for key in ("methods", "problems") if not config.get(key)]
     if missing:
         raise ValueError(f"Configuration is missing non-empty keys: {missing}.")
@@ -116,36 +131,6 @@ def load_data(problem, training_size, offline_seed, all_training_sizes, cache_di
         offline_seed=int(offline_seed),
         all_sample_sizes=tuple(int(value) for value in all_training_sizes),
         return_task=True,
-    )
-
-
-def fit_shared_proxy(data, proxy_config, model_seed, device):
-    """Dispatch ParetoFlow proxy training without changing DL/MOBO baselines."""
-
-    trainer = str(proxy_config.get("trainer", "dl_baseline"))
-    if trainer == "paretoflow_upstream":
-        from experiments.generative_baseline.proxy import fit_paretoflow_proxy
-
-        return fit_paretoflow_proxy(
-            data,
-            proxy_config,
-            int(model_seed),
-            device,
-        )
-    if trainer != "dl_baseline":
-        raise ValueError(
-            "proxy.trainer must be 'paretoflow_upstream' or 'dl_baseline'."
-        )
-
-    from experiments.DL_MOBO_baseline.core import fit_neural_predictor
-
-    return fit_neural_predictor(
-        "MultipleModels-Vallina",
-        data,
-        proxy_config,
-        {},
-        int(model_seed),
-        device,
     )
 
 
@@ -295,7 +280,12 @@ def condition_points(
     return targets
 
 
-def decode_candidates(problem, candidates):
+def decode_candidates(problem, candidates, portfolio=True):
+    """Designs of the generator as the problem takes them.
+
+    ``portfolio=False`` leaves out the repair of MO-Portfolio.
+    """
+
     from src.offline_moo_adapter import repair_offline_moo_decisions
     from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS
 
@@ -303,7 +293,9 @@ def decode_candidates(problem, candidates):
         from src.discrete_benchmark import project_discrete_decisions
 
         return project_discrete_decisions(problem, candidates)
-    return repair_offline_moo_decisions(problem, np.clip(candidates, problem.xl, problem.xu))
+    return repair_offline_moo_decisions(
+        problem, np.clip(candidates, problem.xl, problem.xu), portfolio=portfolio
+    )
 
 
 def evaluate_candidates(problem_name, task, data, candidates, surrogate_y=None):
@@ -312,7 +304,6 @@ def evaluate_candidates(problem_name, task, data, candidates, surrogate_y=None):
 
     metrics = candidate_metric_context(
         problem_name, task.problem, data["metric_reference_values"],
-        fallback_reference_values=data.get("igd_reference_values"),
     )
     evaluation = evaluate_final_candidates(
         task.problem, candidates, metrics, surrogate_y=surrogate_y,
@@ -341,7 +332,16 @@ def current_protocol_version(problem):
     return problem_search_protocol(version, problem, re22_revision=2, discrete_revision=2)
 
 
-def base_row(problem, method, size, offline_seed, opt_seed, data, output_size, config_hash):
+def base_row(
+    problem, method, size, offline_seed, opt_seed, data, output_size, config_hash, n_gen
+):
+    """Identity of one run.
+
+    A generative method has no generations.  ``n_gen`` is that of the methods
+    it is compared with; with ``output_size`` it names the budget of the
+    experiment, so that the summary ranks the run in the same group.
+    """
+
     return {
         "problem": problem,
         "method": method,
@@ -356,6 +356,7 @@ def base_row(problem, method, size, offline_seed, opt_seed, data, output_size, c
         "model_seed": int(offline_seed),
         "opt_seed": int(opt_seed),
         "subset_indices_hash": subset_hash(data),
+        "configured_n_gen": int(n_gen),
         "configured_output_size": int(output_size),
         "status": "failed",
         "error_message": "",
@@ -363,14 +364,21 @@ def base_row(problem, method, size, offline_seed, opt_seed, data, output_size, c
 
 
 def result_key(row):
+    """Identity of a run.  A row without ``configured_n_gen`` predates the column."""
+
+    row = {
+        **row,
+        "configured_n_gen": row.get("configured_n_gen") or DEFAULT_COMPARISON_N_GEN,
+    }
     return tuple(row[name] for name in (
         "protocol_version", "configuration_hash", "problem", "method",
-        "training_size", "offline_seed", "opt_seed", "configured_output_size",
+        "training_size", "offline_seed", "opt_seed", "configured_n_gen",
+        "configured_output_size",
     ))
 
 
 def read_success_keys(path: Path):
-    from experiments.result_recording import candidate_archive_exists
+    from experiments.result_recording import candidate_archive_exists, run_directory
     from src.metrics import evaluation_references_are_current
     from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS
 
@@ -386,11 +394,15 @@ def read_success_keys(path: Path):
                 continue
             if (
                 row["problem"] in DISCRETE_BENCHMARK_PROBLEMS
-                and not candidate_archive_exists(path.parent, row)
+                and not candidate_archive_exists(run_directory(path), row)
             ):
                 continue
-            for name in ("training_size", "offline_seed", "opt_seed", "configured_output_size"):
-                row[name] = int(row[name])
+            row["configured_n_gen"] = row.get("configured_n_gen") or DEFAULT_COMPARISON_N_GEN
+            for name in (
+                "training_size", "offline_seed", "opt_seed", "configured_n_gen",
+                "configured_output_size",
+            ):
+                row[name] = int(float(row[name]))
             keys.add(result_key(row))
     return keys
 
@@ -401,17 +413,24 @@ def append_row(path: Path, row: dict[str, Any]) -> None:
     append_csv_rows(path, RESULT_FIELDS, [row])
 
 
-def complete_row(row, evaluation, training_time, generation_time, candidate_path, mse_pre=np.nan):
+def complete_row(
+    row, evaluation, training_time, generation_time, candidate_path, mse_pre=np.nan,
+    submitted_count=None,
+):
+    """Fill a successful row.  ``submitted_count``: designs the method returned."""
+
+    if submitted_count is None:
+        submitted_count = row["configured_output_size"]
     row.update({
         "MSEpre": mse_pre,
         "MSEsur_real": evaluation["MSEsur_real"],
         "HVreal": evaluation["HVreal"],
-        "IGDplus": evaluation["IGDplus"],
+        "HVreal_75th": evaluation["HVreal_75th"],
+        "HVreal_50th": evaluation["HVreal_50th"],
         "objective_min": json.dumps(evaluation["objective_min"].tolist()),
         "objective_max": json.dumps(evaluation["objective_max"].tolist()),
         "hv_reference_point_normalized": json.dumps(evaluation["normalized_ref"].tolist()),
-        "igdplus_reference_source": evaluation["igd_source"],
-        "submitted_solution_count": int(row["configured_output_size"]),
+        "submitted_solution_count": int(submitted_count),
         "number_of_feasible_solutions": int(len(evaluation["candidates"])),
         "runtime_training": float(training_time),
         "runtime_generation": float(generation_time),

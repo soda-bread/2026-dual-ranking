@@ -14,13 +14,11 @@ class DRAnalysisTests(unittest.TestCase):
             "normal": "GPR-RBF + NSGA-II",
             "dr": "GPR-RBF + NSGA-II + DR",
             "ebu_dr": "GPR-RBF + NSGA-II + EBU-DR",
-            "ebu_only": "GPR-RBF + NSGA-II + EBU-only",
         }
         values = {
             "normal": (0.2, 0.3, 0.4),
             "dr": (0.3, 0.4, 0.5),
             "ebu_dr": (0.5, 0.6, 0.7),
-            "ebu_only": (0.4, 0.5, 0.6),
         }
         for category, method in method_by_category.items():
             for opt_seed, value in enumerate(values[category], start=1):
@@ -35,7 +33,10 @@ class DRAnalysisTests(unittest.TestCase):
                     "family": "gpr_rbf",
                     "category": category,
                     "HVreal": value,
-                    "hv_reference_point_normalized": "[1.1, 1.1]",
+                    # Bounds that put the ZDT1 nadir point at one.
+                    "objective_min": "[0.0, 0.0]",
+                    "objective_max": "[1.0, 7.8250663]",
+                    "hv_reference_point_normalized": "[2.2, 2.2]",
                 })
         cell, aggregate, paired = analyze(
             pd.DataFrame(rows),
@@ -48,11 +49,11 @@ class DRAnalysisTests(unittest.TestCase):
         duplicate = aggregate.loc[aggregate["control"] == "ctrl_duplicate"].iloc[0]
         self.assertEqual(float(duplicate["mean_improvement"]), 0.0)
         self.assertEqual(float(duplicate["one_sided_wilcoxon_p"]), 1.0)
-        cell, aggregate, paired = analyze(pd.DataFrame(rows), "HVreal", ("ebu_only",))
+        cell, aggregate, paired = analyze(pd.DataFrame(rows), "HVreal", ("dr",))
         self.assertEqual(len(paired), 3)
         self.assertEqual(len(cell), 1)
-        self.assertEqual(aggregate.iloc[0]["control"], "ebu_only")
-        self.assertAlmostEqual(aggregate.iloc[0]["mean_improvement"], 0.1)
+        self.assertEqual(aggregate.iloc[0]["control"], "dr")
+        self.assertAlmostEqual(aggregate.iloc[0]["mean_improvement"], 0.2)
 
 
 if __name__ == "__main__":

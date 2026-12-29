@@ -27,10 +27,12 @@ from experiments.worker_runtime import (  # noqa: E402
 )
 from experiments.progress import ProgressReporter  # noqa: E402
 from experiments.method_registry import (  # noqa: E402
+    DR_METHODS,
     EBU_DR_METHODS,
-    EBU_ONLY_SORT_METHODS,
     METHOD_REGISTRY as STANDARD_METHODS,
     NORMAL_METHODS,
+    OPTIONAL_PRIMARY_FAMILIES,
+    OPTIONAL_PRIMARY_METHODS,
     OTHER_MOEA_METHODS,
 )
 
@@ -42,11 +44,11 @@ suppress_known_optional_dependency_warnings()
 os.environ.setdefault("MPLBACKEND", "Agg")
 
 from experiments.sample_size_common import (
-    LHS_SEEDS, METHOD_REGISTRY, OPT_SEEDS, PROBLEMS, TRAIN_SIZES, TEST_SIZE,
+    DATASET_SOURCE, METHOD_REGISTRY, PROBLEMS,
     PRIMARY_CATEGORIES, QR_MAX_OPTIMIZATION_WORKERS,
     append_rows, cleanup_model_storage, configure_method_settings, configure_qr_cpu_budget,
     has_required_candidate_archive, load_config_file, organize_cache_files,
-    current_protocol_version, read_result_rows, reconcile_result_csvs,
+    current_protocol_version, read_result_rows, reconcile_result_csvs, result_directory,
     result_optimizer_settings, result_protocol_version, run_group,
     run_predictor_family_group,
     valid_success, write_manifest,
@@ -154,6 +156,26 @@ def comma_values(value, cast=str):
     return [cast(item.strip()) for item in value.split(",") if item.strip()]
 
 
+# The ranking variants of every surrogate run on continuous and discrete
+# problems alike.
+DISCRETE_PRIMARY_METHODS = (*NORMAL_METHODS, *DR_METHODS, *EBU_DR_METHODS)
+
+
+def method_supports_problem(method, problem):
+    """Discrete tasks run the four ranking variants and the baselines."""
+
+    if problem not in DISCRETE_BENCHMARK_PROBLEMS:
+        return True
+    if method in DISCRETE_PRIMARY_METHODS:
+        return True
+    spec = STANDARD_METHODS.get(method)
+    return spec is not None and spec.category == "baseline"
+
+
+def methods_for_problem(args, problem):
+    return [method for method in args.methods if method_supports_problem(method, problem)]
+
+
 def parse_args(argv=None, *, other_moea=False, discrete_benchmark=False):
     experiment = "discrete_benchmark" if discrete_benchmark else ("other_MOEA" if other_moea else None)
     if discrete_benchmark:
@@ -163,21 +185,23 @@ def parse_args(argv=None, *, other_moea=False, discrete_benchmark=False):
     else:
         description = __doc__
     parser = argparse.ArgumentParser(description=description)
-    config_name = "config_official_pool.yaml" if experiment else "config.yaml"
-    parser.add_argument("--config", type=Path, default=Path(__file__).resolve().with_name(config_name))
+    parser.add_argument(
+        "--config", type=Path,
+        default=Path(__file__).resolve().with_name("config_official_pool.yaml"),
+    )
     parser.add_argument("--problems", help="comma-separated problem names")
     parser.add_argument("--methods", help="comma-separated registry method names")
     parser.add_argument("--train-sizes")
-    parser.add_argument("--lhs-seeds")
     parser.add_argument(
         "--offline-seeds",
-        help="alias for --lhs-seeds; controls official-pool subset/model seeds",
+        help="seeds of the offline subset and of the surrogate",
     )
+    parser.add_argument("--lhs-seeds", help="old name of --offline-seeds")
     parser.add_argument("--opt-seeds")
     parser.add_argument(
         "--dataset-source",
-        choices=("lhs", "official_pool"),
-        help="data source (default: config; legacy default is lhs)",
+        choices=(DATASET_SOURCE,),
+        help="kept for old commands: the official pool is the only data source",
     )
     parser.add_argument("--subset-cache-dir", type=Path)
     parser.add_argument("--output-dir", type=Path)
@@ -234,8 +258,13 @@ def parse_args(argv=None, *, other_moea=False, discrete_benchmark=False):
     config = root_config.get("sample_size_ablation", {})
     args.dataset_source = (
         args.dataset_source
-        or str(config.get("dataset_source", root_config.get("dataset_source", "lhs")))
+        or str(config.get("dataset_source", root_config.get("dataset_source", DATASET_SOURCE)))
     ).strip().lower()
+    if args.dataset_source != DATASET_SOURCE:
+        parser.error(
+            f"dataset_source must be '{DATASET_SOURCE}' (got '{args.dataset_source}' "
+            f"from {args.config}); the LHS mode was removed"
+        )
     requested_problems = comma_values(args.problems)
     if discrete_benchmark:
         requested_problems = [canonical_problem_name(name) for name in (requested_problems or ())]
@@ -244,7 +273,7 @@ def parse_args(argv=None, *, other_moea=False, discrete_benchmark=False):
     else:
         default_problems = root_config.get("problem_names", PROBLEMS)
         available_problems = PROBLEMS
-        if args.dataset_source == "official_pool" and not other_moea:
+        if not other_moea:
             available_problems = (*PROBLEMS, *DISCRETE_BENCHMARK_PROBLEMS)
             if requested_problems:
                 requested_problems = [canonical_problem_name(name) for name in requested_problems]
@@ -253,35 +282,36 @@ def parse_args(argv=None, *, other_moea=False, discrete_benchmark=False):
     disabled_methods = {
         str(method) for method in config.get("disabled_methods", ())
     }
-    disabled_methods.update(EBU_ONLY_SORT_METHODS)
+    # Not part of a default plan.  other_MOEA.py is the comparison of Normal
+    # with EBU-DR, so it keeps EBU-DR and leaves out the optional families.
+    if other_moea:
+        disabled_methods.update(
+            name for name, spec in OTHER_MOEA_METHODS.items()
+            if spec.family in OPTIONAL_PRIMARY_FAMILIES
+        )
+    else:
+        disabled_methods.update(OPTIONAL_PRIMARY_METHODS)
     if discrete_benchmark:
-        available_methods = (*NORMAL_METHODS, *EBU_DR_METHODS)
+        available_methods = DISCRETE_PRIMARY_METHODS
     else:
         available_methods = OTHER_MOEA_METHODS if other_moea else STANDARD_METHODS
     args.methods = requested_methods or [
         method for method in available_methods if method not in disabled_methods
     ]
-    if args.dataset_source == "official_pool":
-        configured_train_sizes = config.get(
-            "offline_sample_sizes",
-            OFFICIAL_SAMPLE_SIZES,
-        )
-        configured_offline_seeds = config.get(
-            "offline_seeds",
-            OFFICIAL_OFFLINE_SEEDS,
-        )
-        configured_opt_seeds = config.get(
-            "optimization_seeds",
-            OFFICIAL_OPTIMIZATION_SEEDS,
-        )
-    else:
-        configured_train_sizes = config.get("train_sizes", TRAIN_SIZES)
-        configured_offline_seeds = config.get("lhs_seeds", LHS_SEEDS)
-        configured_opt_seeds = config.get("opt_seeds", OPT_SEEDS)
+    configured_train_sizes = config.get(
+        "offline_sample_sizes",
+        OFFICIAL_SAMPLE_SIZES,
+    )
+    configured_offline_seeds = config.get(
+        "offline_seeds",
+        OFFICIAL_OFFLINE_SEEDS,
+    )
+    configured_opt_seeds = config.get(
+        "optimization_seeds",
+        OFFICIAL_OPTIMIZATION_SEEDS,
+    )
     default_train_sizes = [100] if other_moea else list(configured_train_sizes)
     args.train_sizes = comma_values(args.train_sizes, int) or default_train_sizes
-    if experiment and args.dataset_source != "official_pool":
-        parser.error(f"{experiment} requires --dataset-source official_pool")
     if other_moea and args.train_sizes != [100]:
         parser.error("other_MOEA only supports N=100")
     cli_offline_seeds = args.offline_seeds or args.lhs_seeds
@@ -316,12 +346,12 @@ def parse_args(argv=None, *, other_moea=False, discrete_benchmark=False):
     if unknown_methods:
         parser.error(f"unknown methods: {unknown_methods}")
     if set(args.problems).intersection(DISCRETE_BENCHMARK_PROBLEMS):
-        if args.dataset_source != "official_pool":
-            parser.error("discrete problems require --dataset-source official_pool")
-        supported = set(NORMAL_METHODS) | set(EBU_DR_METHODS) | {
-            name for name, spec in STANDARD_METHODS.items() if spec.category == "baseline"
-        }
-        unsupported = sorted(set(args.methods) - supported)
+        # A run over continuous and discrete problems keeps every method and
+        # schedules each one on the problems it supports.
+        unsupported = sorted(
+            method for method in args.methods
+            if not any(method_supports_problem(method, problem) for problem in args.problems)
+        )
         if unsupported:
             parser.error(f"methods without discrete benchmark support: {unsupported}")
     if args.max_workers < 1:
@@ -336,8 +366,6 @@ def parse_args(argv=None, *, other_moea=False, discrete_benchmark=False):
         parser.error("--n-gen must be at least 1")
     if args.pop_size < 2:
         parser.error("--pop-size must be at least 2")
-    if args.dataset_source not in {"lhs", "official_pool"}:
-        parser.error("dataset_source must be 'lhs' or 'official_pool'")
     return args
 
 
@@ -404,10 +432,13 @@ def build_plan(args):
                     args.dataset_source, current_protocol_version(args.dataset_source, method, problem),
                     args.n_gen, args.pop_size, problem, method, size, lhs_seed, seed,
                 ) for seed in args.opt_seeds
-            } for method in args.methods
+            } for method in methods_for_problem(args, problem)
         }
         paired_pending = set()
         for methods in primary_methods.values():
+            methods = [method for method in methods if method in keys]
+            if not methods:
+                continue
             fit_ids = {successful.get(key) for method in methods for key in keys[method].values()}
             if len(fit_ids) != 1 or not next(iter(fit_ids), None):
                 paired_pending.update(methods)
@@ -432,7 +463,7 @@ def build_execution_stages(args, payloads):
     }
     stages = []
     seen = set()
-    category_order = {"normal": 0, "dr": 1, "ebu_dr": 2, "ebu_only": 3, "ebu_only_sort": 4}
+    category_order = {"normal": 0, "dr": 1, "ebu_dr": 2}
     for method in args.methods:
         spec = METHOD_REGISTRY[method]
         is_primary = spec.category in category_order
@@ -596,14 +627,12 @@ def _execute_primary_family(payload, paired_resume=False):
     initialize_worker_threads(fit_threads)
     configure_method_settings(root_config)
     method_label = " -> ".join(method for method, _ in method_opt_seeds)
-    categories = {METHOD_REGISTRY[method].category for method, _ in method_opt_seeds}
-    ebu_suffix = "".join(f"_{category}" for category in ("ebu_only", "ebu_only_sort") if category in categories)
     log_path = group_log_path(
         output_dir,
         problem,
         size,
         lhs_seed,
-        f"{family}_shared_normal_dr_ebu_dr{ebu_suffix}",
+        f"{family}_shared_normal_dr_ebu_dr",
     )
     with redirect_process_output(log_path) as log_handle:
         print(
@@ -685,8 +714,9 @@ def _payload_progress_label(payload, kind):
 
 def main(argv=None, *, other_moea=False, discrete_benchmark=False):
     args = parse_args(argv, other_moea=other_moea, discrete_benchmark=discrete_benchmark)
-    total = (len(args.problems) * len(args.train_sizes) * len(args.lhs_seeds) *
-             len(args.opt_seeds) * len(args.methods))
+    runs_per_pair = len(args.train_sizes) * len(args.lhs_seeds) * len(args.opt_seeds)
+    method_counts = [len(methods_for_problem(args, problem)) for problem in args.problems]
+    total = runs_per_pair * sum(method_counts)
     if not args.dry_run:
         discrete_problems = [name for name in args.problems if name in DISCRETE_BENCHMARK_PROBLEMS]
         if discrete_problems:
@@ -702,7 +732,7 @@ def main(argv=None, *, other_moea=False, discrete_benchmark=False):
                 raise SystemExit(str(error)) from error
         args.output_dir.mkdir(parents=True, exist_ok=True)
         (args.output_dir / "logs").mkdir(exist_ok=True)
-        (args.output_dir / "csv").mkdir(exist_ok=True)
+        result_directory(args.output_dir).mkdir(exist_ok=True)
         organize_cache_files(args.output_dir)
         reconcile_result_csvs(args.output_dir)
     groups, skipped = build_plan(args)
@@ -728,9 +758,14 @@ def main(argv=None, *, other_moea=False, discrete_benchmark=False):
         print(
             f"Optimizer: max_gen={args.n_gen} | population_size={args.pop_size}"
         )
-        print(f"Total optimization tasks: {total} = {len(args.problems)} problems × "
+        # Discrete problems run fewer methods, so list each problem count.
+        pairs = " + ".join(
+            f"{method_counts.count(count)} problems × {count} methods"
+            for count in sorted(set(method_counts), reverse=True)
+        )
+        print(f"Total optimization tasks: {total} = ({pairs}) × "
               f"{len(args.train_sizes)} sizes × {len(args.lhs_seeds)} offline seeds × "
-              f"{len(args.opt_seeds)} optimizer seeds × {len(args.methods)} methods")
+              f"{len(args.opt_seeds)} optimizer seeds")
         worker_groups = sum(len(stage["payloads"]) for stage in execution_stages)
         shared_groups = sum(
             len(stage["payloads"])
@@ -773,11 +808,7 @@ def main(argv=None, *, other_moea=False, discrete_benchmark=False):
         "train_sizes": args.train_sizes, "offline_seeds": args.lhs_seeds,
         "opt_seeds": args.opt_seeds,
         "paired_resume": args.paired_resume,
-        "test_size": (
-            "official_test_pool"
-            if args.dataset_source == "official_pool"
-            else TEST_SIZE
-        ),
+        "test_size": "official_test_pool",
         "n_gen": args.n_gen,
         "pop_size": args.pop_size, "total_tasks": total,
         "max_workers": args.max_workers,
@@ -932,7 +963,7 @@ def main(argv=None, *, other_moea=False, discrete_benchmark=False):
             )
             return 2
     summarize(
-        args.output_dir, args.output_dir,
+        args.output_dir, args.output_dir / "summary",
         method_settings=args.root_config, diagnostics_only=True,
     )
     progress.complete(args.output_dir)

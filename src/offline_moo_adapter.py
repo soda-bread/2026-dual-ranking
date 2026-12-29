@@ -66,6 +66,13 @@ OFFLINE_MOO_PROBLEM_NAMES = {
     "vlmop1": "vlmop1",
     "vlmop2": "vlmop2",
     "vlmop3": "vlmop3",
+    **{
+        name: name
+        for name in (
+            "zdt1", "zdt2", "zdt3", "zdt4", "zdt6", "omnitest",
+            "dtlz1", "dtlz2", "dtlz3", "dtlz4", "dtlz5", "dtlz6", "dtlz7",
+        )
+    },
 }
 
 
@@ -192,10 +199,16 @@ def load_molecule_oracle_module():
     return module
 
 
-def build_offline_moo_problem(problem_name):
+def build_offline_moo_problem(problem_name, **size):
+    """Build the upstream problem; ``size`` holds upstream's ``n_dim``/``n_obj``."""
+
     canonical_name = canonical_offline_moo_problem_name(problem_name)
     if canonical_name is None:
         raise ValueError(f"Unknown offline-moo problem: {problem_name}")
+    if size and (
+        canonical_name in DISCRETE_BENCHMARK_PROBLEMS or canonical_name == "molecule"
+    ):
+        raise ValueError(f"{problem_name} has a fixed size.")
     if canonical_name in DISCRETE_BENCHMARK_PROBLEMS:
         from src.discrete_benchmark import build_discrete_problem
 
@@ -218,7 +231,7 @@ def build_offline_moo_problem(problem_name):
             "Could not import offline-moo problem code. Install the dependencies used "
             "by lamda-bbo/offline-moo, especially numpy, pandas, torch, and pymoo."
         ) from err
-    return configure_offline_moo_search_bounds(get_problem(canonical_name))
+    return configure_offline_moo_search_bounds(get_problem(canonical_name, **size))
 
 
 def configure_offline_moo_search_bounds(problem):
@@ -252,10 +265,15 @@ def get_offline_moo_repair(problem):
     return PortfolioRepair()
 
 
-def repair_offline_moo_decisions(problem, X):
+def repair_offline_moo_decisions(problem, X, portfolio=True):
+    """Clip RE22 to its bounds and repair the designs of MO-Portfolio.
+
+    ``portfolio=False`` leaves the designs of MO-Portfolio as they are.
+    """
+
     if str(getattr(problem, "name", "")).lower() == "re22":
         return np.clip(X, problem.xl, problem.xu)
-    repair = get_offline_moo_repair(problem)
+    repair = get_offline_moo_repair(problem) if portfolio else None
     if repair is None:
         return X
     X = np.asarray(X, dtype=float).copy()

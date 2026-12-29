@@ -25,7 +25,7 @@ from experiments.generative_baseline.common import (
 )
 
 
-def _fit(method, problem, data, method_config, proxy_config, model_seed, device):
+def _fit(method, problem, data, method_config, proxy_config, model_seed, device, task):
     if method == "PCD":
         from experiments.generative_baseline.pcd import fit_pcd
 
@@ -35,10 +35,34 @@ def _fit(method, problem, data, method_config, proxy_config, model_seed, device)
     if method == "ParetoFlow":
         from experiments.generative_baseline.paretoflow import fit_paretoflow
 
+        # Upstream trains on the whole official training pool, ``task.x``.
         return fit_paretoflow(
-            data, method_config, proxy_config, model_seed, device
+            data, method_config, proxy_config, model_seed, device, len(task.x),
+            task=task,
         )
     raise ValueError(f"Unknown generative baseline: {method!r}.")
+
+
+# Methods whose run may submit fewer designs than output_size.  ParetoFlow
+# removes the duplicates of its archive and, as upstream, returns the designs
+# that are left; they are scored as they are, without a fill-up.  On a
+# discrete problem a decoded design that occurs more than once counts once.
+MAY_SUBMIT_FEWER = ("ParetoFlow",)
+
+
+def check_candidate_count(method, candidates, output_size):
+    """Reject a set of candidates whose size the method may not return."""
+
+    count = len(candidates) if candidates.ndim == 2 else -1
+    if method in MAY_SUBMIT_FEWER:
+        allowed, rule = 1 <= count <= int(output_size), "1 to"
+    else:
+        allowed, rule = count == int(output_size), "exactly"
+    if not allowed:
+        raise ValueError(
+            f"{method} must return {rule} {output_size} candidates; "
+            f"received shape {candidates.shape}."
+        )
 
 
 def _generate(method, model, data, method_config, opt_seed, output_size, task):
@@ -60,10 +84,12 @@ def _generate(method, model, data, method_config, opt_seed, output_size, task):
 def _proxy_mse(method, model, data):
     if method == "PCD":
         return np.nan
-    from src.metrics import mse_or_nan
+    from src.metrics import error_or_nan, mse_or_nan
 
-    prediction = model.proxy.predict(data["X_test"])
-    return mse_or_nan(data["y_test"], prediction)
+    # An invalid error (NaN) does not stop the run: see ``error_or_nan``.
+    return error_or_nan(
+        lambda: mse_or_nan(data["y_test"], model.proxy.predict(data["X_test"])), "MSEpre"
+    )
 
 
 def _candidate_path(output_dir, method, problem, training_size, offline_seed, opt_seed):
@@ -95,6 +121,7 @@ def run_group(
     subset_cache_dir: Path,
     output_dir: Path,
     output_size: int,
+    n_gen: int,
     method_config: dict[str, Any],
     proxy_config: dict[str, Any],
     device_name: str,
@@ -123,6 +150,7 @@ def run_group(
             data,
             output_size,
             config_hash,
+            n_gen,
         )
         if result_key(probe) not in completed:
             pending.append(int(opt_seed))
@@ -140,6 +168,7 @@ def run_group(
             proxy_config,
             offline_seed,
             device,
+            task,
         )
         training_time = time.perf_counter() - training_started
         mse_pre = _proxy_mse(method, model, data)
@@ -156,6 +185,7 @@ def run_group(
                 data,
                 output_size,
                 config_hash,
+                n_gen,
             )
             row["runtime_training"] = training_time
             row["error_message"] = f"{type(error).__name__}: {error}"
@@ -173,7 +203,11 @@ def run_group(
             data,
             output_size,
             config_hash,
+            n_gen,
         )
+        # Rows that fitted the model when it holds part of the N rows out.
+        if getattr(model, "fit_size", None) is not None:
+            row["fit_size"] = int(model.fit_size)
         row["epochs_trained"] = getattr(model, "epochs_trained", np.nan)
         row["training_steps"] = getattr(model, "training_steps", np.nan)
         row["best_validation_loss"] = getattr(
@@ -191,11 +225,7 @@ def run_group(
                 task,
             )
             candidates = np.asarray(candidates, dtype=float)
-            if candidates.ndim != 2 or len(candidates) != int(output_size):
-                raise ValueError(
-                    f"{method} must return exactly {output_size} candidates; "
-                    f"received shape {candidates.shape}."
-                )
+            check_candidate_count(method, candidates, output_size)
             evaluation = evaluate_candidates(
                 problem, task, data, candidates, surrogate_y
             )
@@ -217,6 +247,7 @@ def run_group(
                 generation_time,
                 relative_path,
                 mse_pre,
+                submitted_count=len(candidates),
             )
         except Exception as error:
             row["runtime_training"] = training_time

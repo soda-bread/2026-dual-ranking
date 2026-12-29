@@ -1,4 +1,4 @@
-# Repository-local environment for all 21 methods.
+# Repository-local environment for all methods.
 #
 # Python 3.11 is the supported interpreter.  These versions deliberately use a
 # modern common scientific stack instead of installing the mutually
@@ -28,6 +28,8 @@ torch==2.2.2
 botorch==0.10.0
 gpytorch==1.11
 pyro-ppl==1.9.1
+# Tri-Mentoring's proxy fine-tuning (upstream requirements.txt pins this version).
+higher==0.2.1
 
 # Molecule's official oracle and pretrained property models.
 rdkit==2023.9.4

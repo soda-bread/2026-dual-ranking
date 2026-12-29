@@ -1,6 +1,6 @@
 """Shared machinery for the training-size sensitivity experiment.
 
-The unit of work is one (problem, train size, LHS seed, method) group. A group
+The unit of work is one (problem, sample size, offline seed, method) group. A group
 trains its surrogate once, evaluates all requested optimizer seeds, and then
 releases the surrogate instead of persisting it to disk.
 """
@@ -15,6 +15,7 @@ import json
 import multiprocessing as mp
 import os
 import random
+import re
 import shutil
 import sys
 import time
@@ -44,7 +45,6 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.problem_specs import (
-    DISCRETE_BENCHMARK_PROBLEMS,
     EXPERIMENT_PROBLEMS,
     problem_search_protocol,
 )
@@ -56,12 +56,10 @@ from experiments.method_registry import (  # noqa: E402
 
 
 PROBLEMS = EXPERIMENT_PROBLEMS
-TRAIN_SIZES = (50, 100, 200, 400, 1000)
-LHS_SEEDS = tuple(range(1, 11))
-OPT_SEEDS = tuple(range(1, 11))
+DATASET_SOURCE = "official_pool"
+# Recorded in a row whose data could not be loaded.
 TEST_SIZE = 100
-LHS_PROTOCOL_VERSION = "lhs_full_offline_native_quantile_v6"
-OFFICIAL_PROTOCOL_VERSION = "official_pool_full_offline_native_quantile_v10"
+OFFICIAL_PROTOCOL_VERSION = "official_pool_full_offline_native_quantile_v12"
 PYMOO_MUTATION_PROTOCOL_VERSION = "pm_individual1_variable1overd_v1"
 RANK_AND_CROWD_PROTOCOL_VERSION = "shared_rank_crowd_break_v2"
 SMS_EMOA_SURVIVAL_PROTOCOL_VERSION = "sms_emoa_merged_pool_hv_v1"
@@ -69,7 +67,50 @@ EBU_DR_PROTOCOL_VERSION = "ebu_dr_three_regime_v2"
 BNN_TRAINING_PROTOCOL_VERSION = "bnn_kfold_steps_v1"
 BNN_OOF_PROTOCOL_VERSION = "bnn_oof_inner_validation_v1"
 PRIMARY_RUN_PROTOCOL_VERSION = "primary_candidate_metrics_v1"
-EBU_CATEGORIES = {"ebu_dr", "ebu_only", "ebu_only_sort"}
+# Revision of one baseline's own algorithm.  A new value retires its saved rows.
+BASELINE_METHOD_PROTOCOL_VERSIONS = {
+    # Children are clipped to the bounds after the mutation only; the official
+    # simplex lattice, one design per vector, adapted every ten generations;
+    # the angle penalty grows with the generations done; vectors without a
+    # design stay empty, so the population changes its size.  All three DESDEO
+    # methods: 100 vectors for two objectives, and ``n_gen`` generations.
+    "prob_rvea": (
+        "official_mutation_input_v1+official_reference_vectors_v1"
+        "+official_time_penalty_v1+reference_vector_adaptation_v1"
+        "+official_variable_population_v1+unguarded_adaptation_v1"
+        "+lattice_100_two_objectives_v1+n_gen_generations_v1"
+    ),
+    # Class and selection of the official driver: replace with probability > 0.5.
+    # Mutation and reference vectors as for Prob-RVEA.  Neither method skips
+    # an adaptation when an objective is constant in the population.
+    "prob_moead": (
+        "official_probability_selection_v1+official_mutation_input_v1"
+        "+official_reference_vectors_v1+unguarded_adaptation_v1"
+        "+lattice_100_two_objectives_v1+n_gen_generations_v1"
+    ),
+    # Official leaf minimum of the tree, 10 * n_var; queries are predicted where
+    # they lie instead of clipped to the range of the training rows; the factor
+    # of the angle penalty is the official one, capped at 1.  Official simplex
+    # lattice, one design per vector; the population evolves one generation
+    # after every round of leaf GPs.  Vectors without a design stay empty.  The
+    # loop that places the leaf GPs is the official one and starts from seeded
+    # designs.  A search has the ten iterations of the official driver.  The
+    # search that places the leaf GPs has the lattice, the repair and the
+    # discrete operators of the final search.
+    "tgpr_mo": (
+        "official_leaf_minimum_v1+official_prediction_input_v1"
+        "+official_time_penalty_v1+official_reference_vectors_v1"
+        "+official_refresh_generation_v1+official_variable_population_v1"
+        "+official_gp_building_loop_v1+ten_iterations_v1"
+        "+lattice_100_two_objectives_v1+n_gen_generations_v1"
+        "+building_search_as_final_v1"
+    ),
+    # No official code: Algorithm 1 accumulates the synthetic rows, every critic
+    # step draws a real batch, and Eq. (10) is the printed one except on problems
+    # with negative objective values.  Crossover probability 1/D, as the paper.
+    "ddmoea_gan": "paper_algorithm1_eq10_wgan_batches_v1+crossover_1overd_v1",
+}
+EBU_CATEGORIES = {"ebu_dr"}
 PRIMARY_CATEGORIES = {"normal", "dr"} | EBU_CATEGORIES
 QR_MAX_OPTIMIZATION_WORKERS = 40
 
@@ -115,13 +156,19 @@ def _dr_quantile(settings):
     return float(settings.get("dr_quantile", settings.get("dual_ranking_quantile", 0.90)))
 
 
+def _require_official_pool(dataset_source):
+    """The offline rows of the official pool are the only data source."""
+
+    if str(dataset_source).strip().lower() != DATASET_SOURCE:
+        raise ValueError(
+            f"dataset_source must be {DATASET_SOURCE!r}; got {dataset_source!r}."
+        )
+
+
 def current_protocol_version(dataset_source, method=None, problem=None, *, method_settings=None):
+    _require_official_pool(dataset_source)
     settings = _root_config if method_settings is None else method_settings
-    version = (
-        OFFICIAL_PROTOCOL_VERSION
-        if str(dataset_source).strip().lower() == "official_pool"
-        else LHS_PROTOCOL_VERSION
-    )
+    version = OFFICIAL_PROTOCOL_VERSION
     discrete_revision = 1
     if method is not None:
         spec = METHOD_REGISTRY.get(str(method))
@@ -131,6 +178,8 @@ def current_protocol_version(dataset_source, method=None, problem=None, *, metho
             spec.family not in BASELINE_FAMILIES or spec.family == "ddmoea_gan"
         ):
             version = f"{version}+{PYMOO_MUTATION_PROTOCOL_VERSION}"
+        if spec is not None and spec.family in BASELINE_METHOD_PROTOCOL_VERSIONS:
+            version = f"{version}+{BASELINE_METHOD_PROTOCOL_VERSIONS[spec.family]}"
         if spec is not None and spec.category in PRIMARY_CATEGORIES | {"hidden"}:
             if spec.optimizer_name == "NSGA-II":
                 survival_version = RANK_AND_CROWD_PROTOCOL_VERSION
@@ -155,10 +204,6 @@ def current_protocol_version(dataset_source, method=None, problem=None, *, metho
                 f"{version}+{EBU_DR_PROTOCOL_VERSION}"
                 f"+cfg-{configuration_hash[:12]}"
             )
-            if spec.category == "ebu_only":
-                version = f"{version}+ebu_only_single_view_v1"
-            elif spec.category == "ebu_only_sort":
-                version = f"{version}+ebu_only_sort_v1"
         if spec is not None and spec.family == "bnn":
             bnn_configuration = dict(settings.get("bnn") or {})
             configuration_hash = hashlib.sha256(
@@ -183,6 +228,7 @@ def result_protocol_version(row):
     value = str(row.get("protocol_version") or "").strip()
     if value:
         return value
+    # A row without a source is an LHS row of the removed runtime-sampling mode.
     source = str(row.get("dataset_source") or "lhs").strip().lower()
     # Unversioned results predate the current fixed-quantile uncertainty protocol
     # and must not be resumed under it.
@@ -238,12 +284,7 @@ def load_config_file(path):
     return root
 
 
-_root_config = load_config_file(EXPERIMENTS_DIR / "config.yaml")
-_ablation_config = _root_config.get("sample_size_ablation", {})
-TRAIN_SIZES = tuple(int(value) for value in _ablation_config.get("train_sizes", TRAIN_SIZES))
-LHS_SEEDS = tuple(int(value) for value in _ablation_config.get("lhs_seeds", LHS_SEEDS))
-OPT_SEEDS = tuple(int(value) for value in _ablation_config.get("opt_seeds", OPT_SEEDS))
-TEST_SIZE = int(_ablation_config.get("test_size", TEST_SIZE))
+_root_config = load_config_file(EXPERIMENTS_DIR / "config_official_pool.yaml")
 DR_QUANTILE = _dr_quantile(_root_config)
 EBU_DR_CONFIG = dict(_root_config.get("ebu_dr") or {})
 BNN_CONFIG = dict(_root_config.get("bnn") or {})
@@ -323,18 +364,18 @@ RESULT_FIELDS = (
     "configured_n_gen", "configured_pop_size", "training_size",
     "offline_sample_size", "fit_size", "test_size", "offline_seed", "lhs_seed",
     "model_seed", "opt_seed", "subset_indices_hash", "run_id", "MSEpre",
-    "MSEsur_real", "HVreal", "IGDplus",
+    "MSEsur_real", "HVreal", "HVreal_75th", "HVreal_50th",
     "surrogate_normalization_source", "objective_normalization_source",
     "objective_min", "objective_max", "hv_reference_point_normalized",
-    "igdplus_reference_source",
     "final_output_target", "submitted_solution_count",
     "number_of_feasible_solutions",
     "optimizer_generation_count", "surrogate_evaluation_count",
     "runtime_surrogate_training", "runtime_optimization", "status",
     "bnn_selected_steps", "bnn_cv_fold_best_steps",
     "bnn_cv_fold_best_losses", "error_message", "surrogate_fit_id", "candidate_file",
+    # JSON with the metrics of generations 1, 10, 20, ... of a run.
+    "generation_metrics",
 )
-PRIMARY_RESULT_FIELDS = tuple(field for field in RESULT_FIELDS if field != "MSEpre")
 
 
 def set_global_seed(seed: int) -> None:
@@ -360,100 +401,29 @@ def set_global_seed(seed: int) -> None:
         pass
 
 
-def _stable_problem_seed(problem: str, offset: int) -> int:
-    digest = hashlib.sha256(problem.encode("utf-8")).digest()
-    return offset + int.from_bytes(digest[:4], "little") % 100_000
-
-
-def _rows_overlap(a: np.ndarray, b: np.ndarray) -> bool:
-    if not len(a) or not len(b):
-        return False
-    return bool({row.tobytes() for row in np.ascontiguousarray(a)} &
-                {row.tobytes() for row in np.ascontiguousarray(b)})
-
-
-def dataset_path(output_dir: Path, problem: str, training_size: int, lhs_seed: int) -> Path:
-    safe_problem = problem.upper().replace("-", "_")
-    filename = f"{safe_problem}_train_test_N{training_size}_lhs{lhs_seed}.npz"
-    output_dir = Path(output_dir)
-    return output_dir / "npz" / filename
-
-
 def load_or_create_dataset(
     output_dir: Path,
     problem_name: str,
     training_size: int,
     lhs_seed: int,
-    dataset_source="lhs",
+    dataset_source=DATASET_SOURCE,
     subset_cache_root=None,
     all_sample_sizes=None,
 ) -> dict[str, np.ndarray]:
-    """Load one shared dataset without changing the legacy LHS default."""
+    """Load the offline rows of one (problem, sample size, offline seed)."""
 
-    dataset_source = str(dataset_source).strip().lower()
-    if dataset_source == "official_pool":
-        from src.official_pool import load_official_subset
+    _require_official_pool(dataset_source)
+    from src.official_pool import load_official_subset
 
-        if subset_cache_root is None:
-            subset_cache_root = Path(output_dir).parent / "data_subsets"
-        return load_official_subset(
-            cache_root=subset_cache_root,
-            problem_name=problem_name,
-            sample_size=training_size,
-            offline_seed=lhs_seed,
-            all_sample_sizes=all_sample_sizes or (training_size,),
-        )
-    if dataset_source != "lhs":
-        raise ValueError(
-            "dataset_source must be either 'lhs' or 'official_pool'."
-        )
-
-    # Legacy LHS mode below is intentionally unchanged.
-    from pymoo.operators.sampling.lhs import LHS
-    from src.offline_moo_adapter import repair_offline_moo_decisions
-    from src.opt_problem import build_problem
-
-    path = dataset_path(output_dir, problem_name, training_size, lhs_seed)
-    if path.exists():
-        with np.load(path, allow_pickle=False) as saved:
-            arrays = {key: saved[key] for key in saved.files}
-        arrays.setdefault("offline_seed", np.asarray(lhs_seed))
-        arrays.setdefault("model_seed", np.asarray(lhs_seed))
-        arrays.setdefault("offline_sample_size", np.asarray(training_size))
-        arrays.setdefault("fit_size", np.asarray(len(arrays["X_train"])))
-        arrays.setdefault("test_size", np.asarray(len(arrays["X_test"])))
-        arrays.setdefault("dataset_source", np.asarray("lhs"))
-        return arrays
-
-    problem = build_problem(problem_name=problem_name)
-    sampler = LHS()
-    set_global_seed(lhs_seed)
-    x_train = sampler(problem, int(training_size), seed=int(lhs_seed)).get("X")
-    test_seed = _stable_problem_seed(problem_name, 400_000)
-    x_test = sampler(problem, TEST_SIZE, seed=test_seed).get("X")
-    x_train = np.asarray(repair_offline_moo_decisions(problem, x_train), dtype=float)
-    x_test = np.asarray(repair_offline_moo_decisions(problem, x_test), dtype=float)
-    if _rows_overlap(x_train, x_test):
-        raise RuntimeError("Generated train/test datasets overlap")
-    arrays = {
-        "X_train": x_train,
-        "y_train": np.asarray(problem.evaluate(x_train, return_values_of=["F"]), dtype=float),
-        "X_test": x_test,
-        "y_test": np.asarray(problem.evaluate(x_test, return_values_of=["F"]), dtype=float),
-        "lhs_seed": np.asarray(lhs_seed),
-        "test_seed": np.asarray(test_seed),
-        "offline_seed": np.asarray(lhs_seed),
-        "model_seed": np.asarray(lhs_seed),
-        "offline_sample_size": np.asarray(training_size),
-        "fit_size": np.asarray(len(x_train)),
-        "test_size": np.asarray(len(x_test)),
-        "dataset_source": np.asarray("lhs"),
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f"{path.stem}.tmp.{os.getpid()}.npz")
-    np.savez_compressed(temporary, **arrays)
-    os.replace(temporary, path)
-    return arrays
+    if subset_cache_root is None:
+        subset_cache_root = Path(output_dir).parent / "data_subsets"
+    return load_official_subset(
+        cache_root=subset_cache_root,
+        problem_name=problem_name,
+        sample_size=training_size,
+        offline_seed=lhs_seed,
+        all_sample_sizes=all_sample_sizes or (training_size,),
+    )
 
 
 def _fit_bnn_validation_probe(config, seed, x_train, y_train, x_val, y_val):
@@ -710,7 +680,7 @@ def _ebu_cache_metadata(spec, data, problem_name, training_size, offline_seed):
     return {
         "protocol": EBU_DR_PROTOCOL_VERSION,
         "configuration_hash": _ebu_configuration_hash(spec, data),
-        "dataset_source": str(_dataset_scalar(data, "dataset_source", "lhs")),
+        "dataset_source": str(_dataset_scalar(data, "dataset_source", DATASET_SOURCE)),
         "subset_indices_hash": _subset_indices_hash(data),
         "problem": str(problem_name),
         "family": str(spec.family),
@@ -738,68 +708,6 @@ def _json_ebu_params(params):
         name: np.asarray(values).tolist()
         for name, values in params.items()
     }
-
-
-def _write_ebu_params_table(output_dir, metadata, params):
-    path = Path(output_dir) / "ebu_dr_params.csv"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fields = (
-        "protocol", "configuration_hash", "dataset_source",
-        "subset_indices_hash", "problem", "family", "training_size",
-        "offline_seed", "n_folds", "objective", "m", "tau2", "c",
-        "slope", "s2max", "signal",
-    )
-    with path.open("a+", newline="", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            handle.seek(0)
-            reader = csv.DictReader(handle)
-            rows = list(reader)
-            existing = {
-                (
-                    row.get("configuration_hash"),
-                    row.get("dataset_source"),
-                    row.get("subset_indices_hash"),
-                    row.get("problem"),
-                    row.get("family"),
-                    int(row.get("training_size") or -1),
-                    int(row.get("offline_seed") or -1),
-                    int(row.get("objective") or -1),
-                )
-                for row in rows
-            }
-            handle.seek(0, os.SEEK_END)
-            writer = csv.DictWriter(handle, fieldnames=fields)
-            if handle.tell() == 0:
-                writer.writeheader()
-            for objective in range(len(params["m"])):
-                key = (
-                    metadata["configuration_hash"],
-                    metadata["dataset_source"],
-                    metadata["subset_indices_hash"],
-                    metadata["problem"],
-                    metadata["family"],
-                    metadata["training_size"],
-                    metadata["offline_seed"],
-                    objective,
-                )
-                if key in existing:
-                    continue
-                row = {name: metadata.get(name, "") for name in fields}
-                row.update({
-                    "objective": objective,
-                    "m": float(params["m"][objective]),
-                    "tau2": float(params["tau2"][objective]),
-                    "c": float(params["c"][objective]),
-                    "slope": float(params["slope"][objective]),
-                    "s2max": float(params["s2max"][objective]),
-                    "signal": bool(params["signal"][objective]),
-                })
-                writer.writerow(row)
-            handle.flush()
-            os.fsync(handle.fileno())
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _cached_ebu_survival(
@@ -904,7 +812,6 @@ def _cached_ebu_survival(
                 )
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
-    _write_ebu_params_table(output_dir, metadata, survival.eb_params)
     if record_oof:
         survival.oof_archive = oof_path
         survival.calibration_seconds = calibration_seconds
@@ -953,25 +860,31 @@ def _survival(
     return Survival_dr(alpha=quantile), 0.0
 
 
-def optimization_initial_population(x_train, population_size, optimization_seed):
-    """Select a deterministic initial population controlled only by opt seed."""
+def offline_initial_population(problem, data, population_size, optimization_seed):
+    """Off-MOO-Bench initial population on the offline rows of ``data``."""
 
-    x_train = np.asarray(x_train, dtype=float)
-    population_size = int(population_size)
-    if x_train.ndim != 2 or len(x_train) == 0:
-        raise ValueError("x_train must be a non-empty 2D array.")
-    rng = np.random.default_rng(int(optimization_seed))
-    if len(x_train) >= population_size:
-        indices = rng.permutation(len(x_train))[:population_size]
-    else:
-        prefix = rng.permutation(len(x_train))
-        indices = np.resize(prefix, population_size)
-    return x_train[indices].copy()
+    from src.official_initialization import official_initial_population
+
+    return official_initial_population(
+        problem,
+        data.get("X_offline", data["X_train"]),
+        data.get("y_offline", data["y_train"]),
+        population_size,
+        optimization_seed,
+    )
 
 
 def _dataset_scalar(data, name, default):
     value = data.get(name, default)
     return np.asarray(value).reshape(-1)[0]
+
+
+def _hv_percentile_fields(detail):
+    """The 75th and 50th percentile hypervolume columns of one run."""
+    values = detail.get("hv_percentiles") or {}
+    return {
+        name: float(values.get(name, np.nan)) for name in ("HVreal_75th", "HVreal_50th")
+    }
 
 
 def _subset_indices_hash(data):
@@ -991,7 +904,7 @@ def _base_row(
     opt_seed,
     training_time,
     data=None,
-    dataset_source="lhs",
+    dataset_source=DATASET_SOURCE,
     n_gen=100,
     pop_size=100,
 ):
@@ -1022,21 +935,12 @@ def _base_row(
             f"offline{lhs_seed}|opt{opt_seed}"
         ),
         "MSEsur_real": np.nan, "HVreal": np.nan,
-        "IGDplus": np.nan,
-        "surrogate_normalization_source": (
-            "selected_offline_subset_N_only"
-            if dataset_source == "official_pool"
-            else "model_fit_subset_only"
-        ),
-        "objective_normalization_source": (
-            "official_training_pool_evaluation_only"
-            if dataset_source == "official_pool"
-            else "current_surrogate_fit_subset"
-        ),
+        "HVreal_75th": np.nan, "HVreal_50th": np.nan,
+        "surrogate_normalization_source": "selected_offline_subset_N_only",
+        "objective_normalization_source": "official_train_test_pool_evaluation_only",
         "objective_min": "", "objective_max": "",
         "hv_reference_point_normalized": "",
-        "igdplus_reference_source": "",
-        "final_output_target": int(pop_size) if dataset_source == "official_pool" else np.nan,
+        "final_output_target": int(pop_size),
         "submitted_solution_count": 0,
         "number_of_feasible_solutions": 0,
         "optimizer_generation_count": np.nan,
@@ -1054,7 +958,7 @@ def _prepare_predictor_group(
     training_size,
     lhs_seed,
     spec,
-    dataset_source="lhs",
+    dataset_source=DATASET_SOURCE,
     subset_cache_root=None,
     all_sample_sizes=None,
 ):
@@ -1087,19 +991,19 @@ def _prepare_predictor_group(
         bnn_steps=(bnn_cv["selected_steps"] if bnn_cv is not None else None),
     )
     training_time += bnn_selection_time
-    mse_pre = None
-    if spec.category == "hidden":
-        from src.experiment import compute_surrogate_test_mse
+    from src.experiment import compute_surrogate_test_mse
 
-        mse_pre = float(compute_surrogate_test_mse(
-            problem, problem_name, pair[0], pair[1], use_surrogate,
-            data["X_test"], data["y_test"], models=pair))
+    # MSEpre: the error of the trained surrogate on the test pool.  The
+    # variants of one surrogate family share the model and this value.
+    # An invalid error (NaN) does not stop the run: see ``error_or_nan``.
+    from src.metrics import error_or_nan
+
+    mse_pre = error_or_nan(lambda: compute_surrogate_test_mse(
+        problem, problem_name, pair[0], pair[1], use_surrogate,
+        data["X_test"], data["y_test"], models=pair), "MSEpre")
     objective_values = data.get("metric_reference_values", data["y_train"])
-    hv, igd_plus, igd_plus_source, obj_min, obj_max = candidate_metric_context(
-        problem_name,
-        problem,
-        objective_values,
-        fallback_reference_values=data.get("igd_reference_values"),
+    hv, obj_min, obj_max = candidate_metric_context(
+        problem_name, problem, objective_values,
     )
     return {
         "data": data,
@@ -1115,8 +1019,6 @@ def _prepare_predictor_group(
         "obj_min": obj_min,
         "obj_max": obj_max,
         "normalized_ref_point": hv.ref_point,
-        "igd_plus": igd_plus,
-        "igd_plus_source": igd_plus_source,
         "bnn_cv": bnn_cv,
     }
 
@@ -1151,13 +1053,14 @@ def _run_prepared_predictor_method(
     opt_seeds,
     n_gen,
     pop_size,
-    dataset_source="lhs",
+    dataset_source=DATASET_SOURCE,
     survival_bundle=None,
     evaluation_timing=None,
 ):
     """Run one survival method against an already-trained final surrogate."""
 
     from src.experiment import run_experiment
+    from src.generation_history import history_generations, history_to_json
 
     data = prepared["data"]
     problem = prepared["problem"]
@@ -1168,8 +1071,6 @@ def _run_prepared_predictor_method(
     obj_min = prepared["obj_min"]
     obj_max = prepared["obj_max"]
     normalized_ref_point = prepared["normalized_ref_point"]
-    igd_plus = prepared["igd_plus"]
-    igd_plus_source = prepared["igd_plus_source"]
     if survival_bundle is None:
         survival, survival_training_time = _survival(
             spec,
@@ -1220,17 +1121,9 @@ def _run_prepared_predictor_method(
             row["MSEpre"] = mse_pre
         started = time.perf_counter()
         try:
-            set_global_seed(
-                int(opt_seed)
-                if dataset_source == "official_pool"
-                else int(lhs_seed) * 1000 + int(opt_seed)
-            )
-            initial_population = (
-                optimization_initial_population(
-                    data.get("X_offline", data["X_train"]), pop_size, opt_seed
-                )
-                if dataset_source == "official_pool"
-                else None
+            set_global_seed(int(opt_seed))
+            initial_population = offline_initial_population(
+                problem, data, pop_size, opt_seed
             )
             results = run_experiment(
                 problem=problem, problem_name=problem_name, n_gen=n_gen, pop_size=pop_size,
@@ -1241,27 +1134,24 @@ def _run_prepared_predictor_method(
                 report_test_mse=mse_pre is not None,
                 plot_seed_objectives=False, models=pair,
                 initial_population=initial_population,
-                final_output_size=(
-                    int(pop_size) if dataset_source == "official_pool" else None
-                ),
-                igd_plus_indicator=igd_plus, igd_plus_source=igd_plus_source,
+                final_output_size=int(pop_size),
                 return_candidate_arrays=True,
+                history_generations=history_generations(n_gen),
                 **({"evaluation_timing": evaluation_timing} if evaluation_timing is not None else {}),
             )
             detail = results["run_details"][0]
             no_feasible = bool(detail.get("no_feasible_solution"))
-            required_metrics = (
-                detail["mse_sur_real"],
-                detail["hv_real"],
-                detail["igd_plus_real"],
+            hv_percentiles = _hv_percentile_fields(detail)
+            # A run succeeds when its hypervolume is valid.  The errors of
+            # the surrogate are judged apart and may be NaN in a success.
+            metrics_finite = all(
+                np.isfinite(float(value))
+                for value in (detail["hv_real"], *hv_percentiles.values())
             )
-            if mse_pre is not None:
-                required_metrics = (mse_pre, *required_metrics)
-            metrics_finite = all(np.isfinite(float(value)) for value in required_metrics)
             failed_reason = (
                 str(detail.get("no_feasible_reason") or "no feasible final solution")
                 if no_feasible
-                else "non-finite required evaluation metric"
+                else "non-finite hypervolume"
             )
             if metrics_finite and not no_feasible:
                 row["candidate_file"] = _save_candidate_archive(
@@ -1270,13 +1160,13 @@ def _run_prepared_predictor_method(
             row.update({
                 "MSEsur_real": float(detail["mse_sur_real"]),
                 "HVreal": float(detail["hv_real"]),
-                "IGDplus": float(detail["igd_plus_real"]),
+                **hv_percentiles,
+                "generation_metrics": history_to_json(detail.get("generation_metrics")),
                 "objective_min": json.dumps(np.asarray(obj_min).tolist()),
                 "objective_max": json.dumps(np.asarray(obj_max).tolist()),
                 "hv_reference_point_normalized": json.dumps(
                     np.asarray(normalized_ref_point).tolist()
                 ),
-                "igdplus_reference_source": igd_plus_source,
                 "final_output_target": detail.get("final_output_target", np.nan),
                 "submitted_solution_count": int(
                     detail.get("submitted_solution_count", 0)
@@ -1349,7 +1239,7 @@ def _run_qr_predictor_family_group_parallel(
     method_opt_seeds,
     n_gen,
     pop_size,
-    dataset_source="lhs",
+    dataset_source=DATASET_SOURCE,
     subset_cache_root=None,
     all_sample_sizes=None,
     append_completed=False,
@@ -1522,7 +1412,7 @@ def _run_predictor_family_group(
     method_opt_seeds,
     n_gen,
     pop_size,
-    dataset_source="lhs",
+    dataset_source=DATASET_SOURCE,
     subset_cache_root=None,
     all_sample_sizes=None,
     append_completed=False,
@@ -1628,7 +1518,7 @@ def _run_predictor_group(
     opt_seeds,
     n_gen,
     pop_size,
-    dataset_source="lhs",
+    dataset_source=DATASET_SOURCE,
     subset_cache_root=None,
     all_sample_sizes=None,
 ):
@@ -1657,7 +1547,7 @@ def _run_baseline_group(
     opt_seeds,
     n_gen=100,
     pop_size=100,
-    dataset_source="lhs",
+    dataset_source=DATASET_SOURCE,
     subset_cache_root=None,
     all_sample_sizes=None,
 ):
@@ -1681,16 +1571,14 @@ def _run_baseline_group(
         problem_name,
         problem,
         objective_values=data.get("metric_reference_values", data["y_train"]),
-        fallback_reference_values=data.get("igd_reference_values"),
     )
-    hv, _, metric_igd_source, metric_obj_min, metric_obj_max = metrics
+    hv, metric_obj_min, metric_obj_max = metrics
     metric_row = {
         "objective_min": json.dumps(np.asarray(metric_obj_min).tolist()),
         "objective_max": json.dumps(np.asarray(metric_obj_max).tolist()),
         "hv_reference_point_normalized": json.dumps(
             np.asarray(hv.ref_point).tolist()
         ),
-        "igdplus_reference_source": metric_igd_source,
     }
     config = {
         "sample_size": int(training_size), "train_seed": int(lhs_seed),
@@ -1700,6 +1588,11 @@ def _run_baseline_group(
         "n_gen": int(n_gen),
         "pop_size": int(pop_size),
     }
+    from src.generation_history import history_generations, history_to_json
+
+    # Generations whose population is scored after the run, as for the
+    # primary methods.
+    config["history_generations"] = history_generations(n_gen)
     if spec.family == "ddmoea_gan":
         config["ddmoea_gan"] = dict(_root_config.get("ddmoea_gan") or {})
     runner = {
@@ -1715,20 +1608,11 @@ def _run_baseline_group(
         population_size=batch.POPULATION_SIZE,
         seed=None,
     ):
-        if dataset_source == "official_pool":
-            if seed is None:
-                raise ValueError(
-                    "official_pool initial populations require optimization seed."
-                )
-            return optimization_initial_population(
-                data.get("X_offline", x_data), population_size, seed
+        if seed is None:
+            raise ValueError(
+                "official_pool initial populations require optimization seed."
             )
-        x_data = np.asarray(x_data, dtype=float)
-        population_size = int(population_size)
-        if len(x_data) >= population_size:
-            return x_data[:population_size].copy()
-        repeats = int(np.ceil(population_size / len(x_data)))
-        return np.tile(x_data, (repeats, 1))[:population_size].copy()
+        return offline_initial_population(problem, data, population_size, seed)
     batch.generate_offline_dataset = lambda *args, **kwargs: (data["X_train"], data["y_train"])
     batch.generate_offline_test_dataset = lambda *args, **kwargs: (data["X_test"], data["y_test"])
     batch.initial_population_from_offline_dataset = paired_initial_population
@@ -1740,7 +1624,14 @@ def _run_baseline_group(
         batch.generate_offline_dataset, batch.generate_offline_test_dataset = original_train, original_test
         batch.initial_population_from_offline_dataset = original_initial
     total = time.perf_counter() - started
-    training_time = max(0.0, total - sum(float(item.get("time", 0.0)) for item in details))
+    # What is neither a search nor the scoring of recorded generations.
+    training_time = max(
+        0.0,
+        total - sum(
+            float(item.get("time", 0.0)) + float(item.get("history_time", 0.0))
+            for item in details
+        ),
+    )
     rows = []
     for detail in details:
         opt_seed = int(detail["seed"])
@@ -1786,27 +1677,22 @@ def _run_baseline_group(
                 ),
             })
         else:
-            required_metrics = (
-                detail.get("offline_test_mse"),
-                detail.get("mse_sur_real"),
-                detail.get("hv_real"),
-                detail.get("igd_plus_real"),
-            )
+            hv_percentiles = _hv_percentile_fields(detail)
+            # As for the primary methods: the hypervolume decides the success.
             metrics_finite = all(
                 value is not None and np.isfinite(float(value))
-                for value in required_metrics
+                for value in (detail.get("hv_real"), *hv_percentiles.values())
             )
             row.update({
-                "MSEpre": float(detail["offline_test_mse"]),
-                "MSEsur_real": float(detail["mse_sur_real"]),
+                "MSEpre": _float_or_nan(detail.get("offline_test_mse")),
+                "MSEsur_real": _float_or_nan(detail.get("mse_sur_real")),
                 "HVreal": float(detail["hv_real"]),
-                "IGDplus": float(detail.get("igd_plus_real", np.nan)),
+                **hv_percentiles,
                 "number_of_feasible_solutions": int(detail["solution_count"]),
                 "runtime_optimization": float(detail["time"]),
+                "generation_metrics": history_to_json(detail.get("generation_metrics")),
                 "status": "success" if metrics_finite else "failed",
-                "error_message": (
-                    "" if metrics_finite else "non-finite required evaluation metric"
-                ),
+                "error_message": "" if metrics_finite else "non-finite hypervolume",
             })
             if metrics_finite and "candidate_arrays" in detail:
                 row["candidate_file"] = _save_candidate_archive(
@@ -1825,7 +1711,7 @@ def run_group(
     opt_seeds: Iterable[int],
     n_gen=100,
     pop_size=100,
-    dataset_source="lhs",
+    dataset_source=DATASET_SOURCE,
     subset_cache_root=None,
     all_sample_sizes=None,
 ):
@@ -1893,7 +1779,7 @@ def run_predictor_family_group(
     method_opt_seeds,
     n_gen=100,
     pop_size=100,
-    dataset_source="lhs",
+    dataset_source=DATASET_SOURCE,
     subset_cache_root=None,
     all_sample_sizes=None,
     optimization_workers=1,
@@ -1979,26 +1865,35 @@ def cleanup_model_storage(model_objects) -> None:
             finalizer()
 
 
+def _float_or_nan(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
 def valid_success(row: dict) -> bool:
+    """A saved run with a valid hypervolume.
+
+    The errors of the surrogate (``MSEpre``, ``MSEsur_real``) are judged
+    apart: a run whose error is NaN keeps its hypervolume, counts for the
+    hypervolume statistics and ranks, and is not run again.
+    """
     if row.get("status") != "success":
         return False
     try:
-        names = ("MSEsur_real", "HVreal", "IGDplus")
-        spec = METHOD_REGISTRY.get(str(row.get("method", "")))
-        if spec is None or spec.category not in PRIMARY_CATEGORIES:
-            names = ("MSEpre", *names)
+        names = ("HVreal", "HVreal_75th", "HVreal_50th")
         return all(np.isfinite(float(row[name])) for name in names)
     except (KeyError, TypeError, ValueError):
         return False
 
 
 def has_required_candidate_archive(output_dir, row):
+    """Every successful run of a registered method saves its final solutions."""
+
     from experiments.result_recording import candidate_archive_exists
 
-    spec = METHOD_REGISTRY.get(row.get("method"))
-    if spec is None:
-        return True
-    if spec.family in BASELINE_FAMILIES and row.get("problem") not in DISCRETE_BENCHMARK_PROBLEMS:
+    if METHOD_REGISTRY.get(row.get("method")) is None:
         return True
     return candidate_archive_exists(output_dir, row)
 
@@ -2007,7 +1902,7 @@ def read_result_rows(output_dir: Path) -> list[dict]:
     rows = []
     output_dir = Path(output_dir)
     paths = sorted(output_dir.glob("exp*_results.csv"))
-    paths += raw_result_paths(output_dir / "csv")
+    paths += raw_result_paths(result_directory(output_dir))
     for path in paths:
         with path.open(newline="", encoding="utf-8") as handle:
             rows.extend(csv.DictReader(handle))
@@ -2049,7 +1944,10 @@ def _is_current_protocol_row(row: dict) -> bool:
     method = str(row.get("method") or "")
     if method not in METHOD_REGISTRY:
         return False
-    source = str(row.get("dataset_source") or "lhs")
+    source = str(row.get("dataset_source") or "").strip().lower()
+    if source != DATASET_SOURCE:
+        # Rows of the removed LHS mode are never current.
+        return False
     return result_protocol_version(row) == current_protocol_version(source, method, row.get("problem"))
 
 
@@ -2068,37 +1966,59 @@ def _drop_superseded_protocol_rows(rows: Iterable[dict]) -> list[dict]:
     ]
 
 
-def _result_csv_path(raw_dir: Path, row: dict) -> Path:
-    """Route primary methods and discrete baselines to cross-problem CSVs."""
+def result_directory(output_dir) -> Path:
+    """The folder that holds one results_<method>.csv per method."""
 
-    problem_index = {name: i + 1 for i, name in enumerate(PROBLEMS)}
+    from experiments.result_recording import result_directory as directory
+
+    return directory(output_dir)
+
+
+def _result_csv_path(raw_dir: Path, row: dict) -> Path:
+    """results_<method>.csv: one file per method, for every problem."""
+
     method = str(row.get("method") or "")
     spec = METHOD_REGISTRY.get(method)
-    if spec is not None and spec.category in PRIMARY_CATEGORIES:
+    if spec is None:
+        name = re.sub(r"[^a-z0-9]+", "_", method.lower()).strip("_") or "unknown"
+    elif spec.family in BASELINE_FAMILIES:
+        from experiments.result_recording import BASELINE_RESULT_NAMES
+
+        name = BASELINE_RESULT_NAMES[method]
+    else:
         optimizer_tag = (
             "" if spec.optimizer_name == "NSGA-II"
             else f"_{spec.optimizer_name.lower().replace('-', '_')}"
         )
-        return Path(raw_dir) / f"results_{spec.family}{optimizer_tag}_{spec.category}.csv"
-    if spec is not None and spec.family in BASELINE_FAMILIES:
-        from experiments.result_recording import baseline_result_path
-
-        return baseline_result_path(Path(raw_dir).parent, method)
-    return Path(raw_dir) / f"exp{problem_index[row['problem']]}_results.csv"
+        category = f"_{spec.category}" if spec.category in PRIMARY_CATEGORIES else ""
+        name = f"{spec.family}{optimizer_tag}{category}"
+    return Path(raw_dir) / f"results_{name}.csv"
 
 
-def raw_result_paths(raw_dir: Path) -> list[Path]:
-    """Find runner CSVs with the current layout last for resume precedence."""
+def _other_runner_result_names() -> set[str]:
+    """Files in results/ that the neural and generative runners and D(best) own."""
+
+    from experiments.result_recording import BASELINE_RESULT_NAMES, D_BEST_RESULT_NAME
+
+    names = {
+        name for method, name in BASELINE_RESULT_NAMES.items()
+        if method not in METHOD_REGISTRY
+    }
+    return {f"results_{name}.csv" for name in (*names, D_BEST_RESULT_NAME)}
+
+
+def raw_result_paths(raw_dir: Path, *, every_runner: bool = False) -> list[Path]:
+    """Result CSVs of this runner, the current layout last for resume precedence.
+
+    All runners share one results folder.  The files of the other runners have
+    their own columns and are left out unless ``every_runner`` asks for them.
+    """
     raw_dir = Path(raw_dir)
     patterns = ("exp*_results.csv", "surrogate_*_results.csv", "*_NSGA-II_results.csv", "results_*.csv")
     paths = [path for pattern in patterns for path in sorted(raw_dir.glob(pattern))]
-    from experiments.result_recording import baseline_result_path
-
-    for method, spec in METHOD_REGISTRY.items():
-        if spec.family in BASELINE_FAMILIES:
-            path = baseline_result_path(raw_dir.parent, method)
-            if path.is_file():
-                paths.append(path)
+    if not every_runner:
+        other = _other_runner_result_names()
+        paths = [path for path in paths if path.name not in other]
     return list(dict.fromkeys(paths))
 
 
@@ -2158,7 +2078,7 @@ def append_rows(output_dir: Path, rows: Iterable[dict], *, replace_paired=False)
     from src.metrics import evaluation_references_are_current
 
     output_dir = Path(output_dir)
-    raw_dir = output_dir / "csv"
+    raw_dir = result_directory(output_dir)
     raw_dir.mkdir(parents=True, exist_ok=True)
     rows_by_path = {}
     for row in rows:
@@ -2172,15 +2092,7 @@ def append_rows(output_dir: Path, rows: Iterable[dict], *, replace_paired=False)
                 reader = csv.DictReader(handle)
                 existing_rows = list(reader)
                 existing_fields = tuple(reader.fieldnames or ())
-            spec = METHOD_REGISTRY.get(pending_rows[0]["method"])
             result_fields = RESULT_FIELDS
-            # Preserve the test-metric column in historical primary files.
-            if (
-                spec is not None and spec.category in PRIMARY_CATEGORIES
-                and "MSEpre" not in existing_fields
-                and all(row.get("MSEpre") in (None, "") for row in pending_rows)
-            ):
-                result_fields = PRIMARY_RESULT_FIELDS
             pending_current_keys = {
                 _logical_result_key(row)
                 for row in pending_rows
@@ -2258,7 +2170,7 @@ def append_rows(output_dir: Path, rows: Iterable[dict], *, replace_paired=False)
 def reconcile_result_csvs(output_dir: Path) -> int:
     """Import legacy results and remove superseded or duplicate successes."""
     output_dir = Path(output_dir)
-    raw_dir = output_dir / "csv"
+    raw_dir = result_directory(output_dir)
     raw_dir.mkdir(parents=True, exist_ok=True)
     legacy_rows = []
     for path in sorted(output_dir.glob("exp*_results.csv")):
@@ -2296,18 +2208,8 @@ def reconcile_result_csvs(output_dir: Path) -> int:
 
 
 def organize_cache_files(output_dir: Path) -> None:
-    """Move NPZ data into place and remove obsolete persistent model caches."""
+    """Remove obsolete persistent model caches."""
     output_dir = Path(output_dir)
-    npz_directory = output_dir / "npz"
-    npz_directory.mkdir(parents=True, exist_ok=True)
-    for source in output_dir.glob("*_train_N*_lhs*.npz"):
-        target = npz_directory / source.name
-        if not target.exists():
-            try:
-                os.replace(source, target)
-            except FileNotFoundError:
-                pass
-
     for directory in (output_dir, output_dir / "pkl"):
         if directory.exists():
             for source in directory.glob("surrogate_*.pkl*"):
@@ -2321,16 +2223,32 @@ def organize_cache_files(output_dir: Path) -> None:
     shutil.rmtree(EXPERIMENTS_DIR / "AutogluonModels", ignore_errors=True)
 
 
+MANIFEST_NAME = "experiment_manifest.json"
+BASELINE_MANIFEST_NAME = "experiment_manifest_baselines.json"
+
+
+def _manifest_path(output_dir, methods) -> Path:
+    """Primary methods and baselines share one folder; each keeps its own run settings."""
+
+    specs = [METHOD_REGISTRY.get(str(method)) for method in methods]
+    baselines = bool(specs) and all(
+        spec is not None and spec.family in BASELINE_FAMILIES for spec in specs
+    )
+    return Path(output_dir) / (BASELINE_MANIFEST_NAME if baselines else MANIFEST_NAME)
+
+
 def write_manifest(output_dir: Path, payload: dict) -> None:
-    path = Path(output_dir) / "experiment_manifest.json"
+    path = _manifest_path(output_dir, payload.get("methods") or ())
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
 
 
-def load_run_method_settings(result_dir):
+def load_run_method_settings(result_dir, methods=()):
     """Read portable method settings, or the config path in an older manifest."""
     result_dir = Path(result_dir)
-    manifest_path = result_dir / "experiment_manifest.json"
+    manifest_path = _manifest_path(result_dir, methods)
+    if not manifest_path.is_file():
+        manifest_path = result_dir / MANIFEST_NAME
     if not manifest_path.is_file():
         return None
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

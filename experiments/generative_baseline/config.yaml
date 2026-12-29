@@ -1,57 +1,25 @@
 # Generative baselines under dual-ranking's paired official-pool protocol.
+#
+# This file holds the settings of the methods only.  The problems, the offline
+# sample sizes, the seeds, the number of submitted designs (pop_size) and the
+# output folders are shared by every method and are written once, in
+# ../config_official_pool.yaml.  Repeating one of them here is an error.
 methods: [PCD, ParetoFlow]
 
-problems:
-  - zdt1
-  - zdt2
-  - zdt3
-  - zdt4
-  - zdt6
-  - omnitest
-  - vlmop1
-  - vlmop2
-  - vlmop3
-  - dtlz1
-  - dtlz2
-  - dtlz3
-  - dtlz4
-  - dtlz5
-  - dtlz6
-  - dtlz7
-  - re21
-  - re22
-  - re23
-  - re24
-  - re25
-  - re31
-  - re32
-  - re33
-  - re34
-  - re35
-  - re36
-  - re37
-  - mo-portfolio
-  # molecule is temporarily excluded from default runs; use
-  # --problems molecule to run it explicitly.
-
-dataset_source: official_pool
-training_sizes: [50, 100, 200, 400, 1000]
-offline_seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-optimization_seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 max_workers: 1
-output_size: 100
 
-# ParetoFlow's proxy architecture reuses the shared DL/MOBO building blocks,
-# while its default trainer follows the upstream ParetoFlow checkpoint protocol.
+# ParetoFlow's proxies are trained by the upstream trainer class.  The keys
+# and values are those of upstream paretoflow_args.py; hidden_size is a
+# constant written in upstream paretoflow_experiments.py.
 proxy:
-  trainer: paretoflow_upstream
-  hidden_sizes: [2048, 2048]
-  epochs: 200
-  batch_size: 128
-  learning_rate: 0.001
-  lr_decay: 0.98
-  validation_fraction: 0.1
-  min_validation_rows: 10
+  hidden_size: [2048, 2048]
+  proxies_epochs: 200
+  proxies_lr: 0.001
+  proxies_lr_decay: 0.98
+  proxies_batch_size: 128
+  # Share of the N rows held out; the checkpoint with the highest validation
+  # PCC is used for sampling.
+  proxies_val_ratio: 0.1
 
 pcd:
   width: 256
@@ -106,29 +74,83 @@ pcd:
     s_tmax: 20.0
     s_noise: 1.005
 
+# ParetoFlow's flow model is trained and sampled by the upstream functions.
+# The fm_* keys and values are those of upstream paretoflow_args.py.
 paretoflow:
-  hidden_size: 512
-  sigma: 0.0
-  probability_path: icfm
-  learning_rate: 0.001
-  train_steps: 10000
-  # Validation cannot stop flow training before this many optimizer steps.
-  min_train_steps: 1000
-  batch_size: 128
+  fm_hidden_size: 512
+  fm_sigma: 0.0
+  fm_prob_path: icfm
+  fm_lr: 0.001
+  # An epoch is as many optimizer steps as upstream makes in one pass over its
+  # dataset of the problem: ceil((official rows - fm_validation_size) /
+  # fm_batch_size), 461 for the 60,000-row datasets.  The offline rows are
+  # passed over repeatedly to fill an epoch.  The validation NLL is computed
+  # after every epoch; training stops when it has not improved for more than
+  # fm_patience epochs, and the checkpoint with the lowest validation NLL is
+  # used for sampling.
+  fm_epochs: 1000
+  fm_patience: 20
+  fm_batch_size: 128
+  # Only sets the steps per epoch above; the rows that validate the flow
+  # model are chosen by validation_fraction.
+  fm_validation_size: 1000
+  fm_sampling_steps: 1000
+  fm_gamma: 2.0
+  fm_threshold: 0.8
+  fm_O: 5
+  fm_K: 0  # 0 selects n_obj + 1, as upstream.
+  fm_gt: 0.1
+  fm_distance_metrics: cosine
+  fm_init_method: d_best
+  fm_adaptive: false
+  # Upstream validates on the last fm_validation_size = 1000 rows of its
+  # dataset.  With 50 to 1,000 offline rows the validation part is this share
+  # of N, taken from the end of the subset.
   validation_fraction: 0.1
-  min_validation_rows: 10
-  validation_interval: 100
-  validation_repeats: 4
-  patience: 20
-  sampling_steps: 1000
-  guidance_scale: 2.0
-  guidance_threshold: 0.8
-  offspring_count: 5
-  neighborhood_size: 0  # 0 selects n_obj + 1, matching the official runner.
-  stochastic_step: 0.1
-  distance: cosine
-  init_method: d_best
-  adaptive: false
-
-output_dir: ../../output/standalone/generative
-subset_cache_dir: ../data_subsets
+  # Start designs of the sampler (fm_init_method: d_best): one offline design
+  # per weight vector, with the score that an offspring has to beat.  The
+  # score of an offspring is a weighted sum of negated proxy predictions.
+  # false: the start design has the largest weighted sum of the negated
+  # standardized objectives, the direction of the scores of the offspring.
+  # This is a correction of the upstream code.
+  # true: as upstream, which takes the largest weighted sum of the
+  # standardized objectives themselves: the worst offline design of a weight
+  # vector, with a score of the opposite sign.
+  keep_upstream_initial_scores: false
+  # Reduction of the sampler's archive to output_size designs.
+  # false: by the proxies' predictions from normalized designs, ranked as
+  # minimized objectives.  This is a correction of the upstream code.
+  # true: as upstream, whose selection gives the proxies denormalized designs
+  # and ranks the negated predictions as if they were minimized.
+  keep_upstream_selection: false
+  # Tasks of categorical designs: MO-NAS, NASBench201Test, Regex and ZINC.
+  # true: the proxies and the flow model take the logits of the designs
+  # (upstream to_logits, one row per design), which is the design of the
+  # upstream scripts.  Their statements read the logits as three-dimensional
+  # and stop on these tasks, so the logits are handed over as they are, and
+  # sampled logits are decoded position by position, as the neural baselines
+  # decode.  This is a correction of the upstream code.
+  # false: the models take the integers of the designs, and a sampled row is
+  # rounded to the nearest design.
+  # The permutation tasks are not discrete tasks upstream; their designs are
+  # real vectors with either value.
+  logits_on_category_tasks: true
+  # Discrete problems only.
+  # true: the sampled rows are decoded before the selection, as upstream's
+  # sampler decodes them.  Upstream removes only rows that agree before the
+  # decoding; here a decoded design that occurs more than once is kept once,
+  # and the proxies rank the decoded designs.  Fewer than output_size designs
+  # are submitted as they are.  This is a correction of the upstream code.
+  # false: output_size rows are selected first and decoded afterwards, so the
+  # submitted designs may repeat.
+  select_after_decoding: true
+  # true: the sampler clips its samples to the bounds of every continuous
+  # task, as upstream does since commit 64773b5 (2026-12-02).
+  # false: as the pinned upstream revision, which clips only if the problem
+  # is a DTLZ or a SyntheticProblem.  Of the default problems that leaves out
+  # MO-Portfolio alone; the RE problems are SyntheticProblems.
+  clip_every_continuous_task: true
+  # MO-Portfolio only.  false: the returned designs are repaired as those of
+  # every method, so that their weights sum to one.
+  # true: as upstream, the returned designs are evaluated without a repair.
+  keep_upstream_final_designs: false

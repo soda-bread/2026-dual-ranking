@@ -50,7 +50,14 @@ def create_new_individuals(design, problem, pop_size=None):
     elif design == "LHSDesign":
         lower_limits = np.asarray(problem.get_variable_lower_bounds())
         upper_limits = np.asarray(problem.get_variable_upper_bounds())
-        individuals = lhs(problem.n_of_variables, samples=pop_size)
+        # pyDOE2 draws from a generator of its own unless it is given one.  The
+        # official code uses pyDOE, which draws from numpy's global stream, so
+        # a seeded run starts from the same designs.
+        individuals = lhs(
+            problem.n_of_variables,
+            samples=pop_size,
+            random_state=np.random.mtrand._rand,
+        )
         # Scaling
         individuals = individuals * (upper_limits - lower_limits) + lower_limits
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -17,12 +18,17 @@ import numpy as np
 from experiments.DL_MOBO_baseline import core
 from experiments.DL_MOBO_baseline import run as runner
 from experiments.DL_MOBO_baseline.run import _publish_result, _run_stage
-from src.metrics import qi_igd_plus_source
+from src.problem_specs import get_nadir_point
+
+
+# Bounds that put the RE34 nadir point at one; its HV reference is 2.2 times that.
+RE34_MAX = get_nadir_point("re34")
+RE34_MIN = RE34_MAX - 1.0
 
 
 def _row(offline_seed, opt_seed, status="success"):
     return {
-        "protocol_version": core.PROTOCOL_VERSION,
+        "protocol_version": core.current_protocol_version("MOBO-Vallina", "re34"),
         "configuration_hash": "unchanged-algorithm",
         "problem": "re34",
         "method": "MOBO-Vallina",
@@ -31,8 +37,9 @@ def _row(offline_seed, opt_seed, status="success"):
         "opt_seed": opt_seed,
         "configured_n_gen": 100,
         "configured_pop_size": 100,
-        "igdplus_reference_source": qi_igd_plus_source("re34"),
-        "hv_reference_point_normalized": "[1.1, 1.1, 1.1]",
+        "objective_min": json.dumps(RE34_MIN.tolist()),
+        "objective_max": json.dumps(RE34_MAX.tolist()),
+        "hv_reference_point_normalized": "[2.2, 2.2, 2.2]",
         "status": status,
     }
 
@@ -146,7 +153,7 @@ class ParentWriterTests(unittest.TestCase):
     def test_cli_resume_skips_saved_seeds_after_partial_group_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            path = root / "results_mobo_vallina.csv"
+            path = root / "results" / "results_mobo_vallina.csv"
             crash_after = 1
 
             def stage_runner(stage, workers, payload_for, record_group):
@@ -157,7 +164,7 @@ class ParentWriterTests(unittest.TestCase):
                         "csv_path": path, "crash_after": crash_after,
                         "configuration_hash": core.method_configuration_hash(
                             task[0], payload["neural_config"],
-                            payload["com_config"], payload["mobo_config"],
+                            payload["trainer_configs"], payload["mobo_config"],
                         ),
                     }
 
@@ -201,23 +208,22 @@ class GroupEmissionTests(unittest.TestCase):
             predictor = SimpleNamespace(baseline_x=x)
             evaluation = {
                 "candidates": x, "surrogate_y": x, "real_y": x,
-                "MSEsur_real": 0.0, "HVreal": 1.0,
-                "IGDplus": 0.0,
-                "objective_min": np.zeros(3), "objective_max": np.ones(3),
-                "normalized_ref": np.full(3, 1.1), "igd_source": qi_igd_plus_source("re34"),
+                "MSEsur_real": 0.0, "HVreal": 1.0, "HVreal_75th": 0.8, "HVreal_50th": 0.6,
+                "objective_min": RE34_MIN, "objective_max": RE34_MAX,
+                "normalized_ref": np.full(3, 2.2),
             }
             kwargs = {
                 "method": "MOBO-Vallina", "problem": "re34", "training_size": 50,
                 "offline_seed": 1, "opt_seeds": (1, 2, 3),
                 "all_training_sizes": (50,), "subset_cache_dir": root / "cache",
                 "output_dir": root, "n_gen": 100, "pop_size": 100,
-                "neural_config": {}, "com_config": {}, "mobo_config": {},
+                "neural_config": {}, "trainer_configs": {}, "mobo_config": {},
                 "device_name": "cpu", "completed": set(),
                 "on_result": lambda row: core.append_row(path, row),
             }
             visited = []
 
-            def optimize(fitted, task, reference, pop_size, seed, config):
+            def optimize(fitted, task, seed, **settings):
                 self.assertIs(fitted, predictor)
                 visited.append(seed)
                 if seed == 2 and visited == [1, 2]:
@@ -258,7 +264,7 @@ class GroupEmissionTests(unittest.TestCase):
                 method="MOBO-Vallina", problem="re34", training_size=50,
                 offline_seed=1, opt_seeds=(1, 2), all_training_sizes=(50,),
                 subset_cache_dir=Path("unused"), output_dir=Path("unused"),
-                n_gen=100, pop_size=100, neural_config={}, com_config={},
+                n_gen=100, pop_size=100, neural_config={}, trainer_configs={},
                 mobo_config={}, device_name="cpu", completed=set(),
                 on_result=emitted.append,
             )

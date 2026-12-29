@@ -16,7 +16,11 @@ from pymoo.util.misc import intersect
 from pymoo.util.nds.non_dominated_sorting import NonDominatedSorting
 from pymoo.util.randomized_argsort import randomized_argsort
 
-from src.metrics import normalize_objectives, normalized_hv_reference_point
+from src.metrics import normalize_objectives
+
+# Reference point of the SMS-EMOA hypervolume selection, in the objective
+# space normalized by the current survival pool.
+_SMS_EMOA_REFERENCE = 1.1
 
 
 def _rank_and_crowd(
@@ -146,11 +150,6 @@ class Survival_dr(Survival):
         )
 
 
-# Compatibility for notebooks and external scripts written before the public
-# method-category name was shortened from ``dual-ranking`` to ``dr``.
-Survival_dual_ranking = Survival_dr
-
-
 class Survival_eb_shrinkage(Survival):
     """Three-regime empirical-Bayes dual-view survival (``ebu_dr``)."""
 
@@ -235,13 +234,6 @@ class Survival_eb_shrinkage(Survival):
         )
 
 
-class Survival_ebu_only_sort(Survival_eb_shrinkage):
-    """Sort on EBU-adjusted objectives while retaining raw F in the population."""
-
-    def _ranking_objectives(self, F, adjusted):
-        return adjusted
-
-
 class Survival_nsga3_ebu(ReferenceDirectionSurvival):
     """Use hybrid ranks and NSGA-III's original-objective reference directions."""
 
@@ -304,7 +296,7 @@ class Survival_sms_emoa(Survival):
                 values[:, varying] = normalize_objectives(
                     raw_front[:, varying], obj_min[varying], obj_max[varying],
                 )
-                ref_point = normalized_hv_reference_point(raw.shape[1])
+                ref_point = np.full(raw.shape[1], _SMS_EMOA_REFERENCE)
                 while len(front) > remaining:
                     # A hybrid front may contain dominated points in the raw space.
                     index = hv_contributions(values, ref=ref_point, ignore_dominated=False).argmin()
@@ -313,21 +305,3 @@ class Survival_sms_emoa(Survival):
             survivors.append(front)
             remaining -= len(front)
         return pop[np.concatenate(survivors)]
-
-
-class Survival_ebu_only(Survival_eb_shrinkage):
-    """Single EBU view; the problem transforms F before mating and survival.
-
-    Raw surrogate predictions remain available as F_sur for reporting.  Never
-    shrink F again here: it already contains the adjusted objectives.
-    """
-
-    def objective_transform(self, F, std):
-        return self.adjusted(F, std)
-
-    def _do(self, problem, pop, *args, random_state=None, n_survive=None, **kwargs):
-        F = pop.get("F").astype(float, copy=False)
-        return _rank_and_crowd(
-            pop, F, F, n_survive, random_state,
-            nds=self.nds, crowding_func=self.crowding_func,
-        )

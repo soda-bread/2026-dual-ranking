@@ -1,8 +1,8 @@
 """Off-MOO-Bench discrete oracles and NSGA-II operators for pymoo 0.6."""
 
+import contextlib
 import importlib.util
 import inspect
-import json
 import os
 import pickle
 import random
@@ -99,16 +99,6 @@ def check_official_discrete_data(problem_names):
         )
 
 
-@lru_cache(maxsize=None)
-def official_training_front_indices(name):
-    folder = DATA_FOLDERS[name]
-    path = offline_moo_root() / "data" / folder / f"{folder}_fronts.json"
-    with path.open(encoding="utf-8") as handle:
-        indices = np.sort(np.asarray(json.load(handle)[0], dtype=np.intp))
-    indices.setflags(write=False)
-    return indices
-
-
 class _LegacyCache:
     """Unused Pareto-front cache saved in the upstream pymoo 0.5 pickle."""
 
@@ -154,6 +144,9 @@ def _load_lambo_oracle(name):
 class DiscreteBenchmarkProblem(Problem):
     """Bridge integer decisions to the unchanged upstream oracle."""
 
+    # Set by ``oracle_judges_bounds`` for the length of one evaluation.
+    oracle_judges_bounds = False
+
     def __init__(self, name, oracle):
         spec = get_problem_spec(name)
         if (oracle.n_var, oracle.n_obj) != (spec.n_var, spec.n_obj):
@@ -175,7 +168,9 @@ class DiscreteBenchmarkProblem(Problem):
 
     def _evaluate(self, x, out, *args, **kwargs):
         x = integer_decisions(x)
-        if np.any(x < self.xl) or np.any(x > self.xu):
+        if (np.any(x < self.xl) or np.any(x > self.xu)) and not (
+            self.oracle_judges_bounds and self.name in NAS_PROBLEMS
+        ):
             raise ValueError(f"Out-of-bounds decisions for {self.name}.")
         if self.name in PERMUTATION_ASSETS:
             if not np.all(np.sort(x, axis=1) == np.arange(self.n_var)):
@@ -221,6 +216,14 @@ class DiscreteBenchmarkProblem(Problem):
         if self.name in PERMUTATION_ASSETS:
             return self.oracle.get_pareto_front()
         return None
+
+    def get_nadir_point(self):
+        """Nadir point the upstream task reports for its HV reference."""
+        if self.name in LAMBO_ORACLE_FILES:
+            # ``self.oracle`` is the LaMBO task inside the upstream wrapper class,
+            # whose ``get_nadir_point`` returns the constant kept in the registry.
+            return np.asarray(get_problem_spec(self.name).nadir_point, dtype=float)
+        return np.asarray(self.oracle.get_nadir_point(), dtype=float).reshape(-1)
 
 
 def _lambo_oracle_path(name):
@@ -309,6 +312,29 @@ def _nasbench201_test_dataset(**kwargs):
         **kwargs,
     )
     return dataset
+
+
+@contextlib.contextmanager
+def oracle_judges_bounds(problem):
+    """Hand architectures outside the bounds to the upstream oracle.
+
+    Upstream's ``to_integers`` returns the values 0 to k - 1 at every
+    position, also where the designs hold the values 1 to k (IN-1K/MOP1 to 3,
+    7 and 8).  Upstream evaluates what it decoded.  Measured on 2026-12-27:
+    the oracle answers such a design with infinite objectives on IN-1K/MOP1 to
+    3, and the experiment scripts drop a row with a non-finite objective; on
+    IN-1K/MOP7 and 8 it returns finite objectives.
+    """
+
+    if not isinstance(problem, DiscreteBenchmarkProblem):
+        yield
+        return
+    previous = problem.oracle_judges_bounds
+    problem.oracle_judges_bounds = True
+    try:
+        yield
+    finally:
+        problem.oracle_judges_bounds = previous
 
 
 def integer_decisions(x):

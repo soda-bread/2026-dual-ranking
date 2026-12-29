@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Off-MOO End2End, MultipleModels, COM, and MOBO baselines."""
+"""Run Off-MOO End2End, MultiHead, MultipleModels, COM, and MOBO baselines."""
 
 from __future__ import annotations
 
@@ -42,6 +42,7 @@ from experiments.DL_MOBO_baseline.core import (  # noqa: E402
     read_success_keys,
     result_key,
     run_group,
+    trainer_configs,
 )
 from src.problem_specs import canonical_problem_name  # noqa: E402
 
@@ -60,6 +61,14 @@ def _resolve_relative(value, config_path: Path) -> Path:
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=HERE / "config.yaml")
+    parser.add_argument(
+        "--shared-config",
+        type=Path,
+        help=(
+            "file with the problems, sample sizes, seeds, budget and output "
+            "folders of every method (default: experiments/config_official_pool.yaml)"
+        ),
+    )
     parser.add_argument("--methods", help="comma-separated baseline names")
     parser.add_argument("--problems", help="comma-separated canonical problem names")
     parser.add_argument("--training-sizes", help="comma-separated offline N values")
@@ -90,7 +99,7 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
 
     config_path = args.config.resolve()
-    config = load_config(config_path)
+    config = load_config(config_path, args.shared_config)
     args.methods = _csv(args.methods) or list(config["methods"])
     args.problems = [
         canonical_problem_name(name) for name in (_csv(args.problems) or config["problems"])
@@ -113,7 +122,13 @@ def parse_args(argv=None):
         else config["optimizer"]["pop_size"]
     )
     if args.epochs is not None:
-        config["neural"]["epochs"] = int(args.epochs)
+        config["neural"]["n_epochs"] = int(args.epochs)
+        for settings in trainer_configs(config).values():
+            settings["n_epochs"] = int(args.epochs)
+        # RoMA trains its model for warmup_epochs and does not read n_epochs.
+        config["roma"]["warmup_epochs"] = min(
+            int(config["roma"]["warmup_epochs"]), int(args.epochs)
+        )
     args.max_workers = int(
         args.max_workers
         if args.max_workers is not None
@@ -327,7 +342,8 @@ def main(argv=None) -> int:
 
     def configuration_hash_for(method):
         return method_configuration_hash(
-            method, config["neural"], config["com"], config["mobo"]
+            method, config["neural"], trainer_configs(config), config["mobo"],
+            config.get("search"),
         )
 
     def pending_seeds(task):
@@ -370,8 +386,9 @@ def main(argv=None) -> int:
             "n_gen": args.n_gen,
             "pop_size": args.pop_size,
             "neural_config": config["neural"],
-            "com_config": config["com"],
+            "trainer_configs": trainer_configs(config),
             "mobo_config": config["mobo"],
+            "search_config": config.get("search"),
             "device_name": args.device,
             "completed": completed,
         }

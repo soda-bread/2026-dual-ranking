@@ -15,7 +15,11 @@ from src.offline_moo_adapter import (
     ensure_offline_moo_on_path,
     load_molecule_oracle_module,
 )
-from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS, canonical_problem_name
+from src.problem_specs import (
+    DISCRETE_BENCHMARK_PROBLEMS,
+    canonical_problem_name,
+    get_nadir_point,
+)
 
 
 OFFICIAL_TASK_NAMES = {
@@ -78,6 +82,17 @@ def load_official_pool(problem_name):
         raise ValueError(f"Official {task_name} training X/Y lengths do not match.")
     if len(arrays["X_test"]) != len(arrays["Y_test"]):
         raise ValueError(f"Official {task_name} test X/Y lengths do not match.")
+    # The HV reference is built from the registered nadir point.  The upstream
+    # task is the authority for it, so a difference must stop the run.
+    upstream_nadir = np.asarray(task.nadir_point, dtype=float).reshape(-1)
+    registered_nadir = get_nadir_point(problem_name)
+    if upstream_nadir.shape != registered_nadir.shape or not np.allclose(
+        upstream_nadir, registered_nadir, rtol=1e-9, atol=0.0
+    ):
+        raise ValueError(
+            f"Nadir point of {task_name} is {upstream_nadir.tolist()} upstream but "
+            f"{registered_nadir.tolist()} in src/problem_specs.py."
+        )
     return task, arrays
 
 
@@ -233,13 +248,11 @@ def load_official_subset(
         "y_train": y_pool[indices].copy(),
         "X_test": pools["X_test"].copy(),
         "y_test": pools["Y_test"].copy(),
-        # Fixed evaluation-only normalization bounds.  Keeping the full pool
-        # here makes HV/IGD+ comparable across N, offline seeds, and methods;
-        # this matrix is never passed to model fitting or optimization.
-        "metric_reference_values": y_pool.copy(),
-        # Evaluation-only fallback for tasks without a true Pareto front.  It
-        # is never passed to model fitting, normalization, or optimization.
-        "igd_reference_values": y_pool.copy(),
+        # Fixed evaluation-only normalization bounds.  Off-MOO-Bench takes its
+        # min-max bounds from the official training and test objectives; using
+        # the same matrix keeps HV comparable across N, offline seeds, and
+        # methods.  It is never passed to model fitting or optimization.
+        "metric_reference_values": np.vstack((y_pool, pools["Y_test"])),
         "offline_indices": np.asarray(indices, dtype=np.int64),
         "offline_seed": np.asarray(int(offline_seed)),
         "model_seed": np.asarray(int(offline_seed)),

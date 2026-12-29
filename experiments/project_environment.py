@@ -10,7 +10,6 @@ import sys
 from pathlib import Path
 from typing import Iterable
 
-from experiments.method_registry import EBU_ONLY_SORT_METHODS
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -124,8 +123,17 @@ METHOD_MODULES = {
     },
     "TabPFN + NSGA-II": {"tabpfn-client": "tabpfn_client"},
     "End2End-Vallina": {"PyTorch": "torch"},
+    "End2End-GradNorm": {"PyTorch": "torch"},
+    "End2End-PcGrad": {"PyTorch": "torch"},
+    "MultiHead-Vallina": {"PyTorch": "torch"},
+    "MultiHead-GradNorm": {"PyTorch": "torch"},
+    "MultiHead-PcGrad": {"PyTorch": "torch"},
     "MultipleModels-Vallina": {"PyTorch": "torch"},
     "MultipleModels-COM": {"PyTorch": "torch"},
+    "MultipleModels-IOM": {"PyTorch": "torch"},
+    "MultipleModels-RoMA": {"PyTorch": "torch"},
+    "MultipleModels-ICT": {"PyTorch": "torch", "higher": "higher"},
+    "MultipleModels-TriMentoring": {"PyTorch": "torch", "higher": "higher"},
     "MOBO-Vallina": {
         "PyTorch": "torch",
         "BoTorch": "botorch",
@@ -134,10 +142,6 @@ METHOD_MODULES = {
     "PCD": {"PyTorch": "torch"},
     "ParetoFlow": {"PyTorch": "torch"},
 }
-METHOD_MODULES.update({
-    method: METHOD_MODULES[method.rsplit(" + ", 1)[0]]
-    for method in EBU_ONLY_SORT_METHODS
-})
 
 
 def project_python(*, require_exists: bool = True) -> Path:

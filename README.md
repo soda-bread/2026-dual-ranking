@@ -7,10 +7,10 @@ optimization (MOO), using the task and metric settings in
 ## Repository Layout
 
 ```text
-experiments/           Original notebooks and shared recording utilities
-external/offline-moo/  Vendored offline-moo benchmark source
-results/               Benchmark result txt/csv files
-src/                   Shared data generation, model, optimization, and metric code
+experiments/           Experiment entries, configurations, baselines, and result summaries
+external/offline-moo/  Off-MOO-Bench source (git submodule)
+output/                Results, final solutions, logs, and summaries of the runs (not tracked)
+src/                   Shared data loading, model, optimization, and metric code
 ```
 
 ## Repository-local environment
@@ -52,8 +52,10 @@ The configured suite contains:
 - RE21-25, RE31-37, and MO-Portfolio. Molecule remains supported but is
   temporarily excluded from default runs and can be selected explicitly.
 
-RE, VLMOP, MO-Portfolio, and Molecule use the implementations in
-`external/offline-moo`; ZDT, DTLZ, and OmniTest use pymoo.
+Every problem uses the implementation in `external/offline-moo`, for every
+method. This includes ZDT, DTLZ, and OmniTest, which used pymoo's classes
+before; the two implementations have the same bounds and their objective
+values differ by rounding only.
 
 The true problem object is built through:
 
@@ -70,31 +72,12 @@ external/offline-moo/off_moo_bench/problem/synthetic_func.py
 
 These functions are explicit engineering-design benchmark formulas in the source code. In the offline optimization protocol, they are treated as black-box oracles: they are used to generate offline samples and to evaluate final solutions, but the optimizer itself uses only surrogate predictions.
 
-### Offline Data Generation
+### Offline Data
 
-The current experiment code does not load the official offline-moo `.npy` datasets for `re21`-`re25`. Instead, it generates offline data at runtime:
-
-```python
-X_train = sampling(problem, sample_size, seed=train_seed).get("X")
-y_train = problem.evaluate(X_train, return_values_of=["F"])
-```
-
-This is implemented in:
-
-```text
-src/data.py
-```
-
-Current default settings are in:
-
-```text
-experiments/config.yaml
-```
-
-The training-size study uses sample sizes `50, 100, 200, 400, 1000`,
-offline-data seeds `1..10`, and optimization seeds `1..10`.
-
-The original offline-moo benchmark registers `RE21-Exact-v0` etc. with precomputed dataset shards such as:
+The two experiment entries take their offline data from the official
+Off-MOO-Bench datasets (`dataset_source: official_pool`, the default). The
+loader calls `off_moo_bench.make(task_name)` and copies the training and test
+pools of the task as they are, for RE21:
 
 ```text
 off_moo_bench/data/re21/re21-x-0.npy
@@ -103,9 +86,26 @@ off_moo_bench/data/re21/re21-test-x-0.npy
 off_moo_bench/data/re21/re21-test-y-0.npy
 ```
 
-The default experiment scripts still use the existing LHS path. The independent
-small-data configuration described below loads these official training and test
-pools without quality/percentile filtering.
+No quality or percentile filter is applied. For each problem and offline seed
+one permutation of the training pool is drawn, and the offline dataset of size
+`N` is its first `N` rows, so the datasets of the five sizes are nested. The
+test pool is used for evaluation only. This is implemented in:
+
+```text
+src/official_pool.py
+```
+
+The settings are in:
+
+```text
+experiments/config_official_pool.yaml
+```
+
+The training-size study uses sample sizes `50, 100, 200, 400, 1000`,
+offline-data seeds `1..10`, and optimization seeds `1..10`.
+
+The official pools are the only data source. Every runner reads this
+configuration by default.
 
 ### True Evaluation
 
@@ -121,35 +121,96 @@ f_real = problem.evaluate(solution, return_values_of=["F"])
 
 Metrics are then computed as:
 
-- `MSE_sur_real`: MSE between `obj` and `f_real`.
-- `HV_real`: hypervolume computed using true objectives.
-- `IGDplus`: IGD+ computed from true objectives.
+- `MSEpre`: MSE of the surrogate on the test pool of the task, recorded for
+  every method that has a surrogate.
+- `MSEsur_real`: MSE between `obj` and `f_real`. Both belong to the same
+  designs: the surrogate predicts at the designs that are evaluated, after the
+  clipping described below. The error is taken over the solutions with a
+  finite prediction.
+- `HVreal`: hypervolume of the true objectives of all returned solutions (the
+  100th percentile of Off-MOO-Bench).
+- `HVreal_75th`, `HVreal_50th`: hypervolume of what is left after the best 25%
+  and the best 50% of the returned solutions are removed.
 
 ### Metric Protocol
 
-For each offline dataset, objective values are min-max normalized with the
-training objectives only:
+The evaluation follows Off-MOO-Bench. Objective values are min-max normalized
+with the bounds of the official training and test objectives of the task, which
+are the same for every N, seed, and method:
 
 ```text
-y_norm = (y - y_train_min) / (y_train_max - y_train_min)
+y_norm = (y - y_min) / (y_max - y_min)
 ```
 
-HV uses a fixed reference of `1.1` per objective in normalized space, as in
-QI-distortion. No clipping is applied to final solutions. The same normalization
-is used for IGD+. The 27 benchmark reference
-sets from QI-distortion are bundled with per-front SHA-256 fingerprints. In
-official-pool mode, VLMOP3 and MO-Portfolio use a fixed non-dominated set from
-the full official training pool across every N, seed, and method. The two
-sources are distinguished in `igdplus_reference_source`. LHS runs without a
-benchmark front use the current offline non-dominated set.
+The HV reference point is the nadir point of the task, normalized in the same
+way and multiplied by 2.2. The nadir point is the one the upstream problem
+returns from `get_nadir_point()`. `src/problem_specs.py` lists the values and
+the data loader checks them against the upstream task. The normalized nadir
+point is not exactly one on every task, so the reference point differs between
+tasks: 2.2 per objective on most of them, about (0.56, 0.59) on VLMOP1.
 
-The reference paper reports HV, not IGD/IGD+, for its benchmark results because
-true Pareto fronts are unavailable for many real tasks. IGD+ here is a
-paper-compatible extension rather than a reproduced paper metric.
+Before the true evaluation, the returned designs of a continuous task are
+clipped to the problem bounds `[xl, xu]`, as `Task.predict` of Off-MOO-Bench
+does since upstream commit `64773b5` (`src.metrics.clip_continuous_designs`;
+the submodule is pinned before that commit). The designs of the discrete tasks
+are evaluated as they are, as upstream does. Objective values are not clipped.
+
+A returned solution is left out of the hypervolume exactly when the upstream
+experiment scripts leave it out (their `visible_masks`): when its design or its
+true objective vector holds a NaN or an infinity. Nothing else removes a
+solution, so the hypervolume does not depend on the predictions of the
+surrogate.
+
+For the 75th and 50th percentile, the best solutions are chosen with the
+NSGA-II selection: whole non-dominated fronts in order, then the largest
+crowding distances in the last front. The number of removed solutions is
+rounded down. The selection is the upstream code itself:
+`src/off_moo_selection.py` holds `get_quantile_solutions` and the functions it
+calls, copied from `utils.py` of lamda-bbo/offline-moo at commit `64773b5`.
+The submodule is pinned before the upstream fix of this selection (`03c0867`),
+so the functions are copied instead of imported. The crowding distance is
+computed in single precision with PyTorch, as upstream does, here always on
+the CPU.
+
+`D(best)` is the reference entry of Off-MOO-Bench: the best solutions that are
+already in the offline data. `experiments/d_best.py` applies the same selection
+to the N offline samples a method is trained on and keeps as many solutions as
+a method returns (`pop_size`). The designs are selected by their stored
+objective values and then evaluated by the objective function of the task, as
+the solutions of every method are; `HVreal` is the hypervolume of those values.
+Off-MOO-Bench computes one hypervolume for D(best) and enters it at the 100th,
+75th and 50th percentile (`process_results.py`), so `HVreal`, `HVreal_75th` and
+`HVreal_50th` of a D(best) row are the same value.
+`run_baselines.py` writes it to `results/results_d_best.csv`, with one row per
+optimization seed so that the summary ranks it next to the methods. D(best) has
+no surrogate, so it has no MSE.
+
+Off-MOO-Bench scores the stored objective values of D(best) instead. On the
+MO-NAS tasks those differ from what the objective function returns for the
+same designs, so a D(best) scored on stored values and a method scored on
+true values would not be measured alike; on the other tasks the two agree.
+The summary therefore ranks D(best) by `HVreal`, the true evaluation. The
+column `HVreal_stored` of a D(best) row keeps the hypervolume of the stored
+values, the number of Off-MOO-Bench; the summary lists its mean and standard
+deviation without ranking it. `number_of_feasible_solutions` is the number
+of designs with finite true objectives. A subset whose designs cannot be
+evaluated is a failed row, which `--resume` runs again.
+
+Every method that searches in generations also records these metrics for the
+populations of generations 1, 10, 20, ..., `n_gen` in the JSON column
+`generation_metrics`: the primary methods, TGPR-MO, DDMOEA-GAN, Prob-RVEA,
+Prob-MOEA/D and the neural baselines. Generation 1 is the initial population.
+The populations are scored after the run, outside the measured runtimes. The
+summary writes their means to `summary/csv/generation_curves.csv` for plotting.
+MOBO-Vallina, PCD, ParetoFlow and D(best) have no such generations and record
+the final solutions only.
+
+Every successful run saves its final solutions (`X`, `F_real` and, where a
+surrogate exists, `F_surrogate`) under `candidates/<method>/`.
 
 ### Uncertainty Protocol
 
-The primary methods are grouped as `normal`, `dr`, `ebu_dr`, and `ebu_only`. DR uses the
+The primary methods are grouped as `normal`, `dr`, and `ebu_dr`. DR uses the
 configured one-sided quantile (0.90 by default). GPR
 predictions use latent function variance only (`include_likelihood=False`), so
 fitted likelihood noise is not counted as epistemic uncertainty. Gaussian q80,
@@ -163,18 +224,9 @@ deterministic five-fold out-of-fold predictions on the selected N rows. Its
 cache key includes the problem, surrogate family, dataset source, N, offline
 seed, selected-row hash, protocol, and EBU-DR configuration, so the
 50/100/200/400/1000 experiments cannot reuse parameters from another dataset
-size or subset. Estimated parameters are also written to
-`ebu_dr_params.csv`.
+size or subset. The cache is `ebu_dr_cache/` in the output directory.
 
-EBU-only is the single-view ablation: it uses the same EBU adjustment and OOF
-parameters as EBU-DR, but optimizes only the adjusted objective vector, without
-concatenating the original surrogate predictions. Non-dominated sorting,
-crowding distance, and mating dominance all use that vector. Reported
-`MSEsur_real` compares the original surrogate predictions with true objectives
-at the returned decisions. HV and IGD+ use true objectives.
-All four categories share one final surrogate per offline-data cell and EBU-DR
-and EBU-only share the calibration cache. Existing categories' protocol keys
-are unchanged; adding EBU-only does not invalidate their completed results.
+The categories share one final surrogate per offline-data cell.
 
 The GPR, QR, and BNN methods train one final surrogate per objective using
 100% of the selected offline dataset. BNN first uses deterministic five-fold
@@ -182,57 +234,78 @@ cross-validation, checking validation posterior-mean MSE every 100 SVI steps,
 and selects the per-objective median of the five best step counts. A separate
 fixed-budget five-fold pass produces the honest out-of-fold predictions used
 by EBU-DR; the final BNN is retrained on all selected rows for the chosen
-number of steps and is shared by normal, DR, EBU-DR, and EBU-only. The independent test
+number of steps and is shared by normal, DR, and EBU-DR. The independent test
 set is used only to report prediction error. AutoGluon QR fits use up to eight
 CPUs and zero GPUs, including the EBU-DR out-of-fold fits. On Linux,
 `--max-workers` is the QR total CPU budget. The primary runner
 uses the visible SLURM/cgroup memory allocation to choose one or two resident
 QR groups conservatively, then assigns up to 40 one-CPU optimization children
 to each group. The final predictors are inherited through copy-on-write, so
-normal, DR, EBU-DR, EBU-only, and their optimization seeds run concurrently without
+normal, DR, EBU-DR, and their optimization seeds run concurrently without
 retraining the QR surrogate. Each outer QR process exits after one offline-data
 cell so native-library memory is fully reclaimed. Manual QR worker flags remain
 available as expert overrides.
 
-An independent Off-MOO-Bench training-pool small-data mode is configured in
-`experiments/config_official_pool.yaml`. It leaves the default LHS mode unchanged,
+The Off-MOO-Bench training-pool small-data setting is configured in
+`experiments/config_official_pool.yaml`. It
 uses nested random prefixes for sample sizes 50/100/200/400/1000, and caches
 the shared subset indices under `experiments/data_subsets/`. Here N is the selected
 offline-dataset cardinality, while the optimizer population size is separately
-fixed at 100. Every surrogate and baseline fits all N selected offline rows in
-unified runs.
-Optimizer initial populations use the complete selected N rows. The default
-official-pool optimization seeds are 1..10, matching the default LHS mode and
-remaining independently controlled from offline/model seeds 1..10. When N=50
-and `pop_size=100`, the seeded initializer samples selected rows with
-replacement while preserving the configured 100-member initial population.
+fixed at 100. The Off-MOO neural baselines split all N selected rows
+into 90% training and 10% validation without pruning.
+Every population-based optimizer starts from the Off-MOO-Bench initial
+population (`src/official_initialization.py`, which follows upstream
+`Solver._get_sampling` with `pop_init_method="nds"`): the selected N rows in
+non-dominated-sorting order, cut to `pop_size`. When N=50 and `pop_size=100`,
+the 50 missing rows are rows of upstream's Latin hypercube function, mapped to
+the problem bounds and seeded by the optimization seed. Those rows are real
+numbers, so a discrete problem is filled with uniformly drawn valid designs
+instead. The neural baselines search the logits of the MO-NAS and sequence
+tasks; they start from the same designs, written as logits. The default
+optimization seeds are 1..10 and are controlled independently of the
+offline/model seeds 1..10.
 
-The official-pool configuration uses a common generation budget across
-NSGA-II, Prob-RVEA, Prob-MOEA/D, TGPR-MO, and DDMOEA-GAN: generation 1 is the
-initial population and the optimizer then executes `n_gen - 1` offspring
-generations. Actual surrogate-evaluation counts are recorded separately because
-Prob-RVEA and TGPR-MO deterministically fill empty APD reference-vector slots to
-keep a live population of 100. Prob-MOEA/D likewise uses exactly 100 reference
-directions and matching neighborhoods. Every official-pool run is checked for
-100 generations, population size 100, and 10,000 surrogate evaluations.
+The official-pool configuration gives every method that searches in generations
+the same number of generations, 100 with the initial population as the first.
+NSGA-II and DDMOEA-GAN keep 100 designs and are checked for 10,000 surrogate
+evaluations. Prob-RVEA, Prob-MOEA/D and TGPR-MO keep at most one design per
+reference vector of their simplex lattice: 100 vectors for two objectives and
+105 for three. Prob-RVEA and TGPR-MO leave a vector without a design empty, as
+their official code does, so they can evaluate and submit fewer designs.
 Versioned result keys prevent resume from reusing results produced
 under an older official-pool termination protocol; configured generation and
 population budgets are included in the same identity.
-The legacy LHS DESDEO termination remains unchanged at 10,000 counted surrogate
-evaluations.
 
 For `RE22`-`RE25`, the second objective in the offline-moo implementation is the sum of constraint violations, not a separate physical performance objective.
 
 ## Running Benchmark Experiments
 
-The benchmark notebooks are in `experiments/`. Edit `experiments/config.yaml`
-to change problem names, seeds, population size, generations, or sample sizes.
+The experiments run from the two entries in `experiments/`. The problems,
+seeds, sample sizes, population size and generations of every method are set
+in one file, `experiments/config_official_pool.yaml`.
+`experiments/DL_MOBO_baseline/config.yaml` and
+`experiments/generative_baseline/config.yaml` hold the settings of the
+Off-MOO and the generative baselines themselves and nothing else; a shared
+setting that one of them repeats is an error. The options `--problems`,
+`--training-sizes`, `--offline-seeds`, `--optimization-seeds`, `--n-gen` and
+`--pop-size` of an entry apply to every method it runs; `--pop-size` is also
+the number of designs that a generative run submits.
 
 The active suite is split into two fixed experiment entries. The primary
-entry runs 16 GPR, QR, and BNN methods: four variants in each of `normal`,
-`dr`, `ebu_dr`, and `ebu_only`.
-The baseline entry runs TGPR-MO, DDMOEA-GAN, Prob-RVEA, Prob-MOEA/D, the four
-Off-MOO DL/MOBO baselines, PCD, and ParetoFlow:
+entry runs six methods by default: `normal` and `dr` with GPR-RBF, GPR-Matern
+and QR. EBU-DR (`ebu_dr`) and every BNN
+method are registered but not part of the default run; select them with
+`--methods`, for example `--methods "GPR-RBF + NSGA-II + EBU-DR"` or
+`--methods "BNN + NSGA-II,BNN + NSGA-II + DR"`.
+The baseline entry runs TGPR-MO, DDMOEA-GAN, Prob-RVEA, Prob-MOEA/D, six
+Off-MOO neural baselines (End2End-Vallina, MultiHead-Vallina,
+MultipleModels-Vallina, MultipleModels-COM, MultipleModels-IOM,
+MultipleModels-RoMA), MOBO-Vallina, PCD, and ParetoFlow. The default
+run also scores D(best). Six more Off-MOO baselines are registered but not
+part of the default run: End2End-GradNorm, End2End-PcGrad, MultiHead-GradNorm,
+MultiHead-PcGrad, MultipleModels-ICT and MultipleModels-TriMentoring; select
+them with `--methods`.
+See the [neural and MOBO protocols](experiments/DL_MOBO_baseline/README.md).
 
 ```bash
 python3 experiments/run_primary_methods.py --list-methods
@@ -241,47 +314,46 @@ python3 experiments/run_baselines.py --list-methods
 .venv/bin/python experiments/run_baselines.py --resume
 ```
 
+Each entry runs all 56 problems by default: the 29 problems listed in
+`experiments/config_official_pool.yaml` and the 27 discrete Off-MOO-Bench
+tasks. Use `--problems` for a subset.
+
 Each fixed entry accepts `--methods` only for a subset of its own group. The
 internal dispatcher rejects requests that mix primary methods and baselines.
-Their default outputs are under `output/primary_methods/` and
-`output/baselines/` at the repository root. Both use the shared official-pool
-subset cache. Pass `--output-dir` to choose a different result directory.
+Both entries write to `output/` at the repository root by default and use the
+shared official-pool subset cache. Pass `--output-dir` to choose a different
+directory. One output directory holds:
+
+```text
+results/results_<method>.csv        one row per run, one file per method
+candidates/<method>/*.npz           final solutions of every successful run
+logs/*.log                          worker logs
+summary/                            tables and figures of the summary script
+ebu_dr_cache/                       EBU-DR calibration cache (when EBU-DR runs)
+experiment_manifest.json            settings of the primary entry
+experiment_manifest_baselines.json  settings of the classical baselines
+```
 
 The dispatcher uses the official-pool protocol by default and routes methods
 to the main, Off-MOO DL/MOBO, or generative runner without duplicating algorithm
 implementations. Use `--methods` to select any comma-separated subset.
 
-Main notebooks include:
-
-```text
-Exp1_GPR_RBF.ipynb
-Exp2_GPR_Matern.ipynb
-Exp3_Autogluon_QR.ipynb
-Exp4_BNN.ipynb
-Exp5_Prob_RVEA_2022.ipynb
-Exp6_Prob_MOEAD_2022.ipynb
-Exp7_TGPR_MO_2023.ipynb
-Exp8_DDMOEA_GAN_2024.ipynb
-```
-
 The XGBoost, Weighted Ensemble, and TabPFN surrogate implementations remain in
 `src/models.py`, but they are hidden experimental code. They are excluded from
 both unified experiment entries and cannot be enabled there with `--methods`.
 
-Run only the main registry's default LHS plan from the repository root:
+Run only the main registry's default plan from the repository root:
 
 ```bash
 python experiments/run_all.py --dry-run
 python experiments/run_all.py --resume
 ```
 
-Use `experiments/config_official_pool.yaml` for the official-pool protocol.
-
 Raw results and worker logs are written under the configured output directory:
 
 ```text
-output/standalone/lhs/csv/exp*_results.csv
-output/standalone/lhs/logs/*.log
+output/results/results_*.csv
+output/logs/*.log
 ```
 
 ## Notes

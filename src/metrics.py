@@ -1,94 +1,90 @@
-"""HV and IGD+ in the shared offline-data normalized objective space."""
+"""Hypervolume evaluation that follows Off-MOO-Bench.
+
+Objectives are min-max normalized with the bounds of the official data, and
+the reference point is the normalized upstream nadir point times 2.2, as in
+``off_moo_bench.evaluation.metrics.hv`` and the upstream experiment scripts.
+Like them, a returned set is scored three times: all of it (100th percentile),
+and what is left after its best 25% and its best 50% are removed.  The rows to
+remove are chosen by the upstream functions in ``src.off_moo_selection``.
+"""
 
 from __future__ import annotations
 
-import hashlib
 import json
-from functools import lru_cache
-from pathlib import Path
+import warnings
 
 import numpy as np
-from moocore import is_nondominated
 from pymoo.indicators.hv import HV
-from pymoo.indicators.igd_plus import IGDPlus
-from pymoo.util.nds.non_dominated_sorting import NonDominatedSorting
 from sklearn.metrics import mean_squared_error
 
-from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS, PROBLEM_SPECS, canonical_problem_name
+from src.problem_specs import PROBLEM_SPECS, canonical_problem_name, get_nadir_point
 
 
-_QI_REFERENCE_PATH = Path(__file__).with_name("reference_fronts") / "qi_benchmark_fronts_v1"
-_POOL_REFERENCE_PROBLEMS = {"vlmop3", "mo-portfolio"}
-_NORMALIZED_HV_REFERENCE = 1.1
-# Verified point-for-point, including multiplicity, against the previous protocol.
-_QI_EQUIVALENT_LEGACY_FRONTS = {
-    "zdt1", "zdt2", "zdt4", "zdt6", "vlmop2",
-    "dtlz1", "dtlz2", "dtlz3", "dtlz4",
-    "re21", "re22", "re23", "re24", "re25", "re36",
-}
+# ``off_moo_bench.evaluation.metrics.hv`` multiplies the normalized nadir
+# point by this factor before it builds the pymoo indicator.
+HV_REFERENCE_SCALE = 2.2
+# Result columns of the 75th and 50th percentile hypervolume, with the share
+# of a returned set that is kept after its best solutions are removed.
+HV_PERCENTILES = {"HVreal_75th": 0.75, "HVreal_50th": 0.50}
+HV_COLUMNS = ("HVreal", *HV_PERCENTILES)
 
 
-@lru_cache(maxsize=1)
-def _qi_reference_manifest():
-    return json.loads(_QI_REFERENCE_PATH.with_suffix(".json").read_text(encoding="utf-8"))["fronts"]
+class _MoleculeHV(HV):
+    """Upstream drops Molecule rows whose normalized objectives are all one."""
+
+    def do(self, F, *args, **kwargs):
+        F = np.asarray(F, dtype=float)
+        return super().do(F[~np.all(F == 1.0, axis=1)], *args, **kwargs)
 
 
-def qi_igd_plus_source(problem_name):
-    reference = _qi_reference_manifest().get(canonical_problem_name(problem_name))
-    return f"qi_benchmark_pf_sha256:{reference['sha256']}" if reference else None
+def hv_reference_point(problem_name, obj_min, obj_max, nadir_point=None):
+    """Return the Off-MOO-Bench reference point in normalized objective space."""
+
+    nadir = (
+        get_nadir_point(problem_name)
+        if nadir_point is None
+        else np.asarray(nadir_point, dtype=float).reshape(-1)
+    )
+    obj_min = np.asarray(obj_min, dtype=float).reshape(-1)
+    obj_max = np.asarray(obj_max, dtype=float).reshape(-1)
+    if not (nadir.shape == obj_min.shape == obj_max.shape):
+        raise ValueError(
+            f"Nadir point and objective bounds of '{problem_name}' must have the "
+            f"same length; got {nadir.shape}, {obj_min.shape} and {obj_max.shape}."
+        )
+    return HV_REFERENCE_SCALE * normalize_objectives(nadir[None], obj_min, obj_max)[0]
 
 
-def igd_plus_reference_is_current(problem_name, recorded_source):
-    """Check whether a saved IGD+ uses the current or an equivalent legacy front."""
+def hv_reference_is_current(problem_name, recorded_reference, objective_min, objective_max):
+    """Check that a saved HV used the Off-MOO-Bench reference for its bounds."""
 
     name = canonical_problem_name(problem_name)
-    if name in _POOL_REFERENCE_PROBLEMS:
-        return recorded_source in {
-            "official_training_pool_non_dominated_front", "offline_non_dominated_front",
-        }
-    expected = qi_igd_plus_source(name)
-    return (
-        expected is None
-        or recorded_source == expected
-        or (name in _QI_EQUIVALENT_LEGACY_FRONTS and recorded_source == "problem_pareto_front")
-    )
-
-
-def normalized_hv_reference_point(n_obj):
-    return np.full(n_obj, _NORMALIZED_HV_REFERENCE)
-
-
-def hv_reference_is_current(problem_name, recorded_reference):
-    """Check whether a saved result used the current normalized HV reference."""
-    spec = PROBLEM_SPECS.get(canonical_problem_name(problem_name))
+    spec = PROBLEM_SPECS.get(name)
     if spec is None:
         return False
     try:
-        point = np.asarray(json.loads(recorded_reference), dtype=float)
+        point, lower, upper = (
+            np.asarray(json.loads(value), dtype=float)
+            for value in (recorded_reference, objective_min, objective_max)
+        )
     except (TypeError, ValueError):
         return False
-    return np.array_equal(point, normalized_hv_reference_point(spec.n_obj))
+    shape = (spec.n_obj,)
+    if point.shape != shape or lower.shape != shape or upper.shape != shape:
+        return False
+    if not (np.isfinite([point, lower, upper]).all() and np.all(upper > lower)):
+        return False
+    expected = hv_reference_point(name, lower, upper)
+    return bool(np.allclose(point, expected, rtol=1e-9, atol=1e-12))
 
 
 def evaluation_references_are_current(row):
-    problem = row["problem"]
-    return hv_reference_is_current(problem, row.get("hv_reference_point_normalized")) and (
-        igd_plus_reference_is_current(problem, row.get("igdplus_reference_source"))
+    return hv_reference_is_current(
+        row["problem"],
+        row.get("hv_reference_point_normalized"),
+        row.get("objective_min"),
+        row.get("objective_max"),
     )
-
-
-@lru_cache(maxsize=None)
-def _load_qi_reference(name):
-    metadata = _qi_reference_manifest()[name]
-    with np.load(_QI_REFERENCE_PATH.with_suffix(".npz"), allow_pickle=False) as archive:
-        front = np.ascontiguousarray(archive[name], dtype="<f8")
-    if (
-        front.shape != (metadata["rows"], metadata["objectives"])
-        or hashlib.sha256(front.tobytes()).hexdigest() != metadata["sha256"]
-    ):
-        raise ValueError(f"IGD+ reference checksum or shape mismatch for '{name}'.")
-    front.setflags(write=False)
-    return front
 
 
 def _finite_objective_rows(objective_values):
@@ -125,9 +121,10 @@ def _problem_point(problem, method_name):
 def get_problem_y_bounds(problem_name, problem=None, objective_values=None, n_var=None):
     """Return the min-max bounds used for metric normalization.
 
-    Offline-data bounds are authoritative, matching the paper's normalization
-    protocol. Problem ideal/nadir points are only a fallback for callers that
-    do not provide the offline objective matrix.
+    The bounds of the supplied objective matrix are authoritative.  Official
+    pool runs pass the official training and test objectives, the data that
+    Off-MOO-Bench uses for its min-max normalization.  Problem ideal/nadir
+    points are only a fallback for callers that do not provide a matrix.
     """
 
     obj_min, obj_max = _objective_bounds_from_values(objective_values)
@@ -163,129 +160,51 @@ def normalize_objectives(values, obj_min, obj_max):
 
 
 def mse_or_nan(y_true, y_pred):
-    """Compute raw-space MSE on complete paired objectives, as in QI-distortion."""
+    """Compute raw-space MSE on complete paired objectives, as in QI-distortion.
+
+    The value is NaN, an invalid error, when an objective or a prediction is
+    not a finite number or when the mean is too large for a float.
+    """
     y_true = np.asarray(y_true, dtype=float)
     y_pred = np.asarray(y_pred, dtype=float)
     if y_true.size == 0 or y_pred.size == 0:
         return float("nan")
     if y_true.shape != y_pred.shape:
         raise ValueError(f"MSE arrays must have the same shape: {y_true.shape} and {y_pred.shape}.")
-    value = float(mean_squared_error(y_true, y_pred))
+    if not (np.isfinite(y_true).all() and np.isfinite(y_pred).all()):
+        return float("nan")
+    with np.errstate(over="ignore"):
+        value = float(mean_squared_error(y_true, y_pred))
+    return value if np.isfinite(value) else float("nan")
+
+
+def error_or_nan(compute, name):
+    """Value of an error measure of the surrogate, NaN when it has none.
+
+    The hypervolume is computed from true objective values alone, so its
+    validity and the validity of an error are judged apart.  A surrogate that
+    cannot predict, or whose predictions are not finite numbers, makes its
+    error invalid and nothing else: the cause is reported as a warning and
+    the run goes on to its hypervolume.
+    """
+    try:
+        value = float(compute())
+    except Exception as error:
+        warnings.warn(
+            f"{name} is not available ({type(error).__name__}: {error}).",
+            RuntimeWarning, stacklevel=2,
+        )
+        return float("nan")
     if not np.isfinite(value):
-        raise ValueError("MSE must be finite.")
+        warnings.warn(f"{name} is not a finite number.", RuntimeWarning, stacklevel=2)
+        return float("nan")
     return value
 
 
-def _simplex_reference_directions(n_obj, n_partitions=24):
-    """Create deterministic simplex-lattice directions without extra state."""
-
-    if n_obj == 2:
-        first = np.arange(n_partitions + 1, dtype=float)
-        return np.column_stack([first, n_partitions - first]) / n_partitions
-    if n_obj == 3:
-        directions = [
-            (i, j, n_partitions - i - j)
-            for i in range(n_partitions + 1)
-            for j in range(n_partitions + 1 - i)
-        ]
-        return np.asarray(directions, dtype=float) / n_partitions
-    return None
-
-
-def _call_pareto_front(method, n_obj):
-    """Handle both zero-argument and ref-dir based pymoo PF APIs."""
-
-    try:
-        front = method()
-        if front is not None:
-            return front
-    except (NotImplementedError, TypeError, ValueError, FileNotFoundError):
-        pass
-
-    ref_dirs = _simplex_reference_directions(n_obj)
-    if ref_dirs is None:
-        return None
-    for args, kwargs in (
-        ((ref_dirs,), {}),
-        ((), {"ref_dirs": ref_dirs}),
-        ((), {"n_pareto_points": len(ref_dirs)}),
-    ):
-        try:
-            return method(*args, **kwargs)
-        except (NotImplementedError, TypeError, ValueError, FileNotFoundError):
-            continue
-    return None
-
-
-def _problem_reference_front(problem):
-    for method_name in ("pareto_front", "get_pareto_front"):
-        method = getattr(problem, method_name, None)
-        if method is None or not callable(method):
-            continue
-        front = _call_pareto_front(method, int(getattr(problem, "n_obj", 0)))
-        front = _finite_objective_rows(front)
-        if front is not None:
-            return front, "problem_pareto_front"
-    return None, None
-
-
-def get_reference_front(
-    problem, objective_values, fallback_reference_values=None, *, problem_name=None
+def get_metrics(
+    problem_name, problem, n_var=None, n_obj=None, objective_values=None, nadir_point=None,
 ):
-    """Use the QI front when available and an offline ND front otherwise.
-
-    Official-pool experiments use the full training pool for the VLMOP3 and
-    MO-Portfolio reference sets, shared across methods, seeds, and sample sizes.
-    """
-
-    expected_n_obj = int(getattr(problem, "n_obj", 0))
-    if problem_name is None:
-        problem_name = getattr(problem, "name", None)
-        if callable(problem_name):
-            problem_name = problem_name()
-    name = canonical_problem_name(problem_name)
-    if name in DISCRETE_BENCHMARK_PROBLEMS and fallback_reference_values is not None:
-        from src.discrete_benchmark import official_training_front_indices
-
-        indices = official_training_front_indices(name)
-        front = np.asarray(fallback_reference_values, dtype=float)[indices]
-        return front, "official_training_pool_non_dominated_front"
-    source = qi_igd_plus_source(name)
-    if source is not None:
-        front = _load_qi_reference(name)
-        if front.shape[1] != expected_n_obj:
-            raise ValueError(f"QI IGD+ front for '{name}' requires {front.shape[1]} objectives.")
-        return front, source
-
-    if name not in _POOL_REFERENCE_PROBLEMS:
-        front, source = _problem_reference_front(problem)
-        if front is not None and front.shape[1] == expected_n_obj:
-            return front, source
-
-    values = _finite_objective_rows(
-        fallback_reference_values
-        if fallback_reference_values is not None
-        else objective_values
-    )
-    if values is None:
-        raise ValueError("IGD+ requires a problem Pareto front or offline objectives.")
-    if name in _POOL_REFERENCE_PROBLEMS:
-        # These two- and three-objective pools only need the first front.
-        # Keep repeated points because their multiplicity contributes to IGD+.
-        front = values[is_nondominated(values, keep_weakly=True)]
-    else:
-        indices = NonDominatedSorting().do(values, only_non_dominated_front=True)
-        front = values[np.asarray(indices, dtype=int)]
-    source = (
-        "official_training_pool_non_dominated_front"
-        if fallback_reference_values is not None
-        else "offline_non_dominated_front"
-    )
-    return front, source
-
-
-def get_metrics(problem_name, problem, n_var=None, n_obj=None, objective_values=None):
-    """Construct HV with the same fixed normalized reference as QI-distortion."""
+    """Construct the Off-MOO-Bench hypervolume for one problem."""
 
     obj_min, obj_max = get_problem_y_bounds(
         problem_name,
@@ -293,93 +212,197 @@ def get_metrics(problem_name, problem, n_var=None, n_obj=None, objective_values=
         objective_values=objective_values,
         n_var=n_var,
     )
-    ref_point = normalized_hv_reference_point(len(obj_min))
-    hv = HV(ref_point=ref_point)
-    return hv, obj_min, obj_max, ref_point
+    ref_point = hv_reference_point(problem_name, obj_min, obj_max, nadir_point)
+    indicator = _MoleculeHV if canonical_problem_name(problem_name) == "molecule" else HV
+    return indicator(ref_point=ref_point), obj_min, obj_max, ref_point
 
 
-def get_igd_plus(
-    problem,
-    obj_min,
-    obj_max,
-    objective_values,
-    fallback_reference_values=None,
-    *,
-    problem_name=None,
-):
-    """Construct IGD+ in the same normalized objective space as HV."""
-
-    reference_front, source = get_reference_front(
-        problem,
-        objective_values,
-        fallback_reference_values=fallback_reference_values,
-        problem_name=problem_name,
+def candidate_metric_context(problem_name, problem, objective_values=None, *, nadir_point=None):
+    hv, obj_min, obj_max, _ = get_metrics(
+        problem_name, problem, objective_values=objective_values, nadir_point=nadir_point,
     )
-    normalized_front = normalize_objectives(reference_front, obj_min, obj_max)
-    return IGDPlus(normalized_front), source
+    return hv, obj_min, obj_max
 
 
-def candidate_metric_context(problem_name, problem, objective_values=None, fallback_reference_values=None):
-    hv, obj_min, obj_max, _ = get_metrics(problem_name, problem, objective_values=objective_values)
-    igd_plus, source = get_igd_plus(
-        problem, obj_min, obj_max, objective_values,
-        fallback_reference_values=fallback_reference_values, problem_name=problem_name,
-    )
-    return hv, igd_plus, source, obj_min, obj_max
-
-
-def score_objectives(values, hv, igd_plus, obj_min, obj_max):
-    """Score true objective vectors using the shared evaluation bounds."""
+def score_objectives(values, hv, obj_min, obj_max):
+    """Hypervolume of true objective vectors under the shared evaluation bounds."""
     if not len(values):
-        return np.nan, np.nan
-    normalized = normalize_objectives(values, obj_min, obj_max)
-    igd = float(igd_plus.do(normalized)) if igd_plus is not None else np.nan
-    return float(hv.do(normalized)), igd
+        return np.nan
+    return float(hv.do(normalize_objectives(values, obj_min, obj_max)))
 
 
-def evaluate_final_candidates(problem, candidates, metrics, *, surrogate_y=None, real_y=None):
-    """Evaluate a live run or score the already evaluated objectives of an archive."""
-    hv, igd_plus, source, obj_min, obj_max = metrics
+def best_solution_indices(objective_values, count):
+    """Rows of the best ``count`` solutions, as Off-MOO-Bench selects them.
+
+    The upstream function takes fronts in non-dominated order, then the least
+    crowded members of the last front, where repeated objective vectors count
+    as fully crowded.  Off-MOO-Bench uses this selection on the training data
+    for D(best), the reference it reports next to the methods, and on a
+    returned set to remove its best solutions before the 75th and 50th
+    percentile hypervolume.  Rows come back in the upstream order.
+    """
+
+    from src.off_moo_selection import get_N_nondominated_index
+
+    values = np.asarray(objective_values)
+    if values.ndim != 2 or not len(values) or not np.isfinite(values).all():
+        raise ValueError("Selection needs a nonempty finite 2D objective matrix.")
+    count = int(count)
+    if count < 1:
+        raise ValueError("Selection must keep at least one solution.")
+    return np.asarray(get_N_nondominated_index(values, count), dtype=np.intp)
+
+
+def percentile_solutions(objective_values, quantile):
+    """Objective vectors left after the best ``1 - quantile`` share is removed.
+
+    This is ``get_quantile_solutions`` of the Off-MOO-Bench experiment scripts.
+    """
+
+    from src.off_moo_selection import get_quantile_solutions
+
+    if not 0.0 < quantile < 1.0:
+        raise ValueError("The kept share must lie strictly between zero and one.")
+    return get_quantile_solutions(np.asarray(objective_values), quantile)
+
+
+def score_percentiles(values, hv, obj_min, obj_max):
+    """The 75th and 50th percentile hypervolume of true objective vectors."""
+    return {
+        name: score_objectives(percentile_solutions(values, quantile), hv, obj_min, obj_max)
+        for name, quantile in HV_PERCENTILES.items()
+    }
+
+
+def clip_continuous_designs(problem, designs):
+    """Designs of a continuous task inside the problem bounds.
+
+    ``Task.predict`` of Off-MOO-Bench (upstream commit 64773b5, 2026-12-01)
+    clamps the designs of a continuous task into ``[xl, xu]`` before it
+    queries the true objective function.  This is its ``_clip_continuous_x``.
+    The designs of a discrete task are passed on as they are.
+    """
+
+    from src.problem_specs import DISCRETE_BENCHMARK_PROBLEMS
+
+    lower, upper = getattr(problem, "xl", None), getattr(problem, "xu", None)
+    if getattr(problem, "name", None) in DISCRETE_BENCHMARK_PROBLEMS or lower is None or upper is None:
+        return designs
+    return np.clip(designs, np.minimum(lower, upper), np.maximum(lower, upper))
+
+
+def evaluate_final_candidates(
+    problem, candidates, metrics, *, surrogate_y=None, surrogate_predict=None, real_y=None,
+):
+    """Evaluate a live run or score the already evaluated objectives of an archive.
+
+    A live run is evaluated as Off-MOO-Bench evaluates a returned set:
+    continuous designs are clamped to the problem bounds first, and the
+    clamped designs are the candidates that this function returns.
+
+    A solution is left out of the hypervolume exactly when the upstream
+    experiment scripts leave it out (their ``visible_masks``): when its design
+    or its true objective vector holds a NaN or an infinity.  Nothing else
+    removes a solution, so the hypervolume does not depend on the surrogate.
+
+    ``MSEsur_real`` compares the surrogate with the truth at the same designs.
+    ``surrogate_predict`` is a function of a design matrix; it is called on the
+    designs that were evaluated, the clamped ones.  ``surrogate_y`` holds
+    predictions made beforehand, one row per design as it was passed in.  Such
+    a row was predicted at another point when the clamp moved its design, so
+    it is set to NaN.  The error is the mean over the kept solutions with a
+    finite prediction, and NaN when there is none.
+
+    The error is judged apart from the hypervolume.  Predictions that are
+    missing, of the wrong shape or not finite, and a predictor that raises,
+    give a NaN error with a warning; the hypervolume is returned as it is.
+    """
+    hv, obj_min, obj_max = metrics
+    if surrogate_y is not None and surrogate_predict is not None:
+        raise ValueError("Pass surrogate_y or surrogate_predict, not both.")
+    finite_designs = None
     if candidates is not None or real_y is None:
         candidates = np.asarray(candidates, dtype=float)
         if candidates.ndim != 2 or candidates.shape[1] != int(problem.n_var) or not len(candidates):
             raise ValueError("Final candidates must be a nonempty decision matrix.")
+        # Upstream drops the rows with a non-finite design as it returned them.
+        finite_designs = np.isfinite(candidates).all(axis=1)
+    elif surrogate_predict is not None:
+        raise ValueError("surrogate_predict needs the designs to predict at.")
 
-    feasible = None
+    moved = None
     if real_y is None:
         from src.offline_moo_adapter import evaluate_offline_moo_objectives_and_feasibility
 
-        real_y, feasible = evaluate_offline_moo_objectives_and_feasibility(problem, candidates)
+        submitted = candidates
+        candidates = clip_continuous_designs(problem, candidates)
+        if candidates is not submitted:
+            moved = np.any(candidates != submitted, axis=1)
+        # Upstream has no feasibility filter.  Its ``hv`` drops the Molecule
+        # rows whose normalized objectives are all one, as ``_MoleculeHV`` does.
+        real_y, _ = evaluate_offline_moo_objectives_and_feasibility(problem, candidates)
     real_y = np.atleast_2d(real_y)
     count = len(real_y) if candidates is None else len(candidates)
     expected_shape = (count, len(obj_min))
     if real_y.shape != expected_shape:
         raise ValueError(f"Expected real objectives of shape {expected_shape}, got {real_y.shape}.")
-    valid = np.isfinite(real_y).all(axis=1)
-    if candidates is not None:
-        valid &= np.isfinite(candidates).all(axis=1)
     if surrogate_y is not None:
-        surrogate_y = np.atleast_2d(np.asarray(surrogate_y, dtype=float))
-        if surrogate_y.shape != expected_shape:
-            raise ValueError(f"Expected surrogate objectives of shape {expected_shape}, got {surrogate_y.shape}.")
-        valid &= np.isfinite(surrogate_y).all(axis=1)
-    if feasible is not None:
-        feasible = np.asarray(feasible, dtype=bool).reshape(-1)
-        if len(feasible) != count:
-            raise ValueError("Feasibility flags must match the number of candidates.")
-        valid &= feasible
+        surrogate_y = _prediction_matrix(surrogate_y, expected_shape)
+        if moved is not None:
+            surrogate_y[moved] = np.nan
+
+    valid = np.isfinite(real_y).all(axis=1)
+    if finite_designs is not None:
+        valid &= finite_designs
     if candidates is not None:
         candidates = candidates[valid]
     real_y = real_y[valid]
-    hv_real, igd_real = score_objectives(real_y, hv, igd_plus, obj_min, obj_max)
-    mse = np.nan
     if surrogate_y is not None:
         surrogate_y = surrogate_y[valid]
-        mse = mse_or_nan(real_y, surrogate_y)
+    elif surrogate_predict is not None and len(candidates):
+        try:
+            predicted = surrogate_predict(candidates)
+        except Exception as error:
+            warnings.warn(
+                "The surrogate could not predict at the final designs "
+                f"({type(error).__name__}: {error}); MSEsur_real is not available.",
+                RuntimeWarning,
+            )
+            predicted = np.full(real_y.shape, np.nan)
+        surrogate_y = _prediction_matrix(predicted, real_y.shape)
+    hv_real = score_objectives(real_y, hv, obj_min, obj_max)
     return {
         "candidates": candidates, "real_y": real_y, "surrogate_y": surrogate_y,
-        "MSEsur_real": mse, "HVreal": hv_real,
-        "IGDplus": igd_real,
+        "MSEsur_real": _paired_mse(real_y, surrogate_y), "HVreal": hv_real,
+        **score_percentiles(real_y, hv, obj_min, obj_max),
         "objective_min": obj_min, "objective_max": obj_max,
-        "normalized_ref": hv.ref_point, "igd_source": source,
+        "normalized_ref": hv.ref_point,
     }
+
+
+def _prediction_matrix(values, shape):
+    """Predictions as a float matrix of ``shape``, all NaN when they do not fit."""
+
+    try:
+        values = np.atleast_2d(np.array(values, dtype=float))
+    except (TypeError, ValueError):
+        values = np.empty((0, 0))
+    if values.shape != tuple(shape):
+        warnings.warn(
+            f"Expected surrogate objectives of shape {tuple(shape)}, got {values.shape}; "
+            "MSEsur_real is not available.",
+            RuntimeWarning,
+        )
+        return np.full(shape, np.nan)
+    return values
+
+
+def _paired_mse(real_y, surrogate_y):
+    """Raw-space MSE over the solutions with a finite prediction, else NaN."""
+
+    if surrogate_y is None:
+        return np.nan
+    paired = np.isfinite(surrogate_y).all(axis=1)
+    if not paired.any():
+        return np.nan
+    return mse_or_nan(real_y[paired], surrogate_y[paired])

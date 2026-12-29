@@ -1,89 +1,300 @@
 # Off-MOO deep-learning baselines under the repository's official-pool protocol.
+#
+# This file holds the settings of the methods only.  The problems, the offline
+# sample sizes, the seeds, the search budget (n_gen and pop_size) and the
+# output folders are shared by every method and are written once, in
+# ../config_official_pool.yaml.  Repeating one of them here is an error.
 methods:
   - End2End-Vallina
+  - MultiHead-Vallina
   - MultipleModels-Vallina
   - MultipleModels-COM
+  - MultipleModels-IOM
+  - MultipleModels-RoMA
   - MOBO-Vallina
+  # Left out of the default run (see README.md) and selected with --methods:
+  # End2End-GradNorm, End2End-PcGrad, MultiHead-GradNorm, MultiHead-PcGrad,
+  # MultipleModels-ICT and MultipleModels-TriMentoring.
 
-problems:
-  - zdt1
-  - zdt2
-  - zdt3
-  - zdt4
-  - zdt6
-  - omnitest
-  - vlmop1
-  - vlmop2
-  - vlmop3
-  - dtlz1
-  - dtlz2
-  - dtlz3
-  - dtlz4
-  - dtlz5
-  - dtlz6
-  - dtlz7
-  - re21
-  - re22
-  - re23
-  - re24
-  - re25
-  - re31
-  - re32
-  - re33
-  - re34
-  - re35
-  - re36
-  - re37
-  - mo-portfolio
-  # molecule is temporarily excluded from default runs; use
-  # --problems molecule to run it explicitly.
-
-dataset_source: official_pool
-training_sizes: [50, 100, 200, 400, 1000]
-offline_seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-optimization_seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 max_workers: 1
 
-optimizer:
-  # Shared comparison budget: 100 submitted solutions and 10,000 surrogate
-  # evaluations, matching the primary and generative experiment groups.
-  # When N < pop_size, the adapter keeps all NDS-ordered offline rows and fills
-  # the shortage with bounded LHS samples.
-  n_gen: 100
-  pop_size: 100
+# NSGA-II search of the DNN baselines.  Its budget is the shared n_gen and
+# pop_size.  NSGA-II eliminates duplicates as upstream does, so a run can use
+# fewer evaluations than n_gen * pop_size.  When fewer than pop_size rows are
+# available, the NDS-ordered rows are filled up with upstream's lhs samples.
+# As upstream, continuous designs and the logits of the MO-NAS and sequence
+# tasks are searched in [0, 1]; permutations are searched as they are.
+# Every method may use the N offline
+# rows and the definition of the problem, and returns designs under one rule;
+# the defaults below keep to that and correct two upstream defects (decoding
+# and model inputs).  Each `true` selects the upstream behaviour.  The four
+# switches are part of the configuration of every DNN baseline on every problem.
+search:
+  # false: [0, 1] is the box of the official problem (xl and xu; for logits,
+  # the logits of the designs inside xl and xu), as every other method searches.
+  # true: as upstream, [0, 1] is the min-max envelope of the official training
+  # and test pools, and a short initial population of a logits task is filled
+  # with upstream's lhs rows instead of the designs of the other methods.
+  keep_upstream_dataset_bounds: false
+  # false: searched logits are decoded position by position, so the design
+  # that is evaluated is the one whose logits the search scored.
+  # true: upstream's to_integers.  It reads k - 1 columns per position while
+  # to_logits writes k, so it decodes columns of other positions (on C-10/MOP1
+  # no design of the official pool survives to_logits followed by to_integers).
+  keep_upstream_to_integers: false
+  # Permutation tasks.  false: the model receives the permutation, the input
+  # it was trained on.
+  # true: as upstream, whose surrogate problem passes a searched permutation
+  # through denormalize_x (min-max) and normalize_x (z-score) before the
+  # model.  The min-max range is that of the official training and test
+  # pools, which is design information outside the N offline rows.
+  keep_upstream_permutation_inputs: false
+  # false: the returned designs follow the rule of every method.  A decoded
+  # value outside the bounds is moved to the nearest allowed value, and the
+  # designs of MO-Portfolio are repaired, so that their weights sum to one.
+  # true: as upstream, the searched designs are evaluated as they are after
+  # denormalize_x and to_integers.  A value that upstream's to_integers
+  # decoded outside the bounds goes to the oracle (IN-1K/MOP1 to 3 answer
+  # with infinite objectives, and such a row is dropped; IN-1K/MOP7 and 8
+  # return finite objectives), and MO-Portfolio is not repaired again.
+  keep_upstream_final_designs: false
 
+# End2End, MultiHead and MultipleModels share the official Vallina settings.
+# MultiHeadModel takes one width and uses it for both shared layers.
+# The first hidden_size entry supplies that width.
 neural:
-  hidden_sizes: [2048, 2048]
-  epochs: 200
+  data_pruning: false
+  n_epochs: 200
   batch_size: 128
-  learning_rate: 0.001
+  forward_lr: 0.001
+  forward_lr_decay: 0.98
+  hidden_size: [2048, 2048]
+  # Share of the N rows used for training; the rest is the validation split.
+  val_ratio: 0.9
 
+# End2End-GradNorm and MultiHead-GradNorm.  The keys and values of the
+# upstream algorithm files, which are the same for the two models, except that
+# data pruning is off: the upstream loader splits all N offline rows into 90%
+# training and 10% validation.
+gradnorm:
+  data_pruning: false
+  data_preserved_ratio: 1.0
+  n_epochs: 200
+  batch_size: 128
+  forward_lr: 0.001
+  forward_lr_decay: 0.98
+  weight_lr: 0.0005
+  weight_lr_decay: 0.99
+  gradient_alpha: 0.12
+
+  hidden_size: [2048, 2048]
+  val_ratio: 0.9
+
+# End2End-PcGrad and MultiHead-PcGrad, as for GradNorm.
+pcgrad:
+  data_pruning: false
+  data_preserved_ratio: 1.0
+  n_epochs: 200
+  batch_size: 128
+  forward_lr: 0.001
+  forward_lr_decay: 0.98
+
+  hidden_size: [2048, 2048]
+  val_ratio: 0.9
+
+# Split all N offline rows with the upstream COM loader, without pruning.
 com:
-  learning_rate: 0.0003
+  # Disabling pruning also disables the upstream inverse-ratio loss factor.
+  data_pruning: false
+  data_preserved_ratio: 1.0
+  n_epochs: 200
+  batch_size: 128
+  forward_lr: 0.0003
+  forward_lr_decay: 0.98
   alpha: 0.1
-  alpha_learning_rate: 0.01
+  alpha_lr: 0.01
   overestimation_limit: 0.5
-  particle_learning_rate: 0.05
+  particle_lr: 0.05
   particle_gradient_steps: 50
   entropy_coefficient: 0.0
   noise_std: 0.0
 
-mobo:
-  # Upstream cap; automatically becomes min(256, N) for small datasets.
-  train_gp_data_size: 256
-  # Small-data safeguard for upstream's 1.1*nadir reference point.
-  ensure_dominated_reference: true
-  # Produce the common 100-solution output in joint qNEHVI chunks instead of
-  # 100 sequential q=1 optimizations. Selected chunks become X_pending before
-  # the next chunk is optimized.
-  acquisition_batch_size: 10
-  sequential: false
-  prune_baseline: true
-  mc_samples: 32
-  raw_samples: 64
-  num_restarts: 4
-  batch_limit: 4
-  maxiter: 75
+  hidden_size: [2048, 2048]
+  # Upstream calls the training fraction val_ratio. Hold out 10% for validation.
+  val_ratio: 0.9
 
-output_dir: ../../output/standalone/dl_mobo
-subset_cache_dir: ../data_subsets
+# MultipleModels-IOM, -RoMA, -ICT and -TriMentoring.  As for COM: the keys and
+# values of the upstream algorithm file, except that data pruning is off, so
+# the upstream loader splits all N offline rows into 90% training and 10%
+# validation.  num_solutions is the value of upstream configs/default.yaml: the
+# upstream experiment hands that many best rows of each objective to the
+# trainer (IOM particles, RoMA solutions, the ICT and Tri-Mentoring
+# candidates).  It does
+# not change the number of submitted solutions, which is optimizer.pop_size.
+iom:
+  data_pruning: false
+  data_preserved_ratio: 1.0
+  n_epochs: 200
+  batch_size: 128
+  forward_lr: 0.0003
+  forward_lr_decay: 0.98
+  alpha: 0.1
+  alpha_lr: 0.01
+  overestimation_limit: 0.5
+  particle_lr: 0.05
+  particle_gradient_steps: 50
+  entropy_coefficient: 0.0
+  mmd_param: 2
+  discriminator_lr: 0.001
+  # Upstream evaluates this text.
+  discriminator_betas: (0.5, 0.999)
+  rep_lr: 0.0003
+  noise_std: 0.0
+
+  hidden_size: [2048, 2048]
+  val_ratio: 0.9
+  num_solutions: 256
+  # The upstream training step updates the forward model and then
+  # backpropagates through the graph of the same forward pass, where torch 1.5
+  # and later stop (see README).
+  # true: the upstream statements run in their order.  The optimizers leave
+  # no mark on the weights, so the later backward passes run through the
+  # weights that the earlier updates changed, as before torch 1.5.
+  # false: the three updates are applied when the step returns.
+  keep_upstream_update_order: true
+  # true: the gradients add up over the backward passes, as .grad does in the
+  # upstream statements.  Required by keep_upstream_update_order: true.
+  # false: each optimizer applies the gradient of its own loss.
+  keep_upstream_gradient_accumulation: true
+  # Upstream computes the representation of the particles without gradient
+  # tracking, so with entropy_coefficient 0 their gradient is zero and they
+  # stay at the best offline rows.  true: the upstream behaviour.  false: the
+  # particles descend the predicted score, as the particle step intends.
+  keep_upstream_fixed_particles: true
+
+roma:
+  data_pruning: false
+  data_preserved_ratio: 1.0
+  # The upstream trainer trains for warmup_epochs; it reads n_epochs only to
+  # build a scheduler that it does not step.
+  n_epochs: 200
+  batch_size: 128
+  forward_lr: 0.0003
+  forward_lr_decay: 0.98
+  alpha: 1.0
+  sol_x_opt_lr: 0.003
+  coef_stddev: 0.0
+  inner_lr: 0.005
+  steps_per_update: 20
+  region: 4.0
+  updates: 300
+  warmup_epochs: 50
+
+  # The upstream RoMA model has two hidden layers of 64 units whatever is
+  # given here.
+  hidden_size: [2048, 2048]
+  val_ratio: 0.9
+  num_solutions: 256
+
+# MultipleModels-ICT, as for the trainers above.  The upstream trainer does
+# not read if_coteach, if_reweight and interval, and its co-teaching loss is
+# written for K: 128 neighbours.
+ict:
+  data_pruning: false
+  data_preserved_ratio: 1.0
+  n_epochs: 200
+  batch_size: 128
+  forward_lr: 0.001
+  forward_lr_decay: 0.98
+  reweight_mode: top128
+  ft_lr: 0.1
+  alpha: 0.001
+  beta: 0.3
+  if_coteach: true
+  if_reweight: true
+  num_coteaching: 8
+  Tmax: 100
+  topk: 128
+  K: 128
+  wd: 0.0
+  interval: 100
+  mu: 0
+  std: 1
+  noise_coefficient: 0.1
+  clamp_norm: 1
+  clamp_min: -0.2
+  clamp_max: 0.2
+
+  hidden_size: [2048, 2048]
+  val_ratio: 0.9
+  num_solutions: 256
+
+trimentoring:
+  data_pruning: false
+  data_preserved_ratio: 1.0
+  n_epochs: 200
+  batch_size: 128
+  forward_lr: 0.001
+  forward_lr_decay: 0.98
+  soft_label: true
+  majority_voting: true
+  Tmax: 200
+  ft_lr: 0.001
+  topk: 128
+  interval: 200
+  K: 10
+  method: triteach
+
+  hidden_size: [2048, 2048]
+  val_ratio: 0.9
+  num_solutions: 256
+
+# MOBO-Vallina.  The first three keys are upstream
+# configs/algorithm/MOBO-Vallina.yaml.  The qNEHVI settings of continuous tasks
+# (128 MC samples, 256 raw samples, 10 restarts, 200 L-BFGS-B iterations,
+# sequential selection) are constants of the upstream class and are not
+# configurable.
+mobo:
+  # GP training cap; all N rows are used when N is smaller.
+  train_gp_data_size: 256
+  # NSGA-II generations on the lower confidence bound of discrete tasks.
+  # null: the shared n_gen, as every NSGA-II of the experiment.
+  # A number: that many generations; upstream runs 200.
+  permutation_n_gen: null
+  sequence_n_gen: null
+  # false: designs are normalized once, by the bounds of the problem, and the
+  # qNEHVI reference point 1.1 * nadir is expressed in the normalized
+  # objective units of the training targets.
+  # true: as upstream.  The designs are normalized by the range of upstream's
+  # dataset (minimum and maximum of the official training and test designs,
+  # which is design information outside the N offline rows), the solver
+  # normalizes them a second time with the problem bounds, and its reference
+  # point 1.1 * nadir stays in raw objective units next to normalized
+  # objectives.
+  keep_upstream_normalization: false
+  # Kernel of the MO-NAS and sequence tasks.
+  # false: the differing positions are divided by the number of positions,
+  # the formula of the upstream docstring, for every number of rows.  This is
+  # a correction of the upstream code.
+  # true: as upstream, exp(-lengthscale * differing positions / rows of the
+  # first argument).  The divisor is the number of GP rows when the kernel is
+  # fitted and the number of rows of the population when it is evaluated;
+  # upstream has 256 of each, this experiment min(N, 256) and pop_size.
+  keep_upstream_categorical_kernel: false
+  # NASBench201Test only.
+  # true: the solver of upstream's task table, which lists this task with the
+  # continuous ones: qNEHVI on the logits of the designs.  Upstream's own run
+  # stops before the solver on this task; README.md lists the repairs.
+  # false: the NSGA-II on the lower confidence bound that every other MO-NAS
+  # task uses.
+  keep_upstream_logits_route: true
+  # NASBench201Test only: decoding of the logits that the solver returns.
+  # false: position by position, as the DNN baselines decode.
+  # true: upstream's to_integers, which reads columns of other positions.
+  keep_upstream_to_integers: false
+  # false: the returned designs follow the rule of every method: MO-Portfolio
+  # is repaired, so that the weights sum to one, and decoded values lie inside
+  # the bounds.
+  # true: as upstream, the candidates are evaluated as they are after
+  # denormalize_x (and the decoding on NASBench201Test), without a repair.
+  keep_upstream_final_designs: false

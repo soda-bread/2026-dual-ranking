@@ -33,8 +33,8 @@ class BP_mutation:
         min_val = np.ones_like(offspring) * self.lower_limits
         max_val = np.ones_like(offspring) * self.upper_limits
         midpoint = (min_val + max_val) / 2
+        # As in the official code, children are clipped after the mutation only.
         offspring = np.where(np.isfinite(offspring), offspring, midpoint)
-        offspring = np.minimum(np.maximum(offspring, min_val), max_val)
         k = np.random.random(offspring.shape)
         miu = np.random.random(offspring.shape)
         temp = np.logical_and((k <= self.ProM), (miu < 0.5))

@@ -1,9 +1,10 @@
-"""Problem dimensions and HV reference points from Xue et al. (2024).
+"""Problem dimensions and nadir points of the Off-MOO-Bench tasks.
 
-The source values are reported in Tables 3 and 6 and Appendix B of
-``paper/xue24b.pdf``.  Molecule is treated as two-objective because Appendix
-B.5, its reported reference point, and the bundled Off-MOO implementation are
-all two-objective (despite Table 1 listing three objectives).
+Every nadir point is the value the upstream problem class returns from
+``get_nadir_point()`` (lamda-bbo/offline-moo); the upstream evaluation scales
+it into the hypervolume reference point.  ``load_official_pool`` compares
+these values with the loaded upstream task on every run.  Molecule is
+two-objective, as in the bundled Off-MOO implementation.
 """
 
 from __future__ import annotations
@@ -17,44 +18,43 @@ import numpy as np
 class ProblemSpec:
     n_var: int
     n_obj: int
-    reference_point: tuple[float, ...]
+    nadir_point: tuple[float, ...]
     family: str
 
 
 PROBLEM_SPECS = {
-    "zdt1": ProblemSpec(30, 2, (1.10, 8.58), "synthetic"),
-    "zdt2": ProblemSpec(30, 2, (1.10, 9.59), "synthetic"),
-    "zdt3": ProblemSpec(30, 2, (1.10, 8.74), "synthetic"),
-    "zdt4": ProblemSpec(10, 2, (1.10, 300.42), "synthetic"),
-    "zdt6": ProblemSpec(10, 2, (1.07, 10.27), "synthetic"),
-    "omnitest": ProblemSpec(2, 2, (2.40, 2.40), "synthetic"),
+    "zdt1": ProblemSpec(30, 2, (1.0, 7.8250663), "synthetic"),
+    "zdt2": ProblemSpec(30, 2, (1.0, 9.74316166), "synthetic"),
+    "zdt3": ProblemSpec(30, 2, (1.0, 9.83643758), "synthetic"),
+    "zdt4": ProblemSpec(10, 2, (1.0, 273.25533168), "synthetic"),
+    "zdt6": ProblemSpec(10, 2, (1.0, 9.34365208), "synthetic"),
+    "omnitest": ProblemSpec(2, 2, (2.0, 2.0), "synthetic"),
     "vlmop1": ProblemSpec(1, 2, (4.0, 4.0), "synthetic"),
-    "vlmop2": ProblemSpec(6, 2, (1.10, 1.10), "synthetic"),
-    "vlmop3": ProblemSpec(2, 3, (9.07, 66.62, 0.23), "synthetic"),
-    "dtlz1": ProblemSpec(7, 3, (558.21, 552.30, 568.36), "synthetic"),
-    "dtlz2": ProblemSpec(10, 3, (2.77, 2.78, 2.93), "synthetic"),
-    "dtlz3": ProblemSpec(10, 3, (1703.72, 1605.54, 1670.48), "synthetic"),
-    "dtlz4": ProblemSpec(10, 3, (3.03, 2.83, 2.78), "synthetic"),
-    "dtlz5": ProblemSpec(10, 3, (2.65, 2.61, 2.70), "synthetic"),
-    "dtlz6": ProblemSpec(10, 3, (9.80, 9.78, 9.78), "synthetic"),
-    "dtlz7": ProblemSpec(10, 3, (1.10, 1.10, 33.43), "synthetic"),
-    "re21": ProblemSpec(4, 2, (3144.44, 0.05), "real"),
-    "re22": ProblemSpec(3, 2, (829.08, 2407217.25), "real"),
-    "re23": ProblemSpec(4, 2, (713710.88, 1288669.78), "real"),
-    "re24": ProblemSpec(2, 2, (5997.83, 43.67), "real"),
-    "re25": ProblemSpec(3, 2, (124.79, 10038735.00), "real"),
-    "re31": ProblemSpec(3, 3, (808.85, 6893375.82, 6793450.00), "real"),
-    "re32": ProblemSpec(4, 3, (290.66, 16552.46, 388265024.00), "real"),
-    "re33": ProblemSpec(4, 3, (8.01, 8.84, 2343.30), "real"),
-    "re34": ProblemSpec(5, 3, (1702.52, 11.68, 0.26), "real"),
-    "re35": ProblemSpec(7, 3, (7050.79, 1696.67, 397.83), "real"),
-    "re36": ProblemSpec(4, 3, (10.21, 60.00, 0.97), "real"),
-    "re37": ProblemSpec(4, 3, (0.99, 0.96, 0.99), "real"),
-    "mo-portfolio": ProblemSpec(20, 2, (0.29, -0.13), "real"),
-    "molecule": ProblemSpec(32, 2, (0.09, 0.04), "real"),
-    # Discrete tasks: dimensions and nadir points as declared by the upstream
-    # Off-MOO-Bench problem classes.  CVRP vectors hold the customers plus the
-    # depot, which the upstream repair keeps in the first position.
+    "vlmop2": ProblemSpec(6, 2, (1.0, 1.0), "synthetic"),
+    "vlmop3": ProblemSpec(2, 3, (10.0, 60.0, 1.0), "synthetic"),
+    "dtlz1": ProblemSpec(7, 3, (507.46516068, 502.09050332, 516.68985527), "synthetic"),
+    "dtlz2": ProblemSpec(10, 3, (2.51925352, 2.53011955, 2.66682285), "synthetic"),
+    "dtlz3": ProblemSpec(10, 3, (1548.83497615, 1459.58638514, 1518.61926977), "synthetic"),
+    "dtlz4": ProblemSpec(10, 3, (2.75747516, 2.57674881, 2.52558196), "synthetic"),
+    "dtlz5": ProblemSpec(10, 3, (3.0, 3.0, 3.0), "synthetic"),
+    "dtlz6": ProblemSpec(10, 3, (10.0, 10.0, 10.0), "synthetic"),
+    "dtlz7": ProblemSpec(10, 3, (1.0, 1.0, 30.79227037), "synthetic"),
+    "re21": ProblemSpec(4, 2, (2971.23988, 0.0485512338), "real"),
+    "re22": ProblemSpec(3, 2, (829.079443, 2407217.25), "real"),
+    "re23": ProblemSpec(4, 2, (713710.875, 1288669.78054), "real"),
+    "re24": ProblemSpec(2, 2, (5997.8316325, 43.67584229), "real"),
+    "re25": ProblemSpec(3, 2, (124.795202, 10038735.0), "real"),
+    "re31": ProblemSpec(3, 3, (808.852742, 6893375.82, 6793450.0), "real"),
+    "re32": ProblemSpec(4, 3, (290.661885, 16552.4628, 388265024.0), "real"),
+    "re33": ProblemSpec(4, 3, (8.01164324, 8.83604223, 2343.29711914), "real"),
+    "re34": ProblemSpec(5, 3, (1702.51811, 11.6807224, 0.263918844), "real"),
+    "re35": ProblemSpec(7, 3, (7050.78959905, 1696.66697789, 397.83456421), "real"),
+    "re36": ProblemSpec(4, 3, (10.21185714, 60.0, 0.97335988), "real"),
+    "re37": ProblemSpec(4, 3, (0.98949120096, 0.956587924661, 0.987530948586), "real"),
+    "mo-portfolio": ProblemSpec(20, 2, (0.29405603, -0.1361627), "real"),
+    "molecule": ProblemSpec(32, 2, (0.0, 0.0), "real"),
+    # Discrete tasks.  CVRP vectors hold the customers plus the depot, which
+    # the upstream repair keeps in the first position.
     "bitsp20": ProblemSpec(20, 2, (12.23731232, 11.58497334), "discrete"),
     "bitsp50": ProblemSpec(50, 2, (24.1007843, 26.50193977), "discrete"),
     "bitsp100": ProblemSpec(100, 2, (48.83366013, 52.39511108), "discrete"),
@@ -63,9 +63,9 @@ PROBLEM_SPECS = {
     "tritsp100": ProblemSpec(100, 3, (51.48603821, 76.25702667, 50.1726265), "discrete"),
     "bikp50": ProblemSpec(50, 2, (-3.46616459, -4.13344097), "discrete"),
     "bikp100": ProblemSpec(100, 2, (-9.92121315, -11.35636044), "discrete"),
-    "bicvrp20": ProblemSpec(21, 2, (30.0, 4.0), "discrete"),
-    "bicvrp50": ProblemSpec(51, 2, (45.0, 4.0), "discrete"),
-    "bicvrp100": ProblemSpec(101, 2, (80.0, 4.0), "discrete"),
+    "bicvrp20": ProblemSpec(21, 2, (12.5288353, 5.61969852), "discrete"),
+    "bicvrp50": ProblemSpec(51, 2, (34.34570312, 8.17745972), "discrete"),
+    "bicvrp100": ProblemSpec(101, 2, (46.15801239, 8.90400982), "discrete"),
     "regex": ProblemSpec(4, 3, (0.64954899, 0.7886475, 0.73789501), "discrete"),
     "zinc": ProblemSpec(4, 2, (1.36227612, 2.25588286), "discrete"),
     "rfp": ProblemSpec(4, 2, (4.0, 4.0), "discrete"),
@@ -148,5 +148,6 @@ def get_problem_spec(problem_name):
         raise ValueError(f"Problem settings are not configured for '{problem_name}'.") from error
 
 
-def get_paper_reference_point(problem_name):
-    return np.asarray(get_problem_spec(problem_name).reference_point, dtype=float)
+def get_nadir_point(problem_name):
+    """Nadir point of the upstream Off-MOO-Bench problem."""
+    return np.asarray(get_problem_spec(problem_name).nadir_point, dtype=float)
